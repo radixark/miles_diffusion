@@ -1,0 +1,51 @@
+"""The in-tree rollout recipes whose forward reads several streams pass argument validation.
+
+A run over several streams has to name the ones its main objective trains, so a recipe that forgot to would stop on
+the launch node. Each recipe runs here with its launcher stubbed out, and the trainer arguments it builds are parsed
+and validated as train_diffusion.py does.
+
+    LTX-2.3 --audio                   both streams trained
+    LTX-2.3                           one stream, nothing to name
+"""
+
+from tests.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
+
+import importlib.util
+import shlex
+import sys
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from miles.backends.fsdp_utils.arguments import load_fsdp_args
+from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
+
+SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+
+
+def _trainer_args(monkeypatch: pytest.MonkeyPatch, script_name: str, **script_args) -> Namespace:
+    spec = importlib.util.spec_from_file_location(script_name, SCRIPTS / f"{script_name}.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    launched = {}
+    monkeypatch.setattr(script.U, "execute_train", lambda train_args, **kwargs: launched.update(train_args=train_args))
+    script.execute(script.ScriptArgs(**script_args), "/prompts")
+    monkeypatch.setattr(sys, "argv", ["train_diffusion.py", *shlex.split(launched["train_args"])])
+    args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+    set_default_diffusion_args(args)
+    miles_validate_args(args)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("audio", "streams", "supervised"),
+    [(True, ["audio"], ["visual", "audio"]), (False, [], ["visual"])],
+)
+def test_ltx_trains_every_stream_it_rolls_out(monkeypatch, audio, streams, supervised):
+    args = _trainer_args(monkeypatch, "run_diffusion_grpo_ltx23_sglang", audio=audio)
+    assert args.rollout_extra_streams == streams
+    assert args.fsdp_supervised_streams == supervised
+    assert set(args.diffusion_sde_type.values()) == {"cps"}

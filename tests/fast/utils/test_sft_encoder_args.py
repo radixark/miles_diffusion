@@ -87,6 +87,7 @@ def test_task_outside_config_tasks_is_rejected(args: Namespace) -> None:
 
 def test_supervised_streams_are_comma_separated(args: Namespace) -> None:
     # Both streams by default; "visual,audio" names them like --fsdp-flow-shift's terms.
+    miles_validate_args(args)
     assert args.fsdp_supervised_streams == ["visual", "audio"]
     assert parse_stream_names("visual,audio") == ["visual", "audio"]
 

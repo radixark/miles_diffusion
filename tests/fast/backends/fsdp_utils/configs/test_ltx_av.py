@@ -318,7 +318,8 @@ class TestValidateArgs:
             f"--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine {gpus_per_engine} "
             "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
             "--rm-type pickscore --diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
-            "--rollout-extra-streams audio" + (f" --rollout-patch-group {patch_group}" if patch_group else "")
+            "--rollout-extra-streams audio --fsdp-supervised-streams visual,audio"
+            + (f" --rollout-patch-group {patch_group}" if patch_group else "")
         )
         monkeypatch.setattr(sys, "argv", shlex.split(argv))
         args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())

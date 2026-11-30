@@ -12,6 +12,10 @@ turns on the lora_base reference by default.
 The log-prob form the request asks for follows the SDE type; a custom step backend goes to the scored streams.
 One rejected command line per validator shows the parser still calls it.
 
+--fsdp-supervised-streams names the streams the main objective trains: a rollout run over one stream trains it, over
+several it must name them. One --diffusion-sde-type value is the dynamics of those streams and any other stream rolls
+out as ode; Flow-GRPO trains exactly the streams rolled out with noise.
+
 --rollout-extra-streams on top of a recipe:
 
     a stream the model trains, under policy_loss or custom_loss        --> accepted
@@ -104,13 +108,69 @@ def test_the_models_primary_stream_is_resolved_into_args(parse):
 def test_extra_rollout_streams_the_model_trains_are_accepted(parse, loss_type):
     """Rejecting custom_loss would lock out the custom converters the flag's help tells to read the streams."""
     argv = ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", f"--loss-type {loss_type}")
-    assert parse(argv + " --rollout-extra-streams echo").rollout_extra_streams == ["echo"]
+    assert parse(argv + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo").rollout_extra_streams == [
+        "echo"
+    ]
     assert parse(argv).rollout_extra_streams == []
+
+
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
+def test_a_rollout_run_over_one_stream_trains_that_stream(parse, loss_type):
+    assert parse(ARGV_BY_LOSS_TYPE[loss_type]).fsdp_supervised_streams == ["main"]
+
+
+def test_a_rollout_run_over_several_streams_must_name_the_supervised_ones(parse):
+    """A default would decide for the user which streams the main objective trains."""
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo")
+
+
+@pytest.mark.parametrize(
+    "supervised",
+    [
+        pytest.param("other", id="a stream the run does not roll out"),
+        pytest.param("main,main", id="a stream named twice"),
+    ],
+)
+def test_supervised_streams_are_streams_of_the_run(parse, supervised):
+    with pytest.raises(ValueError, match="names streams of this run"):
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"] + f" --rollout-extra-streams echo --fsdp-supervised-streams {supervised}"
+        )
+
+
+def test_one_sde_type_is_the_dynamics_of_the_supervised_streams(parse):
+    """Copied to every stream, the value would noise a stream nothing trains: its noise would only move the samples."""
+    args = parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --fsdp-supervised-streams main")
+    assert args.diffusion_sde_type == {"main": "sde", "echo": "ode"}
+    assert args.sde_step_backend_path == {"main": "miles.backends.fsdp_utils.sde_step_backend.FlowSdeStepBackend"}
+    assert args.rollout_extra_stream_sde_args["echo"]["rollout_sde_type"] == "ode"
+
+
+def test_flow_grpo_rejects_a_supervised_stream_rolled_out_as_ode(parse):
+    """Flow-GRPO trains a stream through the log-probs of its noised steps; an ode stream has none."""
+    with pytest.raises(ValueError, match="exactly the streams rolled out with sde or cps"):
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"]
+            + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo --diffusion-sde-type main=sde,echo=ode"
+        )
+
+
+def test_flow_grpo_rejects_a_noised_stream_it_does_not_train(parse):
+    """Left out of the ratio, the stream's noise would be sampled without being accounted for."""
+    with pytest.raises(ValueError, match="exactly the streams rolled out with sde or cps"):
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"]
+            + " --rollout-extra-streams echo --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=sde"
+        )
 
 
 def test_every_stream_of_the_run_gets_the_sde_settings(parse):
     """A stream missing from these maps raises a KeyError on the first rollout request or training step."""
-    args = parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-noise-level 0.4 --rollout-extra-streams echo")
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --diffusion-noise-level 0.4 --rollout-extra-streams echo --fsdp-supervised-streams main,echo"
+    )
     assert args.diffusion_sde_type == {"main": "sde", "echo": "sde"}
     assert args.diffusion_noise_level == {"main": 0.4, "echo": 0.4}
     assert args.diffusion_log_prob_no_const == {"main": False, "echo": False}
@@ -124,7 +184,8 @@ def test_an_extra_stream_differing_only_in_noise_level_is_sent_its_own(parse):
     """Comparing only the dynamics would send no override: the engine would roll the stream out at the primary's noise
     level while the loss scores it at its own, and with no override nothing checks the echo."""
     args = parse(
-        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --diffusion-noise-level main=0.7,echo=0.3"
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo --diffusion-noise-level main=0.7,echo=0.3"
     )
     assert args.rollout_extra_stream_sde_args == {
         "echo": {"rollout_sde_type": "sde", "rollout_noise_level": 0.3, "rollout_log_prob_no_const": False}
@@ -140,7 +201,9 @@ def test_the_sde_defaults_hold_for_every_stream(parse):
 
 def test_no_kl_beta_means_no_kl_on_any_stream_and_no_reference(parse):
     """A default that left a stream unresolved, or turned the reference on, would change every recipe without KL."""
-    args = parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo")
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo"
+    )
     assert args.diffusion_kl_beta == {"main": 0.0, "echo": 0.0}
     assert args.ref_mode == "none"
 
@@ -149,7 +212,7 @@ def test_each_stream_takes_its_own_sde_settings(parse):
     """The request must carry the extra stream's own kernel, and an ode stream gets no backend to score it with."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-noise-level main=0.7,echo=0.2"
+        + " --rollout-extra-streams echo --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-noise-level main=0.7,echo=0.2"
     )
 
     assert args.diffusion_sde_type == {"main": "sde", "echo": "ode"}
@@ -170,13 +233,17 @@ def test_each_stream_takes_its_own_sde_settings(parse):
 def test_per_stream_sde_settings_must_name_every_stream(parse, sde_type):
     """Filling a missing stream from a default would hide a typo in a stream name."""
     with pytest.raises(ValueError, match="give one value, or one for each of"):
-        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + f" --rollout-extra-streams echo --diffusion-sde-type {sde_type}")
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"]
+            + f" --rollout-extra-streams echo --fsdp-supervised-streams main,echo --diffusion-sde-type {sde_type}"
+        )
 
 
 def test_one_kl_beta_covers_every_scored_stream(parse):
     """The recipes pass one positive beta; a rule against one beta over mixed forms must not catch scored streams."""
     args = parse(
-        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --diffusion-kl-beta 0.04 --use-lora"
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo --diffusion-kl-beta 0.04 --use-lora"
     )
     assert args.diffusion_kl_beta == {"main": 0.04, "echo": 0.04}
     assert args.ref_mode == "lora_base"
@@ -186,7 +253,7 @@ def test_a_kl_beta_on_the_ode_stream_alone_turns_on_the_lora_base_reference(pars
     """Reading one beta for the reference default would leave a run with only an extra stream's KL without one."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta main=0,echo=0.04"
+        + " --rollout-extra-streams echo --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta main=0,echo=0.04"
         + " --use-lora"
     )
     assert args.diffusion_kl_beta == {"main": 0.0, "echo": 0.04}
@@ -211,7 +278,7 @@ def test_one_kl_beta_over_ode_and_scored_streams_is_rejected(parse, kl_beta, los
     """One beta would hold the ode stream's velocity MSE 60-1000x harder per element than the scored stream's KL."""
     argv = (
         ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", loss)
-        + f" --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta {kl_beta}"
+        + f" --rollout-extra-streams echo --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta {kl_beta}"
         + " --use-lora"
     )
     if raises:
@@ -269,7 +336,7 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
     """An ode stream with a backend would be scored: a zero-noise transition in the joint log-prob."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --sde-step-backend-path my_pkg.Backend --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode"
+        + " --sde-step-backend-path my_pkg.Backend --rollout-extra-streams echo --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode"
     )
     assert args.sde_step_backend_path == {"main": "my_pkg.Backend"}
 
@@ -281,8 +348,9 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "--diffusion-sde-type cps --diffusion-noise-level 0", "must be positive", id="the SDE scoring rules"
         ),
         pytest.param(
-            "--diffusion-score-centering --diffusion-debug-mode --rollout-extra-streams echo",
-            "drop --rollout-extra-streams",
+            "--diffusion-score-centering --diffusion-debug-mode --rollout-extra-streams echo "
+            "--fsdp-supervised-streams main,echo",
+            "closes one stream's Gaussian integral",
             id="the score-centering rules",
         ),
     ],

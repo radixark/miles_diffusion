@@ -9,6 +9,7 @@
     one custom --sde-step-backend-path for two dynamics            --> rejected
     scored streams of one form on different noise levels           --> allowed, with or without the constants
     an ode stream next to a scored one                             --> allowed
+    Flow-GRPO: the supervised streams are not the ones rolled out with noise --> rejected
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -25,7 +26,8 @@ NFT_FORMULA = "miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula"
 
 
 def _args(**overrides):
-    """One stream, "visual", unless the SDE types are given per stream; a single value applies to every stream."""
+    """One stream, "visual", unless the SDE types are given per stream; a single value applies to every stream.
+    The main objective trains the streams rolled out with noise unless ``fsdp_supervised_streams`` is given."""
     values = dict(
         diffusion_log_prob_no_const=True,
         diffusion_sde_type="sde",
@@ -42,6 +44,8 @@ def _args(**overrides):
     for name in ("diffusion_log_prob_no_const", "diffusion_sde_type", "diffusion_noise_level"):
         if not isinstance(values[name], dict):
             values[name] = dict.fromkeys(streams, values[name])
+    noised = [stream_name for stream_name in streams if values["diffusion_sde_type"][stream_name] != "ode"]
+    values.setdefault("fsdp_supervised_streams", noised or streams[:1])
     return Namespace(**values)
 
 
@@ -58,6 +62,24 @@ def _args(**overrides):
             ),
             "at least one stream",
             id="every stream ode under Flow-GRPO",
+        ),
+        pytest.param(
+            dict(
+                diffusion_sde_type={"visual": "sde", "audio": "ode"},
+                diffusion_log_prob_no_const={"visual": False, "audio": True},
+                fsdp_supervised_streams=["visual", "audio"],
+            ),
+            "exactly the streams rolled out with sde or cps",
+            id="a supervised stream rolled out as ode",
+        ),
+        pytest.param(
+            dict(
+                diffusion_sde_type={"visual": "sde", "audio": "sde"},
+                diffusion_log_prob_no_const={"visual": False, "audio": False},
+                fsdp_supervised_streams=["visual"],
+            ),
+            "exactly the streams rolled out with sde or cps",
+            id="a noised stream the main objective does not train",
         ),
         pytest.param(
             dict(
