@@ -12,18 +12,10 @@ from miles.backends.fsdp_utils.loss_hub.score_centering import score_centering_t
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.backends.fsdp_utils.metrics import record_prev_mean_diff_over_noise_std, record_rollout_train_abs_diff
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_rollout_debug
+from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
 
 if TYPE_CHECKING:
     from miles.backends.fsdp_utils.sde_step_backend import SdeStepOutput
-
-
-def _stack_pair_field(batch: list[dict], key: str, device: torch.device) -> dict[str, torch.Tensor]:
-    """Stack one per-stream pair field across the micro-batch, keyed by latent stream name."""
-    return {
-        stream_name: torch.stack([pair[key][stream_name] for pair in batch]).to(device=device, dtype=torch.float32)
-        for stream_name in batch[0][key]
-    }
 
 
 def _stream_weights(latents: dict[str, torch.Tensor]) -> dict[str, float]:
@@ -59,13 +51,13 @@ def flow_grpo_batch(
     config = ctx.train_pipeline_config
     bsz = len(batch)
 
-    latents = _stack_pair_field(batch, "latent", device)
-    next_latents = _stack_pair_field(batch, "next_latent", device)
-    timesteps = _stack_pair_field(batch, "timestep", device)
-    sigmas = _stack_pair_field(batch, "sigma", device)
-    next_sigmas = _stack_pair_field(batch, "next_sigma", device)
-    sigma_max = _stack_pair_field(batch, "sigma_max", device)
-    log_prob_old = _stack_pair_field(batch, "log_prob_old", device)
+    latents = stack_train_pair_field(batch, "latent", device)
+    next_latents = stack_train_pair_field(batch, "next_latent", device)
+    timesteps = stack_train_pair_field(batch, "timestep", device)
+    sigmas = stack_train_pair_field(batch, "sigma", device)
+    next_sigmas = stack_train_pair_field(batch, "next_sigma", device)
+    sigma_max = stack_train_pair_field(batch, "sigma_max", device)
+    log_prob_old = stack_train_pair_field(batch, "log_prob_old", device)
     advantage = torch.tensor(
         [float(pair["advantage"]) for pair in batch],
         device=device,
