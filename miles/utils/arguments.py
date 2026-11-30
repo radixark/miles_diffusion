@@ -97,10 +97,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...]) -> list[str]:
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    if args.loss_type in ("nft", "dmd2") and supervised is None and len(streams) > 1:
+    if args.loss_type == "nft" and supervised is None and len(streams) > 1:
         raise ValueError(
-            f"this run rolls out the streams {list(streams)} and --loss-type {args.loss_type} trains the primary one "
-            f"alone: pass --fsdp-supervised-streams {streams[0]}"
+            f"this run rolls out the streams {list(streams)} and --loss-type nft trains the primary one alone: pass "
+            f"--fsdp-supervised-streams {streams[0]}"
         )
     if supervised is None:
         if len(streams) > 1:
@@ -114,10 +114,9 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...]) -> list[str]:
         raise ValueError(
             f"--fsdp-supervised-streams names streams of this run {list(streams)}, each once; got {supervised}"
         )
-    if args.loss_type in ("nft", "dmd2") and supervised != [streams[0]]:
+    if args.loss_type == "nft" and supervised != [streams[0]]:
         raise ValueError(
-            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams {streams[0]}, "
-            f"got {supervised}"
+            f"--loss-type nft trains the primary stream alone: --fsdp-supervised-streams {streams[0]}, got {supervised}"
         )
     return supervised
 
@@ -246,8 +245,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Flow-matching shift of the SFT training sigma grid per latent stream, e.g. "
-                    '"visual=12,audio=3"; a bare number is the visual shift. RL pairs carry their '
-                    "rollout sigmas instead. "
+                    '"visual=12,audio=3"; a bare number is the visual shift. DMD2 noises its critic on this '
+                    "grid; other RL pairs carry their rollout sigmas instead. "
                     "Distinct from --diffusion-flow-shift, which configures the rollout engine."
                 ),
             )
@@ -257,7 +256,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them. A stream left out is still fed to the DiT, keeping its native joint "
+                    "them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, "
+                    "keeping its native joint "
                     "input, but the main objective skips it. SFT defaults to visual,audio among the streams the pair carries; a "
                     "rollout run over several streams must name them."
                 ),
@@ -375,7 +375,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     'Comma-separated latent streams the engine rolls out besides the primary one, e.g. "audio"; a '
                     "stream the model's forward always reads (MiniMax H3's audio) needs no flag. "
-                    "The Flow-GRPO converter pairs them with the primary stream; the model must be able to train "
+                    "The Flow-GRPO and DMD2 converters pair them with the primary stream; the model must be able "
+                    "to train "
                     "them. A custom train-pair converter reads them from Sample.extra_streams itself; a custom "
                     "generate function, like a replayed dump, skips the check that each stream was rolled out "
                     "with its --diffusion-sde-type and --diffusion-noise-level."
@@ -1150,7 +1151,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 metavar=("MIN", "MAX"),
                 default=[0.02, 0.98],
                 help="Unshifted sigma range in which DMD2 scores the student's samples: the grid points between MIN "
-                "and MAX, read through the visual --fsdp-flow-shift. Defaults to the reference DMD2's range.",
+                "and MAX, read through each stream's --fsdp-flow-shift. Defaults to the reference DMD2's range.",
             )
             parser.add_argument(
                 "--dmd2-critic-loss-space",
@@ -2191,8 +2192,12 @@ def validate_dmd2_args(args) -> None:
         raise ValueError(
             f"--loss-type dmd2 requires --dmd2-teacher-guidance-scale >= 1, got {args.dmd2_teacher_guidance_scale}"
         )
-    if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
-        raise ValueError("--loss-type dmd2 requires a visual --fsdp-flow-shift for the critic's sigma grid")
+    streams = (args.primary_stream, *args.extra_streams)
+    if set(args.fsdp_flow_shift or {}) != set(streams):
+        raise ValueError(
+            f"--loss-type dmd2 noises every stream of the run on the critic's sigma grid: --fsdp-flow-shift takes "
+            f"one shift for each of {list(streams)}, got {args.fsdp_flow_shift}"
+        )
     min_sigma, max_sigma = args.dmd2_score_sigma_range
     if not 0 <= min_sigma < max_sigma <= 1:
         raise ValueError(f"--dmd2-score-sigma-range needs 0 <= MIN < MAX <= 1, got {min_sigma} {max_sigma}")
@@ -2331,10 +2336,10 @@ def miles_validate_args(args):
         )
     if len(set(args.rollout_extra_streams)) != len(args.rollout_extra_streams):
         raise ValueError(f"--rollout-extra-streams names a stream twice: {args.rollout_extra_streams}")
-    if args.rollout_extra_streams and args.loss_type not in ("policy_loss", "custom_loss"):
+    if args.rollout_extra_streams and args.loss_type not in ("policy_loss", "custom_loss", "dmd2"):
         raise ValueError(
-            f"--rollout-extra-streams feeds the Flow-GRPO train pairs; the --loss-type {args.loss_type} converter "
-            "reads the primary stream alone"
+            f"--rollout-extra-streams feeds the Flow-GRPO and DMD2 train pairs; the --loss-type {args.loss_type} "
+            "converter reads the primary stream alone"
         )
     # The run's streams besides the primary one: the ones the model's forward reads, then the ones named by flag
     # (only LTX still names one).

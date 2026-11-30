@@ -16,9 +16,9 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled (DMD2 does not
-read the audio trajectory the rollout records), so audio follows whatever the shared layers learn --
-listen to the media.
+Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled
+(--fsdp-supervised-streams visual): the audio rows are fed to the student, the critic and the teacher
+and add no loss, so audio follows whatever the shared layers learn -- listen to the media.
 
 Prompts: the 248,219 unique VidProM prompts (248,221 lines) of vidprom_filtered_extended.txt (the list Self-Forcing, NVlabs/rcm
 and FastVideo's Wan data-free DMD train on), downloaded at a pinned revision and split here
@@ -269,7 +269,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             f"--dmd2-critic-steps-per-rollout {args.critic_steps_per_rollout} "
             "--dmd2-score-sigma-range 0.001 0.999 "
             "--dmd2-critic-loss-space x0 "
-            "--fsdp-flow-shift visual=5.0 "
+            # The audio shift keeps the rollout's pairing of the two clocks: 5 / 1.25 = 12 / 3.
+            "--fsdp-flow-shift visual=5.0,audio=1.25 "
             "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
             "--diffusion-sde-type ode "
             f"{params_args}"

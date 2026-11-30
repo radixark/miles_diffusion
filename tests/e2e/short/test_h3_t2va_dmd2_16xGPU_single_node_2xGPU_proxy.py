@@ -48,5 +48,8 @@ register_e2e_ci(
         "train/dmd2_x0_mean",
         "train/dmd2_x0_std",
         "train/x0_mean_abs_diff",
+        # The key above weights the streams by their element counts, so it is almost all video.
+        "train/x0_mean_abs_diff_visual",
+        "train/x0_mean_abs_diff_audio",
     ],
 )

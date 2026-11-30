@@ -297,7 +297,7 @@ def test_flow_grpo_pair_runs_the_joint_forward_of_an_sft_pair():
 
 
 def test_rollout_pair_without_audio_keeps_its_audio_rows_zero_at_the_video_time():
-    """DMD2 and NFT train the visual stream alone; the rollout cond's soundtrack flag must not reach their forward."""
+    """NFT trains the visual stream alone; the rollout cond's soundtrack flag must not reach its forward."""
     model = _TwoHeads()
     output = _forward(model, {"visual": torch.full((1, 3, 96), 2.0)}, {"visual": _timestep(0.25)}, _rollout_cond())
     assert output.keys() == {"visual"}

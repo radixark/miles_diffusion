@@ -147,8 +147,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        SFT and Flow-GRPO feed both streams. DMD2 and NFT feed the visual stream alone, so their audio rows stay
-        zero at the video time.
+        SFT, Flow-GRPO and DMD2 feed both streams. NFT feeds the visual stream alone, so its audio rows stay zero at
+        the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond

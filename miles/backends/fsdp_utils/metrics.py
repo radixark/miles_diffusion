@@ -57,6 +57,19 @@ STEP_SCHEMA = {
 }
 
 
+# Also logged per latent stream, as <key>_<stream>, by a run over several streams.
+STREAM_SCHEMA = {
+    "loss": MetricReduce.MEAN,
+    "kl_loss": MetricReduce.MEAN,
+    "dmd2_grad_abs_mean": MetricReduce.MEAN,
+    "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
+    "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_x0_mean": MetricReduce.MEAN,
+    "dmd2_x0_std": MetricReduce.MEAN,
+    "x0_mean_abs_diff": MetricReduce.MEAN,
+}
+
+
 def step_metric_key(key: str, step_index: int) -> str:
     return f"{key}_step{step_index}"
 
@@ -81,7 +94,7 @@ def new_metric_buffer(
     """Buffer for one optimizer step, reducing over the DP group.
 
     A run with several DiT ``components``, or with several rollout ``streams``, also logs each one's own
-    train-vs-rollout diffs; several streams also log each one's own KL.
+    train-vs-rollout diffs; several streams also log each one's own STREAM_SCHEMA keys.
     """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
@@ -97,7 +110,8 @@ def new_metric_buffer(
         schema[f"model_output_mean_abs_diff_{suffix}"] = MetricReduce.MEAN
     if len(streams) > 1:
         for stream_name in streams:
-            schema[f"kl_loss_{stream_name}"] = MetricReduce.MEAN
+            for key, reduce in STREAM_SCHEMA.items():
+                schema[f"{key}_{stream_name}"] = reduce
     return MetricBuffer(group=group, device=device, schema=schema)
 
 

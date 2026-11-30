@@ -2,7 +2,7 @@
 
     defaults      ──► the expand path, --critic-load = --teacher-load, --critic-lr = --lr, unless the user
                       set them; no hook path: the loss hub selects the generator's and the critic's hooks by role
-    critic group  ──► scores with --teacher-load (no adapters), learns on a visual --fsdp-flow-shift grid,
+    critic group  ──► scores with --teacher-load (no adapters), learns on a --fsdp-flow-shift grid per stream,
                       scores in a 0 <= MIN < MAX <= 1 --dmd2-score-sigma-range,
                       takes --dmd2-critic-steps-per-rollout steps over each DP shard
     other losses  ──► --critic-load / --critic-lr have no consumer and are rejected
@@ -32,6 +32,8 @@ def _args(**overrides):
         dmd2_critic_steps_per_rollout=5,
         dmd2_score_sigma_range=[0.02, 0.98],
         fsdp_flow_shift={"visual": 3.0},
+        primary_stream="visual",
+        extra_streams=[],
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,
         use_lora=False,
@@ -117,8 +119,10 @@ def test_valid_dmd2_args_pass_unchanged():
         ({"teacher_load": None}, "requires --teacher-load"),
         ({"dmd2_teacher_guidance_scale": None}, "--dmd2-teacher-guidance-scale >= 1"),
         ({"dmd2_teacher_guidance_scale": 0.5}, "--dmd2-teacher-guidance-scale >= 1"),
-        ({"fsdp_flow_shift": None}, "visual --fsdp-flow-shift"),
-        ({"fsdp_flow_shift": {"audio": 3.0}}, "visual --fsdp-flow-shift"),
+        ({"fsdp_flow_shift": None}, r"one shift for each of \['visual'\]"),
+        ({"fsdp_flow_shift": {"audio": 3.0}}, r"one shift for each of \['visual'\]"),
+        ({"fsdp_flow_shift": {"visual": 3.0, "audio": 2.0}}, r"one shift for each of \['visual'\]"),
+        ({"extra_streams": ["audio"]}, r"one shift for each of \['visual', 'audio'\]"),
         ({"dmd2_score_sigma_range": [0.5, 0.5]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [0.9, 0.1]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [-0.1, 0.5]}, "0 <= MIN < MAX <= 1"),

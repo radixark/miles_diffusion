@@ -1,8 +1,8 @@
 """DMD2 hooks: the critic (fake score) and the frozen teacher share the critic group; the actor holds the student.
 
-    rollout pair: x0 = the student's x0 prediction at its stop step i, denoising_env = the rollout cond
+    rollout pair: x0 = the student's x0 prediction at its stop step i, per latent stream; denoising_env = the rollout cond
                 │
-    prepare_critic_batch ──► sft_batch on {"latent": {"visual": x0}, "cond_kwargs": prepared pos cond}
+    prepare_critic_batch ──► sft_batch on {"latent": x0 by stream, "cond_kwargs": prepared pos cond}
                              (the critic's K steps are the SFT loss on the student's samples; the last step,
                               whose samples get scored, draws grid points whose unshifted sigma lies in
                               --dmd2-score-sigma-range, default [0.02, 0.98])
@@ -46,6 +46,16 @@ What each test pins:
   test_critic_matching_the_teacher_gives_no_gradient     x0_fake == x0_real ──► zero loss and gradient
   test_gaussian_student_moves_toward_the_teacher         analytic scores: sign and normalization move mu
   test_health_metrics_are_recorded_overall_and_per_step  score gap, teacher distance, x0 stats, split by stop step
+
+A run over several streams (two here, ``wide`` the primary one and ``narrow``): every stream is fed to the student, the
+critic and the teacher, each at its own time; --fsdp-supervised-streams names the distilled ones:
+  test_two_streams_are_scored_each_at_its_own_noisy_input        the teacher and the critic read both; x0 per stream
+  test_two_stream_generator_loss_is_the_sum_of_each_streams_own  == the two single-stream losses, same gradient
+  test_a_stream_left_out_is_fed_at_its_own_time_and_adds_nothing no loss, no score, but the forward reads it
+  test_a_distilled_stream_the_forward_does_not_predict_is_an_error
+  test_x0_critic_loss_is_taken_per_stream                        x0 loss space == the sum of each stream's x0 MSE
+  test_several_streams_also_log_each_streams_own_health          <key>_<stream> next to the keys over the streams
+  test_the_primary_stream_draws_the_noise_it_draws_alone         adding a stream leaves the primary's draw as it was
 
 --dmd2-critic-scoring original: the critic's last step is plain SFT and carries the scoring batch, a fresh draw in the
 scoring range, as the teacher's and the critic's actor-forward input; the formula keeps the x0 of those forwards:
@@ -106,6 +116,9 @@ class _Metrics:
         prev_total, prev_count = self.seen.get(key, (0.0, 0))
         self.seen[key] = (prev_total + float(total), prev_count + count)
 
+    def emit_max(self, key, value):
+        self.seen[key] = max(float(value), self.seen.get(key, float("-inf")))
+
 
 def _cond(value):
     return CondKwargs(encoder_hidden_states=[torch.full((1, 3, 8), value)], pooled_projections=[torch.zeros(1, 8)])
@@ -114,7 +127,7 @@ def _cond(value):
 def _pairs(num_pairs, with_neg=True):
     return [
         {
-            "x0": torch.randn(LATENT_SHAPE, generator=torch.Generator().manual_seed(n)),
+            "x0": {"visual": torch.randn(LATENT_SHAPE, generator=torch.Generator().manual_seed(n))},
             "denoising_env": DenoisingEnv(
                 pos_cond_kwargs=_cond(1.0 + n), neg_cond_kwargs=_cond(-1.0) if with_neg else None
             ),
@@ -219,7 +232,7 @@ def _sft_pairs(ctx, pairs):
     config = ctx.train_pipeline_config
     return [
         {
-            "latent": {"visual": pair["x0"]},
+            "latent": pair["x0"],
             "cond_kwargs": config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, ctx.device),
         }
         for pair in pairs
@@ -310,7 +323,7 @@ def test_x0_critic_loss_weights_the_velocity_mse():
             prepared = prepared_batches.actor
             x_s = prepared.latents["visual"]
             sigma = prepared.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
-            x0 = torch.stack([pair["x0"] for pair in batch])
+            x0 = torch.stack([pair["x0"]["visual"] for pair in batch])
             x0_mse = (x_s - sigma * new_pred["visual"] - x0).square().flatten(1).mean(dim=1)
             velocity_mse = (new_pred["visual"] - prepared.extras["target"]["visual"]).square().flatten(1).mean(dim=1)
             torch.testing.assert_close(loss, x0_mse.sum())
@@ -410,8 +423,8 @@ def test_scores_are_x0_at_the_kept_input():
         velocity = x_s + prepared.timesteps_for_model["visual"].view(-1, 1, 1, 1)
         sigma = prepared.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
         for n, pair in enumerate(batch):
-            assert torch.equal(scores[pair["sample_index"]]["x0_fake"], x_s[n] - sigma[n] * velocity[n])
-            assert torch.equal(scores[pair["sample_index"]]["x0_real"], x_s[n] - sigma[n] * velocity[n])
+            assert torch.equal(scores[pair["sample_index"]]["x0_fake"]["visual"], x_s[n] - sigma[n] * velocity[n])
+            assert torch.equal(scores[pair["sample_index"]]["x0_real"]["visual"], x_s[n] - sigma[n] * velocity[n])
 
 
 def test_teacher_runs_cfg_and_the_critic_runs_unguided():
@@ -429,11 +442,11 @@ def test_teacher_runs_cfg_and_the_critic_runs_unguided():
     for n, pair in enumerate(pairs):
         pos, neg = 1.0 + n, -1.0
         torch.testing.assert_close(
-            scores[pair["sample_index"]]["x0_real"], x_s[n] - sigma[n] * (neg + 3.0 * (pos - neg))
+            scores[pair["sample_index"]]["x0_real"]["visual"], x_s[n] - sigma[n] * (neg + 3.0 * (pos - neg))
         )
-        torch.testing.assert_close(scores[pair["sample_index"]]["x0_fake"], x_s[n] - sigma[n] * 2.0 * pos)
-        assert not scores[pair["sample_index"]]["x0_real"].requires_grad
-        assert not scores[pair["sample_index"]]["x0_fake"].requires_grad
+        torch.testing.assert_close(scores[pair["sample_index"]]["x0_fake"]["visual"], x_s[n] - sigma[n] * 2.0 * pos)
+        assert not scores[pair["sample_index"]]["x0_real"]["visual"].requires_grad
+        assert not scores[pair["sample_index"]]["x0_fake"]["visual"].requires_grad
     loss.backward()
     assert ctx.models["transformer"].scale.grad is not None
     assert teacher.scale.grad is None
@@ -466,10 +479,12 @@ def test_scores_outside_the_shard_are_rejected():
 def _generator_pairs(num_pairs):
     return [
         {
-            "latent": torch.randn(LATENT_SHAPE, generator=torch.Generator().manual_seed(n)).to(torch.bfloat16),
-            "x0": torch.zeros(LATENT_SHAPE),
-            "timestep": 750.0 - 250.0 * n,
-            "sigma": 0.75 - 0.25 * n,
+            "latent": {
+                "visual": torch.randn(LATENT_SHAPE, generator=torch.Generator().manual_seed(n)).to(torch.bfloat16)
+            },
+            "x0": {"visual": torch.zeros(LATENT_SHAPE)},
+            "timestep": {"visual": torch.tensor(750.0 - 250.0 * n)},
+            "sigma": {"visual": torch.tensor(0.75 - 0.25 * n)},
             "denoising_env": DenoisingEnv(pos_cond_kwargs=_cond(1.0 + n), neg_cond_kwargs=None),
             "sample_index": 100 + n,
             "step_index": n,
@@ -485,7 +500,7 @@ def _metrics():
 def _loss(ctx, pairs, x0):
     """dmd2_loss_formula with the student predicting ``x0`` from each pair's rollout input."""
     prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
-    sigmas = prepared.extras["sigmas"].view(-1, 1, 1, 1)
+    sigmas = prepared.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
     new_pred = {"visual": (prepared.latents["visual"] - x0) / sigmas}
     metrics = _metrics()
     return (
@@ -506,7 +521,7 @@ def _loss(ctx, pairs, x0):
 
 def _scores(pairs, x0_real, x0_fake):
     return {
-        pair["sample_index"]: {"x0_real": real, "x0_fake": fake}
+        pair["sample_index"]: {"x0_real": {"visual": real}, "x0_fake": {"visual": fake}}
         for pair, real, fake in zip(pairs, x0_real, x0_fake, strict=True)
     }
 
@@ -518,9 +533,9 @@ def test_generator_batch_is_the_student_step_on_its_input():
     prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
 
     assert prepared.model is ctx.models["transformer"]
-    assert torch.equal(prepared.latents["visual"], torch.stack([pair["latent"] for pair in pairs]).float())
+    assert torch.equal(prepared.latents["visual"], torch.stack([pair["latent"]["visual"] for pair in pairs]).float())
     assert prepared.timesteps["visual"].tolist() == [750.0, 500.0]
-    assert prepared.extras["sigmas"].tolist() == [0.75, 0.5]
+    assert prepared.extras["sigmas"]["visual"].tolist() == [0.75, 0.5]
     assert prepared.pos_cond["encoder_hidden_states"][:, 0, 0].tolist() == [1.0, 2.0]
     assert not prepared.use_cfg and prepared.neg_cond is None
 
@@ -597,7 +612,7 @@ def test_gaussian_student_moves_toward_the_teacher():
 def test_trainer_and_rollout_x0_diff_is_recorded():
     ctx = _ctx()
     pairs = _generator_pairs(2)
-    x0 = torch.stack([pair["x0"] for pair in pairs]) + 0.25
+    x0 = torch.stack([pair["x0"]["visual"] for pair in pairs]) + 0.25
     ctx = dataclasses.replace(ctx, external_data={"critic": _scores(pairs, x0, x0)})
 
     _, metrics = _loss(ctx, pairs, x0)
@@ -611,7 +626,7 @@ def test_health_metrics_are_recorded_overall_and_per_step():
     ctx = _ctx()
     pairs = _generator_pairs(2)
     # Pair n stopped at step n: x0 = 0.5 + n against a teacher x0 of 0 and a critic x0 of 0.25.
-    x0 = torch.stack([pair["x0"] for pair in pairs]) + torch.tensor([0.5, 1.5]).view(2, 1, 1, 1)
+    x0 = torch.stack([pair["x0"]["visual"] for pair in pairs]) + torch.tensor([0.5, 1.5]).view(2, 1, 1, 1)
     ctx = dataclasses.replace(
         ctx,
         external_data={"critic": _scores(pairs, torch.zeros(2, *LATENT_SHAPE), torch.full((2, *LATENT_SHAPE), 0.25))},
@@ -709,8 +724,10 @@ def test_under_original_the_formula_keeps_the_x0_of_the_actor_forward_batch():
     sigma = scoring.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
     critic_velocity = x_s + scoring.timesteps_for_model["visual"].view(-1, 1, 1, 1)
     for n, pair in enumerate(pairs):
-        assert torch.equal(scores[pair["sample_index"]]["x0_fake"], x_s[n] - sigma[n] * critic_velocity[n])
-        torch.testing.assert_close(scores[pair["sample_index"]]["x0_real"], x_s[n] - sigma[n] * 2.0 * (1.0 + n))
+        assert torch.equal(scores[pair["sample_index"]]["x0_fake"]["visual"], x_s[n] - sigma[n] * critic_velocity[n])
+        torch.testing.assert_close(
+            scores[pair["sample_index"]]["x0_real"]["visual"], x_s[n] - sigma[n] * 2.0 * (1.0 + n)
+        )
     # The loss is still the SFT loss of the training forward.
     sft_loss = sft_loss_formula(
         ctx,
@@ -737,3 +754,253 @@ def test_either_mode_scores_the_last_step_once(critic_scoring):
         before_training = dmd2._is_scored_before_training(ctx, step)
         assert by_training_forward + before_training == (step == CRITIC_STEPS - 1)
     assert dmd2._is_scored_before_training(ctx, CRITIC_STEPS - 1) == (critic_scoring == "original")
+
+
+NARROW_SHAPE = (6,)
+STREAM_SHIFTS = {"wide": FLOW_SHIFT, "narrow": 1.5}
+
+
+class _StreamVelocity(nn.Module):
+    """Per stream, v = scale * x + timestep / 1000: a prediction shows which input and which time it read."""
+
+    def __init__(self, scale=1.0, predicts=("wide", "narrow")):
+        super().__init__()
+        self.scale = nn.Parameter(torch.tensor(float(scale)))
+        self.predicts = predicts
+        self.seen = None
+
+    def forward(self, latents, timesteps):
+        self.seen = (latents, timesteps)
+        return {
+            name: self.scale * latents[name] + timesteps[name].view(-1, *([1] * (latents[name].ndim - 1))) / 1000
+            for name in self.predicts
+            if name in latents
+        }
+
+
+class _TwoStreamConfig(SD3TrainPipelineConfig):
+    primary_stream = "wide"
+
+    def compute_noise_pred(self, *, model, latents_input, timesteps_input, **_):
+        return model(latents_input, timesteps_input)
+
+
+def _stream_ctx(supervised, model=None, **external_data):
+    ctx = _ctx(teacher_guidance_scale=1.0)
+    ctx.args.primary_stream = "wide"
+    ctx.args.fsdp_flow_shift = STREAM_SHIFTS
+    ctx.args.fsdp_supervised_streams = list(supervised)
+    return dataclasses.replace(
+        ctx,
+        models={"transformer": model or _StreamVelocity()},
+        train_pipeline_config=_TwoStreamConfig(),
+        external_data=external_data,
+    )
+
+
+def _stream_critic_pairs(num_pairs):
+    pairs = _pairs(num_pairs, with_neg=False)
+    for n, pair in enumerate(pairs):
+        generator = torch.Generator().manual_seed(1000 + n)
+        pair["x0"] = {
+            "wide": torch.randn(LATENT_SHAPE, generator=generator),
+            "narrow": torch.randn(NARROW_SHAPE, generator=generator),
+        }
+    return pairs
+
+
+def _stream_generator_pairs(num_pairs, streams=("wide", "narrow")):
+    shapes = {"wide": LATENT_SHAPE, "narrow": NARROW_SHAPE}
+    # Each stream stops at the same step on its own grid.
+    sigmas = {"wide": [0.75, 0.5, 0.25], "narrow": [0.6, 0.3, 0.1]}
+    pairs = []
+    for n in range(num_pairs):
+        generator = torch.Generator().manual_seed(2000 + n)
+        drawn = {name: torch.randn((2, *shapes[name]), generator=generator) for name in ("wide", "narrow")}
+        pairs.append(
+            {
+                "latent": {name: drawn[name][0] for name in streams},
+                "x0": {name: drawn[name][1] for name in streams},
+                "timestep": {name: torch.tensor(1000.0 * sigmas[name][n]) for name in streams},
+                "sigma": {name: torch.tensor(sigmas[name][n]) for name in streams},
+                "denoising_env": DenoisingEnv(pos_cond_kwargs=_cond(1.0 + n), neg_cond_kwargs=None),
+                "sample_index": 100 + n,
+                "step_index": n,
+            }
+        )
+    return pairs
+
+
+def _stream_scores(pairs, streams=("wide", "narrow")):
+    shapes = {"wide": LATENT_SHAPE, "narrow": NARROW_SHAPE}
+    scores = {}
+    for n, pair in enumerate(pairs):
+        generator = torch.Generator().manual_seed(3000 + n)
+        drawn = {name: torch.randn((2, *shapes[name]), generator=generator) for name in ("wide", "narrow")}
+        scores[pair["sample_index"]] = {
+            "x0_real": {name: drawn[name][0] for name in streams},
+            "x0_fake": {name: drawn[name][1] for name in streams},
+        }
+    return scores
+
+
+def _stream_loss(ctx, pairs, metrics=None):
+    """dmd2_loss_formula on the student's own forward of the generator batch."""
+    prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
+    new_pred = ctx.models["transformer"](prepared.latents, prepared.timesteps_for_model)
+    return dmd2.dmd2_loss_formula(
+        ctx,
+        pairs,
+        prepared,
+        new_pred=new_pred,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics or _Metrics(),
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+
+
+def test_two_streams_are_scored_each_at_its_own_noisy_input():
+    ctx = _stream_ctx(["wide", "narrow"])
+    pairs = _stream_critic_pairs(2)
+    teacher = _StreamVelocity(scale=2.0)
+
+    inputs = []
+    [(_, prepared_batches, _, _)] = _critic_step(ctx, pairs, CRITIC_STEPS - 1, inputs, teacher=teacher)
+    scores = dmd2.score_last_step_samples(ctx, pairs, inputs)
+
+    prepared = prepared_batches.actor
+    assert prepared.latents.keys() == prepared_batches.teacher.latents.keys() == {"wide", "narrow"}
+    # One grid index, read through each stream's own shift.
+    for name, shift in STREAM_SHIFTS.items():
+        grid = FlowNoiseSchedule.shifted(shift, 1000).sigmas
+        wide_index = [
+            FlowNoiseSchedule.shifted(FLOW_SHIFT, 1000).sigmas.tolist().index(s)
+            for s in prepared.extras["sigmas"]["wide"].tolist()
+        ]
+        assert prepared.extras["sigmas"][name].tolist() == grid[wide_index].tolist()
+    for name in ("wide", "narrow"):
+        x_s = prepared.latents[name]
+        sigma = prepared.extras["sigmas"][name].view(-1, *([1] * (x_s.ndim - 1)))
+        time = prepared.timesteps_for_model[name].view(-1, *([1] * (x_s.ndim - 1))) / 1000
+        assert torch.equal(teacher.seen[0][name], x_s)
+        for n, pair in enumerate(pairs):
+            score = scores[pair["sample_index"]]
+            assert torch.equal(score["x0_fake"][name], (x_s - sigma * (x_s + time))[n])
+            assert torch.equal(score["x0_real"][name], (x_s - sigma * (2.0 * x_s + time))[n])
+
+
+def test_two_stream_generator_loss_is_the_sum_of_each_streams_own():
+    pairs = _stream_generator_pairs(3)
+    scores = _stream_scores(pairs)
+    ctx = _stream_ctx(["wide", "narrow"], critic=scores)
+    loss = _stream_loss(ctx, pairs)
+    loss.backward()
+
+    alone, grad = [], 0.0
+    for name in ("wide", "narrow"):
+        one_stream = _stream_ctx([name], critic=_stream_scores(pairs, streams=(name,)))
+        alone.append(_stream_loss(one_stream, _stream_generator_pairs(3, streams=(name,))))
+        alone[-1].backward()
+        grad = grad + one_stream.models["transformer"].scale.grad
+    assert torch.equal(loss, alone[0] + alone[1])
+    torch.testing.assert_close(ctx.models["transformer"].scale.grad, grad)
+
+
+def test_a_stream_left_out_is_fed_at_its_own_time_and_adds_nothing():
+    """The engine's forward read the stream at every step, so the trained forward must read it too."""
+    pairs = _stream_generator_pairs(3)
+    model = _StreamVelocity()
+    ctx = _stream_ctx(["wide"], model=model, critic=_stream_scores(pairs, streams=("wide",)))
+    metrics = _Metrics()
+    loss = _stream_loss(ctx, pairs, metrics)
+
+    latents, timesteps = model.seen
+    assert torch.equal(latents["narrow"], torch.stack([pair["latent"]["narrow"] for pair in pairs]))
+    assert timesteps["narrow"].tolist() == pytest.approx([600.0, 300.0, 100.0])
+    assert timesteps["wide"].tolist() == [750.0, 500.0, 250.0]
+    one_stream = _stream_ctx(["wide"], critic=_stream_scores(pairs, streams=("wide",)))
+    assert torch.equal(loss, _stream_loss(one_stream, _stream_generator_pairs(3, streams=("wide",))))
+    # Its train-vs-rollout parity is still logged, overall and per step; it has no distillation health to log.
+    assert "x0_mean_abs_diff_narrow" in metrics.seen and "dmd2_grad_abs_mean_narrow" not in metrics.seen
+    assert [metrics.seen[f"x0_mean_abs_diff_step{step}"][1] for step in range(3)] == [2, 2, 2]
+    assert [metrics.seen[f"dmd2_grad_abs_mean_step{step}"][1] for step in range(3)] == [1, 1, 1]
+
+    critic_ctx = _stream_ctx(["wide"])
+    inputs = []
+    [(_, prepared_batches, _, _)] = _critic_step(
+        critic_ctx, _stream_critic_pairs(2), CRITIC_STEPS - 1, inputs, teacher=_StreamVelocity()
+    )
+    assert prepared_batches.teacher.latents.keys() == {"wide", "narrow"}
+    assert all(real.keys() == fake.keys() == {"wide"} for _, real, fake in inputs)
+
+
+def test_a_distilled_stream_the_forward_does_not_predict_is_an_error():
+    """Skipping it, as SFT does for a dataset pair without that target, would train less than the user asked for."""
+    pairs = _stream_generator_pairs(2)
+    model = _StreamVelocity(predicts=("wide",))
+    ctx = _stream_ctx(["wide", "narrow"], model=model, critic=_stream_scores(pairs))
+    with pytest.raises(ValueError, match=r"names \['narrow'\], which the forward does not predict"):
+        _stream_loss(ctx, pairs)
+    with pytest.raises(ValueError, match=r"names \['narrow'\], which the forward does not predict"):
+        _critic_step(_stream_ctx(["wide", "narrow"], model=model), _stream_critic_pairs(2), 0, [])
+
+
+def test_x0_critic_loss_is_taken_per_stream():
+    ctx = _stream_ctx(["wide", "narrow"])
+    ctx.args.dmd2_critic_loss_space = "x0"
+    pairs = _stream_critic_pairs(2)
+
+    [(_, prepared_batches, new_pred, loss)] = _critic_step(ctx, pairs, 0, [])
+
+    prepared = prepared_batches.actor
+    expected = 0.0
+    for name in ("wide", "narrow"):
+        x_s = prepared.latents[name]
+        sigma = prepared.extras["sigmas"][name].view(-1, *([1] * (x_s.ndim - 1)))
+        x0 = torch.stack([pair["x0"][name] for pair in pairs])
+        expected = expected + (x_s - sigma * new_pred[name] - x0).square().flatten(1).mean(dim=1).sum()
+    torch.testing.assert_close(loss, expected)
+
+
+def test_several_streams_also_log_each_streams_own_health():
+    pairs = _stream_generator_pairs(2)
+    ctx = _stream_ctx(["wide", "narrow"], critic=_stream_scores(pairs))
+    metrics = new_metric_buffer(
+        None, torch.device("cpu"), ["transformer"], num_rollout_steps=4, streams=("wide", "narrow")
+    )
+    loss = _stream_loss(ctx, pairs, metrics)
+
+    reduced = metrics.reduce()
+    per_stream = (
+        "loss",
+        "dmd2_grad_abs_mean",
+        "dmd2_score_gap_abs_mean",
+        "dmd2_teacher_dist_abs_mean",
+        "x0_mean_abs_diff",
+    )
+    for key in per_stream:
+        assert {key, f"{key}_wide", f"{key}_narrow"} <= reduced.keys()
+    assert reduced["loss"] == pytest.approx(float(loss) / len(pairs))
+    assert reduced["loss"] == pytest.approx(reduced["loss_wide"] + reduced["loss_narrow"])
+    # The keys over the streams average them; the per-step keys are over the streams too.
+    assert reduced["dmd2_grad_abs_mean"] == pytest.approx(
+        (reduced["dmd2_grad_abs_mean_wide"] + reduced["dmd2_grad_abs_mean_narrow"]) / 2
+    )
+    assert "dmd2_grad_abs_mean_step0" in reduced and "dmd2_grad_abs_mean_step0_wide" not in reduced
+
+
+def test_the_primary_stream_draws_the_noise_it_draws_alone():
+    """The primary stream keeps the single-stream seed whatever it is called, so a family's draws do not move when
+    its second stream starts being fed."""
+    ctx = _stream_ctx(["wide", "narrow"])
+    pairs = _stream_critic_pairs(4)
+    both = dmd2.prepare_critic_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0).actor
+
+    for pair in pairs:
+        del pair["x0"]["narrow"]
+    alone = dmd2.prepare_critic_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0).actor
+
+    assert torch.equal(both.latents["wide"], alone.latents["wide"])
+    assert torch.equal(both.extras["sigmas"]["wide"], alone.extras["sigmas"]["wide"])

@@ -17,13 +17,14 @@ several it must name them. One --diffusion-sde-type value is the dynamics of tho
 out as ode; Flow-GRPO trains exactly the streams rolled out with noise.
 
 A model whose forward reads a second stream rolls it out under every rollout loss, without --rollout-extra-streams;
-SFT sends no rollout request. NFT and DMD2 still train the primary stream alone.
+SFT sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it is told to and
+noises every stream of the run for its critic, so it needs a --fsdp-flow-shift for each.
 MiniMax H3 is such a model: its recipes train the video, so its audio stream is requested as ode.
 
 --rollout-extra-streams on top of a recipe:
 
-    a stream the model trains, under policy_loss or custom_loss        --> accepted
-    a stream it does not train / named twice / under nft                --> rejected
+    a stream the model trains, under policy_loss, custom_loss or dmd2  --> accepted
+    a stream it does not train / named twice / under nft or sft_loss    --> rejected
 
 The arguments pass through load_fsdp_args, set_default_diffusion_args and miles_validate_args exactly as parse_args
 runs them, so a validator that reads a value the defaults no longer fill fails here, not on the launch node.
@@ -64,7 +65,7 @@ ARGV_BY_LOSS_TYPE = {
     ),
     "dmd2": COMMON_ARGV
     + "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 --dmd2-critic-steps-per-rollout 2 "
-    "--fsdp-flow-shift visual=3.0 --diffusion-sde-type ode --diffusion-guidance-scale 1.0 --rm-type none "
+    "--fsdp-flow-shift main=3.0 --diffusion-sde-type ode --diffusion-guidance-scale 1.0 --rm-type none "
     "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step",
 }
 
@@ -126,7 +127,8 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
     # SFT supervises the streams of its dataset pairs and names none of the run's.
     supervised = "" if loss_type == "sft_loss" else " --fsdp-supervised-streams main"
-    args = parse(ARGV_BY_LOSS_TYPE[loss_type] + supervised)
+    shifts = " --fsdp-flow-shift main=3.0,side=2.0" if loss_type == "dmd2" else ""
+    args = parse(ARGV_BY_LOSS_TYPE[loss_type] + supervised + shifts)
     assert args.extra_streams == ["side"]
     assert args.rollout_extra_streams == []
 
@@ -153,14 +155,26 @@ def test_a_config_lists_a_stream_as_a_forward_stream_or_as_a_flag_stream_not_bot
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --fsdp-supervised-streams main")
 
 
-@pytest.mark.parametrize("loss_type", ["nft", "dmd2"])
-def test_nft_and_dmd2_train_the_primary_stream_alone(parse, monkeypatch, loss_type):
-    """Their converters and forwards read the primary stream; a second supervised stream would be named, not trained."""
+def test_nft_trains_the_primary_stream_alone(parse, monkeypatch):
+    """Its converter and forward read the primary stream; a second supervised stream would be named, not trained."""
     monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
     with pytest.raises(ValueError, match="trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main,side")
+        parse(ARGV_BY_LOSS_TYPE["nft"] + " --fsdp-supervised-streams main,side")
     with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
-        parse(ARGV_BY_LOSS_TYPE[loss_type])
+        parse(ARGV_BY_LOSS_TYPE["nft"])
+
+
+@pytest.mark.parametrize("supervised", ["main", "side", "main,side"])
+def test_dmd2_distills_the_streams_it_is_told_to(parse, monkeypatch, supervised):
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    argv = ARGV_BY_LOSS_TYPE["dmd2"] + f" --fsdp-supervised-streams {supervised}"
+    args = parse(argv + " --fsdp-flow-shift main=3.0,side=2.0")
+    assert args.fsdp_supervised_streams == supervised.split(",")
+    # The critic noises a stream whether or not it is distilled.
+    with pytest.raises(ValueError, match=r"one shift for each of \['main', 'side'\]"):
+        parse(argv)
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(ARGV_BY_LOSS_TYPE["dmd2"] + " --fsdp-flow-shift main=3.0,side=2.0")
 
 
 def test_h3_rolls_out_its_audio_stream_as_ode_when_the_video_is_trained(parse, monkeypatch):
@@ -188,8 +202,9 @@ def test_h3_rolls_out_its_audio_stream_as_ode_when_the_video_is_trained(parse, m
     with pytest.raises(ValueError, match="forward always reads"):
         parse(h3("policy_loss") + " --fsdp-supervised-streams visual --rollout-extra-streams audio")
 
-    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
+    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual,audio --fsdp-flow-shift visual=5.0,audio=1.25")
     assert args.extra_streams == ["audio"]
+    assert args.diffusion_sde_type == {"visual": "ode", "audio": "ode"}
     assert args.rollout_extra_stream_sde_args == {}
 
 
@@ -373,7 +388,6 @@ def test_one_kl_beta_over_ode_and_scored_streams_is_rejected(parse, kl_beta, los
         pytest.param("policy_loss", "audio", "trains the extra streams", id="a stream the model cannot train"),
         pytest.param("policy_loss", "echo,echo", "twice", id="a stream named twice"),
         pytest.param("nft", "echo", "reads the primary stream alone", id="nft: its converter drops the stream"),
-        pytest.param("dmd2", "echo", "reads the primary stream alone", id="dmd2: its converter drops the stream"),
         pytest.param("sft_loss", "echo", "reads the primary stream alone", id="sft: its converter drops the stream"),
     ],
 )
@@ -381,6 +395,16 @@ def test_extra_rollout_streams_that_would_not_be_trained_are_rejected(parse, los
     """Each of these would otherwise fail after the engine loaded, or roll a stream out that nothing trains on."""
     with pytest.raises(ValueError, match=match):
         parse(ARGV_BY_LOSS_TYPE[loss_type] + f" --rollout-extra-streams {extra_streams}")
+
+
+def test_dmd2_reads_a_stream_named_by_flag_like_any_other(parse):
+    """The DMD2 converter and losses are written over the run's streams, wherever a stream comes from."""
+    args = parse(
+        ARGV_BY_LOSS_TYPE["dmd2"]
+        + " --rollout-extra-streams echo --fsdp-supervised-streams main,echo --fsdp-flow-shift main=3.0,echo=2.0"
+    )
+    assert args.extra_streams == ["echo"]
+    assert args.fsdp_supervised_streams == ["main", "echo"]
 
 
 def test_a_stream_named_twice_in_a_per_stream_flag_is_rejected(parse, capsys):
