@@ -42,7 +42,11 @@ def prepare(args: ScriptArgs) -> str:
 
 def execute(args: ScriptArgs, data_dir: str) -> None:
     run_name = f"diffusion_grpo_ltx23{'_av' if args.audio else ''}_pickscore_{U.create_run_id()}"
-    stream_args = "--diffusion-model-family ltx_av " if args.audio else "--rollout-patch-group ltx "
+    stream_args = (
+        "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio "
+        if args.audio
+        else "--rollout-patch-group ltx "
+    )
 
     ckpt_args = (
         f"--hf-checkpoint {MODEL} --diffusion-task t2v --save {args.output_dir}/{run_name}/ckpt --save-interval 50 "

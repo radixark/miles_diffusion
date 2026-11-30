@@ -7,7 +7,9 @@
     A.positions                  == the engine's audio RoPE coordinates, kept in fp32
     validate_args                --> each family asserts the patch group its forward needs; no engine SP for ltx_av
     an LTX checkpoint name        --> the video-only family ltx; ltx_av is named, by key or by config path
-    an ltx_av command line        --> passes the real parser and asks the engine for the audio stream
+    an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
+                                     streams it trains, and can train the video alone with the audio written as ode
+    audio-video streams on ltx    --> the error names the config the checkpoint name resolved
     ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
@@ -30,8 +32,8 @@ import torch
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXTrainPipelineConfig
 from miles.backends.fsdp_utils.models.ltx.positions import prepare_audio_positions, prepare_video_positions
 
-# The command line of an audio-video run.
-AUDIO_VIDEO = "--diffusion-model-family ltx_av"
+# The command line of an audio-video run: the family, and the streams the main objective trains.
+AUDIO_VIDEO = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio"
 HEIGHT, WIDTH, NUM_FRAMES, FPS = 64, 96, 9, 24  # 2 x 2 x 3 latent grid -> 12 video tokens
 NUM_AUDIO_FRAMES = 7
 
@@ -396,9 +398,23 @@ class TestValidateArgs:
 
     def test_the_audio_video_config_named_by_path_reads_the_same_streams(self, monkeypatch):
         path = "miles.backends.fsdp_utils.configs.ltx.LTXAVTrainPipelineConfig"
-        args = _parse(monkeypatch, f"--train-pipeline-config-path {path}")
+        args = _parse(monkeypatch, f"--train-pipeline-config-path {path} --fsdp-supervised-streams visual,audio")
         assert args.diffusion_model_family is None
         assert args.forward_extra_streams == ["audio"]
+
+    def test_the_audio_video_family_can_train_the_video_alone(self, monkeypatch):
+        """The audio then rolls out without noise and still conditions the joint forward."""
+        video_alone = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual"
+        with pytest.raises(ValueError, match=r"rolls \['audio'\] out as sde or cps"):
+            _parse(monkeypatch, video_alone)
+        args = _parse(monkeypatch, f"{video_alone} --diffusion-sde-type visual=cps,audio=ode")
+        assert args.diffusion_sde_type == {"visual": "cps", "audio": "ode"}
+        assert args.sde_step_backend_path.keys() == {"visual"}
+
+    def test_audio_video_streams_named_for_the_video_only_family_point_at_its_config(self, monkeypatch):
+        """An old audio-video command line minus its removed flag resolves ltx by name and stops here first."""
+        with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
+            _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
     def test_a_parsed_command_line_reaches_the_ltx_checks(self, monkeypatch):
         """The rules are tested on hand-built namespaces; a parser that no longer called them would roll audio out

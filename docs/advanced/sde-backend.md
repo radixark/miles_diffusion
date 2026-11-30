@@ -42,9 +42,11 @@ schedules use the same `sde` backend with a tuned η
 ### Per latent stream
 
 When the model's forward reads several latent streams (an audio-video model, for example), each can roll out with its own
-transition: `--diffusion-sde-type visual=cps,audio=ode`, `--diffusion-noise-level visual=0.7,audio=0.3`. A single
-value applies to every stream; a per-stream value must name each stream of the run. Flow-GRPO scores a step as one
-action over the streams it scores:
+transition: `--diffusion-sde-type visual=cps,audio=ode`, `--diffusion-noise-level visual=0.7,audio=0.3`.
+A single value applies to every stream; a per-stream value must name each stream of the run.
+`--fsdp-supervised-streams` names the streams the main objective trains; under Flow-GRPO they have to be exactly
+the streams rolled out with `sde` or `cps`, so a stream that is fed but not trained is written out as `ode`.
+Flow-GRPO scores a step as one action over the streams it scores:
 
 - An `ode` stream is not scored. It still rolls out and conditions the joint forward, and its model output is still
   compared with the rollout's.
@@ -133,7 +135,8 @@ applied per sample, which is what makes the correction exact for the clipped obj
 --diffusion-score-centering --diffusion-debug-mode
 ```
 
-- Requires `--loss-type policy_loss`, `--diffusion-sde-type sde` with the default backend,
+- Requires `--loss-type policy_loss`, one stream on `--diffusion-sde-type sde` with the default backend (any other
+  stream on `ode`),
   `0 < --diffusion-clip-range < 1`, and `--diffusion-debug-mode`: the engine returns `μ_q`
   (`rollout_prev_sample_means`) and the step's noise std (`rollout_noise_std_devs`) only there.
 - The PPO denominator must be the engine's own log-prob, so `--diffusion-recompute-old-log-prob`

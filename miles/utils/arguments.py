@@ -91,6 +91,28 @@ def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple
     return {stream_name: values[stream_name] for stream_name in streams}
 
 
+def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str) -> list[str]:
+    """The streams the main objective trains. A rollout loss on a forward that reads several has to name them."""
+    supervised = args.fsdp_supervised_streams
+    if args.loss_type == "sft_loss":
+        # An SFT pair comes from a dataset: these are supervised among the streams it carries.
+        return ["visual", "audio"] if supervised is None else supervised
+    if supervised is None:
+        if len(streams) > 1:
+            raise ValueError(
+                f"{config_name}'s forward reads the streams {list(streams)}: name the ones the main objective trains "
+                f'with --fsdp-supervised-streams, "{",".join(streams)}" for every stream or "{args.primary_stream}" '
+                "for that stream alone"
+            )
+        return [args.primary_stream]
+    if len(set(supervised)) != len(supervised) or not set(supervised) <= set(streams):
+        raise ValueError(
+            f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
+            f"got {supervised}"
+        )
+    return supervised
+
+
 # The removed --rollout-extra-streams and the value resolved from the model config: neither is a key a config file sets.
 _STREAM_LIST_KEYS = ("rollout_extra_streams", "forward_extra_streams")
 
@@ -227,11 +249,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--fsdp-supervised-streams",
                 type=parse_stream_names,
-                default=["visual", "audio"],
+                default=None,
                 help=(
-                    'Comma-separated latent streams the SFT loss supervises, e.g. "visual,audio", among those the '
-                    "pair carries. A stream left out is still noised and fed to the DiT, keeping its native joint "
-                    "input, but adds no loss. RL trajectories carry the streams the model's forward reads."
+                    'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
+                    "them, Flow-GRPO scores them. A stream left out is still fed to the DiT, keeping its native joint "
+                    "input, but the main objective skips it. SFT defaults to visual,audio among the streams the pair "
+                    "carries; a rollout loss on a model whose forward reads several streams must name them."
                 ),
             )
             parser.add_argument(
@@ -451,7 +474,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default="sde",
                 help=(
                     "Rollout dynamics: sde, cps or ode. One value for every latent stream, or one per stream, "
-                    'e.g. "visual=cps,audio=ode"; Flow-GRPO scores only the non-ode streams.'
+                    'e.g. "visual=cps,audio=ode"; Flow-GRPO scores only the non-ode streams, which have to be '
+                    "the --fsdp-supervised-streams."
                 ),
             )
             parser.add_argument(
@@ -1981,9 +2005,12 @@ def validate_score_centering_args(args) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("--diffusion-score-centering is only supported for policy_loss / Flow-GRPO")
-    if set(args.diffusion_sde_type.values()) != {"sde"} or args.sde_step_backend_path is not None:
+    scored_sde_types = [sde_type for sde_type in args.diffusion_sde_type.values() if sde_type != "ode"]
+    if scored_sde_types != ["sde"] or args.sde_step_backend_path is not None:
         raise ValueError(
-            "--diffusion-score-centering requires --diffusion-sde-type sde with the default SDE step backend"
+            "--diffusion-score-centering closes one stream's Gaussian integral: it requires one stream on "
+            "--diffusion-sde-type sde with the default SDE step backend and any other stream on ode, got "
+            f"{args.diffusion_sde_type}"
         )
     if not args.diffusion_debug_mode:
         raise ValueError(
@@ -1996,11 +2023,6 @@ def validate_score_centering_args(args) -> None:
     if not 0.0 < args.diffusion_clip_range < 1.0:
         raise ValueError(
             f"--diffusion-score-centering requires 0 < --diffusion-clip-range < 1, got {args.diffusion_clip_range}"
-        )
-    if args.forward_extra_streams:
-        raise ValueError(
-            "--diffusion-score-centering closes one stream's Gaussian integral; this model's forward also reads "
-            f"{args.forward_extra_streams}"
         )
 
 
@@ -2080,6 +2102,21 @@ def validate_train_sde_backend(args) -> None:
         raise ValueError(
             "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DMD2 or a custom loss formula; "
             "the Flow-GRPO loss needs an sde or cps rollout of at least one stream"
+        )
+    supervised = args.fsdp_supervised_streams
+    unscored = [stream_name for stream_name in supervised if stream_name not in scored]
+    if unscored and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            "the Flow-GRPO loss trains a stream through the log-probs of its sde or cps steps: "
+            f"--fsdp-supervised-streams {unscored} roll out as ode (--diffusion-sde-type {sde_types})"
+        )
+    # A scored stream left out of the ratio would be sampled without being accounted for.
+    unsupervised = [stream_name for stream_name in scored if stream_name not in supervised]
+    if unsupervised and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-sde-type {sde_types} rolls {unsupervised} out as sde or cps, and "
+            f"--fsdp-supervised-streams {supervised} leaves them out: a stream that is fed and not trained "
+            "rolls out as ode"
         )
     # At a zero noise level a stream samples its own mean: a log-density has no noise to normalize by, and a
     # constant-free term only measures how far the new mean moved from the old one, which carries no reward signal.
@@ -2287,6 +2324,7 @@ def miles_validate_args(args):
             f"--loss-type {args.loss_type} converter reads the primary stream alone"
         )
     streams = (args.primary_stream, *args.forward_extra_streams)
+    args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls.__name__)
     args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
