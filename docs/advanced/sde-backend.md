@@ -31,7 +31,7 @@ Implementation: `miles/backends/fsdp_utils/sde_step_backend.py`. Override with
 
 | Formulation | `--diffusion-sde-type` | Backend | Notes |
 |---|---|---|---|
-| Flow-SDE | `sde` (default) | `FlowSdeStepBackend` | Transition noise std η·√(σ/(1−σ))·√(−dt) with the rollout's recorded σ (the grid's second σ replaces the denominator's σ at σ = 1); [Flow-GRPO](https://arxiv.org/abs/2505.05470) |
+| Flow-SDE | `sde` (default) | `FlowSdeStepBackend` | Transition noise std η·√(σ/(1−σ))·√(−dt) with the rollout's recorded σ (the grid's second σ replaces the denominator's σ at σ = 1); [Flow-GRPO](https://arxiv.org/abs/2505.05470). Rejected under DMD2, whose stop step must land on x0 |
 | CPS | `cps` | `CpsSdeStepBackend` | Transition noise std σ_next·sin(η·π/2); log-prob is −(x−μ)², without the Gaussian constants or the 1/(2σ²) scale (forces `--diffusion-log-prob-no-const`); [FlowCPS](https://arxiv.org/abs/2509.05952) |
 | ODE | `ode` | none | Deterministic; NFT, DMD2 or a custom loss formula only, or a stream that Flow-GRPO does not score (see below) — a Flow-GRPO run with every stream `ode` is rejected at parse time |
 

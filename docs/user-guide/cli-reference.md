@@ -199,7 +199,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-h3-aspect-ratio` | str | `16:9` | MiniMax H3 only: `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`. |
 | `--diffusion-h3-duration-seconds` | float | `5.0` | MiniMax H3 only: rollout duration, 4.0–15.0 s. |
 | `--diffusion-audio-flow-shift` | float | `3.0` | MiniMax H3 only: audio flow shift for rollout. |
-| `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. One value for the supervised streams (the rest roll out as `ode`) or one per stream (`visual=cps,audio=ode`); Flow-GRPO does not score an `ode` stream ([SDE Step Backends](../advanced/sde-backend.md)). |
+| `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. One value for the supervised streams (the rest roll out as `ode`) or one per stream (`visual=cps,audio=ode`); Flow-GRPO does not score an `ode` stream, and `dmd2` takes `ode` or `cps` ([SDE Step Backends](../advanced/sde-backend.md)). |
 | `--sde-step-backend-path` | str | – | Custom dynamics. See [SDE backends](#sde-step-backends). |
 | `--diffusion-num-sde-steps` | int | `0` | Read by the step strategy. |
 | `--diffusion-sde-window-range` | `"lo,hi"` | – | For `sde_window`. Defaults to `[0, num_inference_steps)`. |

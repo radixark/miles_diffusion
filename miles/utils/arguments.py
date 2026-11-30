@@ -2198,6 +2198,12 @@ def validate_dmd2_args(args) -> None:
             f"--loss-type dmd2 noises every stream of the run on the critic's sigma grid: --fsdp-flow-shift takes "
             f"one shift for each of {list(streams)}, got {args.fsdp_flow_shift}"
         )
+    noised = [stream_name for stream_name in streams if args.diffusion_sde_type[stream_name] == "sde"]
+    if noised:
+        raise ValueError(
+            "--loss-type dmd2 reads the stop step's output as the student's x0, and an sde step adds noise to it: "
+            f"roll {noised} out with --diffusion-sde-type ode or cps"
+        )
     min_sigma, max_sigma = args.dmd2_score_sigma_range
     if not 0 <= min_sigma < max_sigma <= 1:
         raise ValueError(f"--dmd2-score-sigma-range needs 0 <= MIN < MAX <= 1, got {min_sigma} {max_sigma}")

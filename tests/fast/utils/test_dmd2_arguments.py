@@ -7,7 +7,8 @@
                       takes --dmd2-critic-steps-per-rollout steps over each DP shard
     other losses  ──► --critic-load / --critic-lr have no consumer and are rejected
     teacher score ──► CFG --dmd2-teacher-guidance-scale >= 1
-    actor         ──► unguided rollouts, one step per rollout, no old-log-prob recompute (no ratio)
+    actor         ──► unguided rollouts stepped without noise (ode or cps: the stop step's output is x0),
+                      one step per rollout, no old-log-prob recompute (no ratio)
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -34,6 +35,7 @@ def _args(**overrides):
         fsdp_flow_shift={"visual": 3.0},
         primary_stream="visual",
         extra_streams=[],
+        diffusion_sde_type={"visual": "ode"},
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,
         use_lora=False,
@@ -113,6 +115,11 @@ def test_valid_dmd2_args_pass_unchanged():
     assert vars(args) == original
 
 
+def test_a_cps_stop_step_is_accepted():
+    """Its noise std is sigma_next * sin(...), zero on the step to sigma 0, so it lands on x0 as ode does."""
+    validate_dmd2_args(_args(diffusion_sde_type={"visual": "cps"}))
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -123,6 +130,15 @@ def test_valid_dmd2_args_pass_unchanged():
         ({"fsdp_flow_shift": {"audio": 3.0}}, r"one shift for each of \['visual'\]"),
         ({"fsdp_flow_shift": {"visual": 3.0, "audio": 2.0}}, r"one shift for each of \['visual'\]"),
         ({"extra_streams": ["audio"]}, r"one shift for each of \['visual', 'audio'\]"),
+        ({"diffusion_sde_type": {"visual": "sde"}}, r"roll \['visual'\] out with --diffusion-sde-type ode or cps"),
+        (
+            {
+                "extra_streams": ["audio"],
+                "fsdp_flow_shift": {"visual": 3.0, "audio": 2.0},
+                "diffusion_sde_type": {"visual": "ode", "audio": "sde"},
+            },
+            r"roll \['audio'\] out with --diffusion-sde-type ode or cps",
+        ),
         ({"dmd2_score_sigma_range": [0.5, 0.5]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [0.9, 0.1]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [-0.1, 0.5]}, "0 <= MIN < MAX <= 1"),
