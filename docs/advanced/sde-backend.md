@@ -41,7 +41,7 @@ schedules use the same `sde` backend with a tuned η
 
 ### Per latent stream
 
-With `--rollout-extra-streams` (an audio-video model, for example), each latent stream can roll out with its own
+On a run over several latent streams (an audio-video model, for example), each latent stream can roll out with its own
 transition: `--diffusion-sde-type visual=cps,audio=ode`, `--diffusion-noise-level visual=0.7,audio=0.3`.
 `--fsdp-supervised-streams` names the streams the main objective trains; under Flow-GRPO they are exactly the
 streams rolled out with noise. A single `--diffusion-sde-type` value goes to them and every other stream rolls out

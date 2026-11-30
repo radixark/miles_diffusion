@@ -16,8 +16,9 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled (the rollout
-records no audio trajectory), so audio follows whatever the shared layers learn -- listen to the media.
+Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled (DMD2 does not
+read the audio trajectory the rollout records), so audio follows whatever the shared layers learn --
+listen to the media.
 
 Prompts: the 248,219 unique VidProM prompts (248,221 lines) of vidprom_filtered_extended.txt (the list Self-Forcing, NVlabs/rcm
 and FastVideo's Wan data-free DMD train on), downloaded at a pinned revision and split here
@@ -182,6 +183,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         f"--diffusion-h3-duration-seconds {args.duration_seconds} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
+        "--fsdp-supervised-streams visual "
         # H3 drops fps from the request; this sets the playback rate of the logged and saved media.
         "--diffusion-fps 24 "
     )

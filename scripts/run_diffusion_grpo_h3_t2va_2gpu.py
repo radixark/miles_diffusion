@@ -116,6 +116,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-guidance-scale 1.0 "
         "--diffusion-noise-level 0.7 "
         "--diffusion-sde-type sde "
+        # The reward reads the video alone: audio is rolled out as ode and fed to the forward, not scored.
+        "--fsdp-supervised-streams visual "
         "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
         "--diffusion-num-sde-steps 2 "
         "--diffusion-sde-window-range 1,4 "

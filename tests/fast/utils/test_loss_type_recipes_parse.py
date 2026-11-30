@@ -18,6 +18,7 @@ out as ode; Flow-GRPO trains exactly the streams rolled out with noise.
 
 A model whose forward reads a second stream rolls it out under every rollout loss, without --rollout-extra-streams;
 SFT sends no rollout request. NFT and DMD2 still train the primary stream alone.
+MiniMax H3 is such a model: its recipes train the video, so its audio stream is requested as ode.
 
 --rollout-extra-streams on top of a recipe:
 
@@ -160,6 +161,36 @@ def test_nft_and_dmd2_train_the_primary_stream_alone(parse, monkeypatch, loss_ty
         parse(ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main,side")
     with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
         parse(ARGV_BY_LOSS_TYPE[loss_type])
+
+
+def test_h3_rolls_out_its_audio_stream_as_ode_when_the_video_is_trained(parse, monkeypatch):
+    """Without a controller on the audio stream, the trainer could not feed the forward the audio rows the rollout saw."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+
+    def h3(loss_type: str) -> str:
+        return ARGV_BY_LOSS_TYPE[loss_type].replace("--diffusion-task t2i", "--diffusion-task t2va") + (
+            " --diffusion-guidance-scale 1.0"
+        )
+
+    args = parse(h3("policy_loss") + " --fsdp-supervised-streams visual")
+    assert args.extra_streams == ["audio"]
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+    assert args.sde_step_backend_path.keys() == {"visual"}
+    assert args.rollout_extra_stream_sde_args == {
+        "audio": {"rollout_sde_type": "ode", "rollout_noise_level": 0.7, "rollout_log_prob_no_const": True}
+    }
+
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(h3("policy_loss"))
+    with pytest.raises(ValueError, match="forward always reads"):
+        parse(h3("policy_loss") + " --fsdp-supervised-streams visual --rollout-extra-streams audio")
+
+    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
+    assert args.extra_streams == ["audio"]
+    assert args.rollout_extra_stream_sde_args == {}
 
 
 @pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
