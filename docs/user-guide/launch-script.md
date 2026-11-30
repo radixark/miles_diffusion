@@ -265,6 +265,8 @@ Reward workers (`--pickscore-num-workers 4 --pickscore-num-gpus-per-worker 0.25`
 | Stale engine hijacks the port | Killing a driver by name leaves its spawned engine alive; the next driver's health check talks to the old, unpatched server while the new one dies on `EADDRINUSE`. Between runs kill by GPU pid and check `nvidia-smi` shows no compute processes |
 | Version strings lie under editable installs | `pip show sglang` reports the install-time commit; trust `git rev-parse HEAD` in the checkout (or the `-e git+...@<sha>` line in `pip freeze`) |
 | Weight-sync bucket | `--update-weight-buffer-size 4294967296` (4 GiB). In one documented A14B run, 512 MiB took ~92 s and 4 GiB ~15 s; these are run-specific observations, not a benchmark guarantee. |
+| Checkpoints need storage every node sees | Every rank writes its own shard of a checkpoint, on its own node: `--save` (the recipes put it under `--output-dir`) must be a path shared by all training nodes. Rank 0, which also writes the train metrics, is on the node with the lowest IP, not necessarily the head |
+| Hostname resolves to loopback | When `hostname -i` lists `127.0.1.1` first, the train actors' Gloo group advertises it and ranks on the other node fail with `Gloo connectFullMesh failed ... Connection refused, remote=[127.0.1.1]`. Export `GLOO_SOCKET_IFNAME` and `NCCL_SOCKET_IFNAME` with the interface that carries the node IP (e.g. `bond0`) before launching; the launcher forwards both to the actors |
 | Determinism env vars are trainer-side | `--deterministic-mode` sets `NCCL_DETERMINISTIC` and `CUBLAS_WORKSPACE_CONFIG` on the FSDP actors; check rollout parity with `train/model_output_mean_abs_diff` |
 
 ## Next
