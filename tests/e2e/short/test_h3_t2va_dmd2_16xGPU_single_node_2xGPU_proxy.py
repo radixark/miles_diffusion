@@ -51,5 +51,6 @@ register_e2e_ci(
         # The key above weights the streams by their element counts, so it is almost all video.
         "train/x0_mean_abs_diff_visual",
         "train/x0_mean_abs_diff_audio",
+        "train/dmd2_grad_abs_mean_audio",
     ],
 )

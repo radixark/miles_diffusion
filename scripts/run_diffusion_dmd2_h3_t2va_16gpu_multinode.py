@@ -16,9 +16,10 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled
-(--fsdp-supervised-streams visual): the audio rows are fed to the student, the critic and the teacher
-and add no loss, so audio follows whatever the shared layers learn -- listen to the media.
+Deviations: 768p 16:9 only (FastH3 mixes shapes). Both streams are distilled (--fsdp-supervised-streams
+visual,audio): the critic and the teacher score the audio on its own grid, shift 1.25, which keeps the two
+clocks paired as the rollout pairs them (12 : 3 = 5 : 1.25). The audio side has no reference recipe to
+follow and is not validated -- listen to the media.
 
 Prompts: the 248,219 unique VidProM prompts (248,221 lines) of vidprom_filtered_extended.txt (the list Self-Forcing, NVlabs/rcm
 and FastVideo's Wan data-free DMD train on), downloaded at a pinned revision and split here
@@ -183,7 +184,6 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         f"--diffusion-h3-duration-seconds {args.duration_seconds} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
-        "--fsdp-supervised-streams visual "
         # H3 drops fps from the request; this sets the playback rate of the logged and saved media.
         "--diffusion-fps 24 "
     )
@@ -241,6 +241,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             # Every engine fetches the checkpoint by its Hub id; the FastH3 name matches no H3 pattern.
             "--diffusion-model-family h3 "
             "--debug-rollout-only "
+            # A render trains nothing; a run over two streams still has to name its supervised ones.
+            "--fsdp-supervised-streams visual "
             "--num-rollout 0 "
             "--eval-interval 1 "
             f"--diffusion-eval-num-steps {eval_steps} "
@@ -264,6 +266,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             f"--num-rollout {args.num_rollout} "
             f"{f'--eval-interval {args.eval_interval} ' if args.eval_interval > 0 else ''}"
             "--loss-type dmd2 "
+            "--fsdp-supervised-streams visual,audio "
             f"--teacher-load {MODEL} "
             "--dmd2-teacher-guidance-scale 1.0 "
             f"--dmd2-critic-steps-per-rollout {args.critic_steps_per_rollout} "

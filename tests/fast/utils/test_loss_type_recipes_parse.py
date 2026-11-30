@@ -19,7 +19,7 @@ out as ode; Flow-GRPO trains exactly the streams rolled out with noise.
 A model whose forward reads a second stream rolls it out under every rollout loss, without --rollout-extra-streams;
 SFT sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it is told to and
 noises every stream of the run for its critic, so it needs a --fsdp-flow-shift for each.
-MiniMax H3 is such a model: its recipes train the video, so its audio stream is requested as ode.
+MiniMax H3 is such a model: its Flow-GRPO recipe trains the video, so its audio stream is requested as ode.
 
 --rollout-extra-streams on top of a recipe:
 
