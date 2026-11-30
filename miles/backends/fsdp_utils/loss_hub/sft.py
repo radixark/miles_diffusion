@@ -51,10 +51,10 @@ def sft_batch(
 ) -> PreparedBatch:
     """Corrupt every latent stream at one shared grid index, each through its own shifted grid; CFG-free cached cond.
 
-    The visual grid picks the DiT component and the index is drawn uniformly from the points it serves, within
-    ``grid_index_range`` (inclusive) when given. Sharing the index pairs the streams' sigmas as inference steps them,
-    one step index read through each stream's shift. ``microbatch_id`` seeds the draws and ``draw`` names the draw:
-    a second draw on the same micro-batch (DMD2's scoring draw) passes its own name and gets its own noise.
+    The primary stream's grid picks the DiT component and the index is drawn uniformly from the points it serves,
+    within ``grid_index_range`` (inclusive) when given. Sharing the index pairs the streams' sigmas as inference steps
+    them, one step index read through each stream's shift. ``microbatch_id`` seeds the draws and ``draw`` names the
+    draw: a second draw on the same micro-batch (DMD2's scoring draw) passes its own name and gets its own noise.
     ``optim_step_idx`` is part of every prepare hook's signature and unused here.
     """
     device = ctx.device
@@ -68,22 +68,23 @@ def sft_batch(
         stream_name: FlowNoiseSchedule.shifted(ctx.args.fsdp_flow_shift[stream_name], config.num_train_timesteps)
         for stream_name in stream_names
     }
-    component_name, model, visual_pool = select_component(
-        ctx, noise_schedules["visual"], device, microbatch_id=microbatch_id
+    primary_stream = ctx.args.primary_stream
+    component_name, model, index_pool = select_component(
+        ctx, noise_schedules[primary_stream], device, microbatch_id=microbatch_id
     )
     if grid_index_range is not None:
-        visual_pool = visual_pool[(visual_pool >= grid_index_range[0]) & (visual_pool <= grid_index_range[1])]
+        index_pool = index_pool[(index_pool >= grid_index_range[0]) & (index_pool <= grid_index_range[1])]
 
-    # The visual stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
+    # The primary stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
     # name, so adding a stream never changes another stream's noise.
     seed_parts = (draw, int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
     generators = {
         stream_name: torch.Generator(device=device).manual_seed(
-            stable_hash(*seed_parts) if stream_name == "visual" else stable_hash(*seed_parts, stream_name)
+            stable_hash(*seed_parts) if stream_name == primary_stream else stable_hash(*seed_parts, stream_name)
         )
         for stream_name in stream_names
     }
-    idx = visual_pool[torch.randint(len(visual_pool), (bsz,), device=device, generator=generators["visual"])]
+    idx = index_pool[torch.randint(len(index_pool), (bsz,), device=device, generator=generators[primary_stream])]
 
     latents, timesteps, sigmas, targets = {}, {}, {}, {}
     for stream_name in sorted(stream_names):

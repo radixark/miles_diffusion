@@ -131,6 +131,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
         sde_backends={},
         args=Namespace(
             seed=7,
+            primary_stream="visual",
             micro_batch_size=2,
             num_steps_per_rollout=CRITIC_STEPS,
             fsdp_flow_shift={"visual": FLOW_SHIFT},

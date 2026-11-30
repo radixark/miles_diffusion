@@ -85,6 +85,7 @@ def _ctx(models, rollout_id=3, dp_rank=0, config=None):
         sde_backends={},
         args=Namespace(
             seed=42,
+            primary_stream="visual",
             log_loss_sigma_bucket=5,
             fsdp_flow_shift=FLOW_SHIFTS,
             fsdp_supervised_streams=["visual", "audio"],

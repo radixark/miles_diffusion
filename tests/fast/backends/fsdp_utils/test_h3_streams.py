@@ -99,6 +99,7 @@ def test_t2va_prediction_matches_the_sft_target_and_skips_padding_rows():
         sde_backends={},
         args=Namespace(
             seed=42,
+            primary_stream="visual",
             fsdp_flow_shift={"visual": 3.0},
             log_loss_sigma_bucket=5,
             fsdp_supervised_streams=["visual", "audio"],
@@ -397,6 +398,7 @@ def _sft_args(**overrides):
                 "micro_batch_size": 1,
                 "fsdp_flow_shift": {"visual": 8.0, "audio": 3.0},
                 "seed": 42,
+                "primary_stream": "visual",
                 "log_loss_sigma_bucket": 5,
                 "fsdp_supervised_streams": ["visual", "audio"],
             }
