@@ -96,6 +96,14 @@ class _LTXForwardConfig(TrainPipelineConfig):
         guidance_scale: float,
         true_cfg_scale: float | None,
     ) -> dict[str, torch.Tensor]:
+        # The two families are two functions of one module: a batch of the other family's streams would run the other
+        # model against this family's engine.
+        streams = {self.primary_stream, *self.forward_extra_streams}
+        if set(latents_input) != streams:
+            raise ValueError(
+                f"{type(self).__name__}'s forward reads the streams {sorted(streams)}, got a batch of "
+                f"{sorted(latents_input)}"
+            )
         # LTX trains unguided (supports_cfg_training=False): one forward, no negative branch.
         latents = latents_input["visual"]
         cond = dict(pos_cond or {})

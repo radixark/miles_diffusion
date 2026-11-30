@@ -129,6 +129,7 @@ def _mk_sample(index: int, num_steps: int, sde_idx, chan: int = 4, with_debug=Tr
         rollout_log_probs=rollout_log_probs,
         train_metadata={"sde_step_indices": list(sde_idx)},
         rollout_debug_tensors=dbg,
+        extra_streams={},
     )
 
 

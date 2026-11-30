@@ -1,7 +1,9 @@
 """LTX audio-video training forward:
 
-    latents {"visual"}           --> model(video=V, audio=None) --> {"visual"}           the video-only rounding path
-    latents {"visual", "audio"}  --> model(video=V, audio=A)    --> {"visual", "audio"}  each from its own Modality
+    ltx     latents {"visual"}           --> model(video=V, audio=None) --> {"visual"}           the video-only rounding path
+    ltx_av  latents {"visual", "audio"}  --> model(video=V, audio=A)    --> {"visual", "audio"}  each from its own Modality
+    either family, the other's streams   --> rejected before the model runs
+    ltx, a replayed audio-video sample   --> rejected by the converter on parsed args, not paired down to its video
     A.positions                  == the engine's audio RoPE coordinates, kept in fp32
     validate_args                --> each family asserts the patch group its forward needs; no engine SP for ltx_av
     an LTX checkpoint name        --> the video-only family ltx; ltx_av is named, by key or by config path
@@ -82,8 +84,8 @@ class _RecordingModel:
         return self._velocity(video), self._velocity(audio)
 
 
-def _config() -> LTXTrainPipelineConfig:
-    config = LTXTrainPipelineConfig()
+def _config(with_audio: bool) -> LTXTrainPipelineConfig | LTXAVTrainPipelineConfig:
+    config = (LTXAVTrainPipelineConfig if with_audio else LTXTrainPipelineConfig)()
     config.configure(
         Namespace(
             diffusion_height=HEIGHT, diffusion_width=WIDTH, diffusion_output_num_frames=NUM_FRAMES, diffusion_fps=FPS
@@ -159,7 +161,7 @@ def _video_only_reference(config, model, latents, timesteps, cond):
 class TestVideoOnlyForward:
     # Catches any change to the video-only rounding path (a cast, an op order) that strict e2e standards would see.
     def test_video_only_forward_keeps_its_rounding_path(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=False)
+        config, latents, timesteps, cond = _config(with_audio=False), *_inputs(with_audio=False)
         model, reference_model = _RecordingModel(), _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -180,7 +182,7 @@ class TestVideoOnlyForward:
 class TestJointForward:
     # Catches the audio Modality built from the wrong stream's inputs, with bf16 positions, or left uncast.
     def test_audio_modality_inputs(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         model = _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -203,7 +205,7 @@ class TestJointForward:
     # Catches a stream converted with another stream's sigma, one sigma for the whole batch, or a missing clamp.
     def test_each_stream_converts_its_own_velocity(self):
         # noise_pred = (x - x0) / sigma with x0 = x - sigma * v in fp32, per sample; sigma 0 is clamped to 1e-8.
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         model = _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -218,7 +220,7 @@ class TestJointForward:
 
     # Catches a prediction cut off from the graph (a detached velocity): the loss would not train that stream.
     def test_each_prediction_carries_the_gradient(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         latents = {name: latent.clone().requires_grad_() for name, latent in latents.items()}
 
         noise_pred = _compute_noise_pred(config, _RecordingModel(), latents, timesteps, cond)
@@ -226,6 +228,44 @@ class TestJointForward:
         for stream_name in ("visual", "audio"):
             (grad,) = torch.autograd.grad(noise_pred[stream_name].float().sum(), latents[stream_name])
             assert grad.abs().sum() > 0, stream_name
+
+
+class TestForwardStreams:
+    # Catches a batch of the other family's streams: it would run the other model against this family's engine,
+    # whose audio-video cross-attention the patch group has set for this family's forward.
+    @pytest.mark.parametrize("config_reads_audio", [True, False])
+    def test_a_batch_of_the_other_familys_streams_is_rejected(self, config_reads_audio):
+        config = _config(with_audio=config_reads_audio)
+        latents, timesteps, cond = _inputs(with_audio=not config_reads_audio)
+        model = _RecordingModel()
+
+        with pytest.raises(ValueError, match="forward reads the streams"):
+            _compute_noise_pred(config, model, latents, timesteps, cond)
+        assert model.calls == []
+
+    def test_a_replayed_audio_video_sample_is_rejected_under_the_video_only_family(self, monkeypatch):
+        """On parsed ltx args: paired down to its video, the sample would train a forward the joint model never ran."""
+        from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+        from miles.utils.types import DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
+
+        args = _parse(monkeypatch, patch_group="ltx")
+        num_steps = 4
+        sample = Sample(
+            index=0,
+            prompt="a prompt",
+            rollout_log_probs=torch.zeros(num_steps),
+            denoising_env=DenoisingEnv(),
+            dit_trajectory=DiTTrajectory(
+                latents=torch.randn(num_steps + 1, 2, 3),
+                timesteps=torch.linspace(900.0, 0.0, num_steps + 1),
+                sigmas=torch.linspace(0.9, 0.0, num_steps + 1),
+            ),
+            extra_streams={"audio": RolloutStreamData(rollout_log_probs=torch.zeros(num_steps))},
+            train_metadata={"sde_step_indices": [1, 2]},
+        )
+
+        with pytest.raises(ValueError, match=r"rolled-out streams \['audio'\]"):
+            expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])
 
 
 class TestAudioPositions:

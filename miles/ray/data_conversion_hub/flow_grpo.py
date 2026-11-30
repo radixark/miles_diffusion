@@ -62,6 +62,14 @@ def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
             f"the rollout response carries no rollout data for the extra streams {missing} "
             f"(sample_index={sample.index}); the response has no rolled-out stream of that name"
         )
+    # The engine rolls out the streams it is asked for, so these come from a replayed dump or a custom generate
+    # function: samples of a model with another forward.
+    unread = [stream_name for stream_name in sample.extra_streams if stream_name not in args.forward_extra_streams]
+    if unread:
+        raise ValueError(
+            f"the rollout response carries rolled-out streams {unread} that the model's forward does not read "
+            f"(sample_index={sample.index})"
+        )
     return {
         args.primary_stream: RolloutStreamData(
             rollout_log_probs=sample.rollout_log_probs,

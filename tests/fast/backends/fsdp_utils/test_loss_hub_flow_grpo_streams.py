@@ -14,8 +14,8 @@ here are called "wide" and "narrow" (6 and 4 elements per pair) because no model
                  r   = exp(l_new - l_old),   loss = sum over pairs of max(-A r, -A clip(r))
 
 What each test pins:
-  pairs reach prepare         the converter keys a pair by ``args.primary_stream``, and prepare reads that layout;
-                              a stream the run did not ask for stays out of the pair
+  pairs reach prepare         the converter keys a pair by ``args.primary_stream``, and prepare reads that layout
+  converter, unread stream    a rolled-out stream the model's forward does not read is an error, not a dropped stream
   converter, extra stream     each requested stream is paired from its own trajectory, grid and debug tensors
   converter, missing stream   a requested stream the response lacks is an error, not a primary-only pair
   prepare, two streams        every stream is stacked into latents, timesteps and each extras field
@@ -208,8 +208,6 @@ def test_converted_pairs_are_keyed_by_the_primary_stream_and_prepare_reads_them(
             timesteps=torch.linspace(900.0, 0.0, num_steps + 1),
             sigmas=torch.linspace(0.9, 0.0, num_steps + 1),
         ),
-        # Rolled out, but not asked for by this run: it must stay out of the pairs.
-        extra_streams={"echo": RolloutStreamData(rollout_log_probs=torch.zeros(num_steps))},
         train_metadata={"sde_step_indices": sde_steps},
     )
     args = SimpleNamespace(primary_stream="main", forward_extra_streams=[])
@@ -281,6 +279,15 @@ def test_converter_pairs_every_requested_stream_from_its_own_trajectory():
             pair["rollout_debug_tensors"]["echo"]["rollout_step_model_output"],
             echo.rollout_debug_tensors.rollout_model_outputs[step],
         )
+
+
+def test_a_rolled_out_stream_the_models_forward_does_not_read_is_an_error():
+    """Dropped, it would let samples the audio-video model produced train the video-only forward."""
+    args = SimpleNamespace(primary_stream="main", forward_extra_streams=[])
+    echo = RolloutStreamData(rollout_log_probs=torch.zeros(4))
+
+    with pytest.raises(ValueError, match=r"rolled-out streams \['echo'\] that the model's forward does not read"):
+        expand_samples_to_train_pairs(args, [_sample_with_an_extra_stream({"echo": echo})], [0.5], [0.5])
 
 
 def test_a_requested_stream_the_response_lacks_is_an_error():
