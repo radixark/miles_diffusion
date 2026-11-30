@@ -97,6 +97,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
+    if args.loss_type in ("nft", "dmd2") and supervised is None and len(streams) > 1:
+        raise ValueError(
+            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
+            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
+        )
     if supervised is None:
         if len(streams) > 1:
             raise ValueError(
@@ -109,6 +114,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
         raise ValueError(
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
+        )
+    if args.loss_type in ("nft", "dmd2") and supervised != [args.primary_stream]:
+        raise ValueError(
+            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
+            f"{args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -1242,7 +1252,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "Reference KL coefficient for diffusion GRPO. When any stream's beta is > 0, enables a "
                     "reference DiT forward (see --ref-mode; default lora_base). One value for every latent "
                     'stream, or one per stream, e.g. "visual=0,audio=0.0001". A scored stream adds the squared gap of '
-                    "its step means over 2 std^2; an ode stream, and --loss-type nft, add the velocity MSE."
+                    "its step means over 2 std^2; an ode stream, and --loss-type nft, add the velocity MSE. NFT "
+                    "regularizes the primary stream alone: one value is that stream's beta, and a beta named "
+                    "for another stream is rejected."
                 ),
             )
             parser.add_argument(
@@ -2142,8 +2154,24 @@ def _uses_flow_grpo_formula(args) -> bool:
     return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("policy_loss", "actor")].formula
 
 
+def _uses_nft_formula(args) -> bool:
+    from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+
+    return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("nft", "actor")].formula
+
+
 def validate_kl_beta_forms(args) -> None:
-    """Reject one --diffusion-kl-beta > 0 over streams whose Flow-GRPO KL terms differ in scale."""
+    """Reject a --diffusion-kl-beta the loss would not apply to the streams it is typed for."""
+    # NFT regularizes the primary stream alone: a beta named for another stream would be dropped, its reference
+    # forward still paid for.
+    unapplied = {
+        stream_name: beta
+        for stream_name, beta in args.diffusion_kl_beta.items()
+        if stream_name not in (None, args.primary_stream) and beta > 0
+    }
+    if unapplied and _uses_nft_formula(args):
+        raise ValueError(f"the NFT loss regularizes the primary stream alone: got --diffusion-kl-beta {unapplied}")
+    # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
     sde_types = set(args.diffusion_sde_type.values())
     if set(args.diffusion_kl_beta) != {None} or args.diffusion_kl_beta[None] <= 0:
         return
@@ -2318,11 +2346,6 @@ def miles_validate_args(args):
             "forward reads besides the primary one"
         )
     args.forward_extra_streams = list(cfg_cls.forward_extra_streams)
-    if args.forward_extra_streams and args.loss_type not in ("policy_loss", "custom_loss"):
-        raise ValueError(
-            f"{cfg_cls.__name__}'s forward reads {args.forward_extra_streams} besides the primary stream; the "
-            f"--loss-type {args.loss_type} converter reads the primary stream alone"
-        )
     streams = (args.primary_stream, *args.forward_extra_streams)
     args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls.__name__)
     args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)

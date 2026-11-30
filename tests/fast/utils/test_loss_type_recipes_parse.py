@@ -17,10 +17,8 @@ stream trains it, on one that reads several it must name them. One --diffusion-s
 Flow-GRPO trains exactly the streams rolled out with sde or cps, so a stream that is fed and not trained is written
 out as ode.
 
-A model whose forward reads an extra stream (the fake family echo_model):
-
-    under policy_loss or custom_loss        --> the stream is one of the run's
-    under nft / dmd2 / sft_loss             --> rejected
+A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
+sends no rollout request. NFT and DMD2 still train the primary stream alone.
 
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
@@ -41,6 +39,7 @@ import pytest
 
 from miles.backends.fsdp_utils.arguments import load_fsdp_args
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+from miles.rollout.sglang_diffusion_rollout import build_rollout_sampling_params
 from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
 from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 
@@ -52,6 +51,8 @@ COMMON_ARGV = (
 )
 # The last --diffusion-model-family wins: this picks the fake family whose forward reads the stream "echo".
 ECHO_MODEL = " --diffusion-model-family echo_model"
+# With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
+SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
 ARGV_BY_LOSS_TYPE = {
     "policy_loss": COMMON_ARGV + "--loss-type policy_loss --diffusion-sde-type sde",
     "nft": COMMON_ARGV
@@ -320,11 +321,52 @@ def test_one_kl_beta_over_ode_and_scored_streams_is_rejected(parse, kl_beta, los
         parse(argv)
 
 
-@pytest.mark.parametrize("loss_type", ["nft", "dmd2", "sft_loss"])
-def test_a_model_with_extra_forward_streams_is_rejected_under_a_loss_that_drops_them(parse, loss_type):
-    """Its converter reads the primary stream alone, so the trained forward would miss a stream the rollout ran with."""
-    with pytest.raises(ValueError, match="reads the primary stream alone"):
+@pytest.mark.parametrize("loss_type", list(ARGV_BY_LOSS_TYPE))
+def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, monkeypatch, loss_type):
+    """A loss whose request left one out would train a forward the rollout did not run."""
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("echo",))
+    if loss_type == "sft_loss":
+        # SFT sends no rollout request, and supervises the streams of its dataset pairs.
+        assert parse(ARGV_BY_LOSS_TYPE[loss_type]).forward_extra_streams == ["echo"]
+        return
+    args = parse(
+        ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main --diffusion-sde-type " + SDE_TYPES[loss_type]
+    )
+    # The fake config cannot be imported by path, and a config adds nothing to these fields.
+    args.train_pipeline_config_path = None
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
+
+
+@pytest.mark.parametrize("loss_type", ["nft", "dmd2"])
+def test_nft_and_dmd2_train_the_primary_stream_alone(parse, loss_type):
+    """Their converters and forwards read the primary stream; a second supervised stream would be named, not trained."""
+    with pytest.raises(ValueError, match="trains the primary stream alone"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+    with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
         parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        pytest.param("--loss-type nft", id="nft"),
+        pytest.param(
+            "--loss-type custom_loss --custom-loss-function-path miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula",
+            id="the NFT formula as a custom loss",
+        ),
+    ],
+)
+def test_nft_rejects_a_kl_beta_named_for_a_stream_it_does_not_regularize(parse, loss):
+    """NFT reads the primary stream's beta: one named for another stream would be dropped while its reference
+    forward still ran. The check follows the formula, so the NFT formula as a custom loss is covered too."""
+    argv = (
+        ARGV_BY_LOSS_TYPE["nft"].replace("--loss-type nft", loss)
+        + ECHO_MODEL
+        + " --fsdp-supervised-streams main --use-lora --diffusion-kl-beta "
+    )
+    with pytest.raises(ValueError, match=r"NFT loss regularizes the primary stream alone: got .*\{'echo': 0.5\}"):
+        parse(argv + "main=0,echo=0.5")
+    assert parse(argv + "main=0.5,echo=0").diffusion_kl_beta == {"main": 0.5, "echo": 0.0}
 
 
 def test_a_stream_named_twice_in_a_per_stream_flag_is_rejected(parse, capsys):

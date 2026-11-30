@@ -189,7 +189,7 @@ def check_extra_stream_sde_args(args: Namespace, samples: list[Sample]) -> None:
     """
     for sample in samples:
         for stream_name, sde_args in args.rollout_extra_stream_sde_args.items():
-            # A stream the engine did not roll out at all is the converter's error to report.
+            # A stream the engine did not roll out at all is the Flow-GRPO converter's error to report.
             if stream_name not in sample.extra_streams:
                 continue
             echoed = sample.extra_streams[stream_name].rollout_sde_kernel

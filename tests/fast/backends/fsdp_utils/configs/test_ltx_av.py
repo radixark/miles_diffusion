@@ -10,6 +10,7 @@
     an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
                                      streams it trains, and can train the video alone with the audio written as ode
     audio-video streams on ltx    --> the error names the config the checkpoint name resolved
+    ltx_av under nft / dmd2 / sft --> rejected by its validate_args; Flow-GRPO and a custom loss are taken
     ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
@@ -305,8 +306,11 @@ def _parse(monkeypatch, model="", patch_group=None, gpus_per_engine=1):
 
 class TestValidateArgs:
     @staticmethod
-    def _args(patch_groups, *, gpus_per_engine=1, tp_size=None, sp_degree=None, cfg_parallel=False):
+    def _args(
+        patch_groups, *, loss_type="policy_loss", gpus_per_engine=1, tp_size=None, sp_degree=None, cfg_parallel=False
+    ):
         return Namespace(
+            loss_type=loss_type,
             rollout_patch_groups=patch_groups,
             rollout_num_gpus_per_engine=gpus_per_engine,
             sglang_tp_size=tp_size,
@@ -416,6 +420,21 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
+    # NFT and DMD2 feed the forward the video alone: the video-only model against an engine whose cross-attention is
+    # on. The other family takes every loss.
+    @pytest.mark.parametrize(
+        ("loss_type", "accepted"),
+        [("policy_loss", True), ("custom_loss", True), ("nft", False), ("dmd2", False), ("sft_loss", False)],
+    )
+    def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
+        args = self._args([], loss_type=loss_type)
+        if accepted:
+            LTXAVTrainPipelineConfig.validate_args(args)
+        else:
+            with pytest.raises(ValueError, match=f"LTX audio-video trains under .*, got {loss_type}"):
+                LTXAVTrainPipelineConfig.validate_args(args)
+        LTXTrainPipelineConfig.validate_args(self._args(["ltx"], loss_type=loss_type))
+
     def test_a_parsed_command_line_reaches_the_ltx_checks(self, monkeypatch):
         """The rules are tested on hand-built namespaces; a parser that no longer called them would roll audio out
         with the engine's audio-video cross-attention off while the trainer runs the joint forward."""
@@ -423,3 +442,6 @@ class TestValidateArgs:
             _parse(monkeypatch, AUDIO_VIDEO, "ltx")
         with pytest.raises(ValueError, match="needs --rollout-patch-group ltx.*ltx_av"):
             _parse(monkeypatch)
+        nft = "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema"
+        with pytest.raises(ValueError, match="LTX audio-video trains under"):
+            _parse(monkeypatch, f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual {nft}")
