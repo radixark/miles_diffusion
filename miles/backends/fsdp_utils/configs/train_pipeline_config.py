@@ -127,6 +127,12 @@ class TrainPipelineConfig(abc.ABC):
         of the generic fields drop them here.
         """
 
+    @classmethod
+    def rollout_sample_params(cls, args, sample) -> dict:
+        """This family's ``extra_sampling_params`` fields that come from one dataset sample, e.g. its reference
+        media; default none. Called by the built-in generate path only."""
+        return {}
+
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""
 

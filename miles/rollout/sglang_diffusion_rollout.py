@@ -125,6 +125,9 @@ class GenerateState(metaclass=SingletonMeta):
         self.step_strategy_fn = (
             load_function(args.diffusion_step_strategy_path) if args.diffusion_step_strategy_path else None
         )
+        self.train_pipeline_config_cls = (
+            load_function(args.train_pipeline_config_path) if args.train_pipeline_config_path else None
+        )
         self.dp_counts = [0] * args.sglang_dp_size
         self.dp_rank = 0
         self.node_id = ray.get_runtime_context().get_node_id()
@@ -229,6 +232,15 @@ async def generate_microgroup(
         sampling_params["rollout_stop_step_index"] = stop_index
     else:
         sde_indices = None
+
+    if state.train_pipeline_config_cls is not None:
+        sample_params = state.train_pipeline_config_cls.rollout_sample_params(args, microgroup[0])
+        if sample_params:
+            # A new dict: every concurrent request shares the static one.
+            sampling_params["extra_sampling_params"] = {
+                **sampling_params.get("extra_sampling_params", {}),
+                **sample_params,
+            }
 
     payload = build_rollout_generate_payload(
         sampling_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup)
