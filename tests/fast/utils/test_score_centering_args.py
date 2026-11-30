@@ -26,7 +26,7 @@ def _args(**overrides):
         diffusion_debug_mode=True,
         diffusion_recompute_old_log_prob=False,
         diffusion_clip_range=1e-4,
-        rollout_extra_streams=[],
+        forward_extra_streams=[],
     )
     values.update(overrides)
     return Namespace(**values)
@@ -44,7 +44,7 @@ def _args(**overrides):
         (dict(diffusion_debug_mode=False), "--diffusion-debug-mode"),
         (dict(diffusion_recompute_old_log_prob=True), "--diffusion-recompute-old-log-prob"),
         (dict(diffusion_clip_range=1.0), "--diffusion-clip-range"),
-        (dict(rollout_extra_streams=["audio"]), "--rollout-extra-streams"),
+        (dict(forward_extra_streams=["audio"]), "forward also reads"),
     ],
 )
 def test_rejects_setups_outside_the_gaussian_closed_form(overrides, match):

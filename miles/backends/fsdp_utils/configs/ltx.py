@@ -1,4 +1,4 @@
-"""LTX-2 family config: train pipeline config + family validation."""
+"""LTX-2 family configs: the video-only model and the joint audio-video model."""
 
 from __future__ import annotations
 
@@ -11,41 +11,17 @@ from miles.utils.types import CondKwargs
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
 
 
-@register_train_pipeline_config("ltx")
-class LTXTrainPipelineConfig(TrainPipelineConfig):
-    """LTX-2.3 GRPO: unguided velocity forward over ltx_core, video alone or video with audio."""
+class _LTXForwardConfig(TrainPipelineConfig):
+    """The unguided ltx_core velocity forward of LTX-2.3, shared by the video-only and the audio-video family."""
 
     tasks = ("t2v",)
     supports_cfg_training = False
-    hf_ckpt_name_patterns = ("ltx",)
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.ltx"
-    trainable_extra_streams = ("audio",)
-    # A video-only run gives the audio branch no gradient, so it has no optimizer state.
+    # The audio branch gets no gradient from a run that does not train the audio, so it may have no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
     # forward_velocity anchors element-wise math on latents.dtype; rollout runs it bf16, so cast at the boundary.
     input_dtype_policy = {"latents": "default", "cond": "default", "timestep": None}
-
-    @classmethod
-    def validate_args(cls, args: Namespace) -> None:
-        # The engine's audio-video cross-attention must match the forward: patch group ltx turns it off for video
-        # alone; the joint audio-video forward needs it on.
-        trains_audio = "audio" in args.rollout_extra_streams
-        if trains_audio == ("ltx" in args.rollout_patch_groups):
-            raise ValueError(
-                f"LTX {'audio-video training must not use' if trains_audio else 'video-only training needs'} "
-                "--rollout-patch-group ltx: the engine's audio-video cross-attention must match the training forward; "
-                f"got {args.rollout_patch_groups}"
-            )
-        # The engine's audio rollout is validated without sequence parallelism. Left unset, the engine's SP degree is
-        # the GPUs of an engine that TP and CFG parallelism leave over.
-        tp_and_cfg = (args.sglang_tp_size or 1) * (2 if args.sglang_enable_cfg_parallel else 1)
-        sp_degree = args.sglang_sp_degree or args.rollout_num_gpus_per_engine // tp_and_cfg
-        if trains_audio and sp_degree > 1:
-            raise ValueError(
-                "LTX audio rollout is not validated under engine sequence parallelism: give every engine GPU to "
-                f"--sglang-tp-size, got an SP degree of {sp_degree}"
-            )
 
     def configure(self, args: Namespace) -> None:
         self._height = args.diffusion_height
@@ -204,6 +180,49 @@ class LTXTrainPipelineConfig(TrainPipelineConfig):
         if scale == 1.0:
             return noise_pred_pos
         return noise_pred_neg + scale * (noise_pred_pos - noise_pred_neg)
+
+
+@register_train_pipeline_config("ltx")
+class LTXTrainPipelineConfig(_LTXForwardConfig):
+    """LTX-2.3 GRPO over the video stream alone: the engine runs with its audio-video cross-attention off."""
+
+    hf_ckpt_name_patterns = ("ltx",)
+
+    @classmethod
+    def validate_args(cls, args: Namespace) -> None:
+        # Patch group ltx turns the engine's audio-video cross-attention off, which the video-only forward needs.
+        if "ltx" not in args.rollout_patch_groups:
+            raise ValueError(
+                "LTX video-only training needs --rollout-patch-group ltx: the engine's audio-video cross-attention "
+                f"must match the training forward; got {args.rollout_patch_groups}. The joint audio-video model is the "
+                "ltx_av family (LTXAVTrainPipelineConfig)"
+            )
+
+
+@register_train_pipeline_config("ltx_av")
+class LTXAVTrainPipelineConfig(_LTXForwardConfig):
+    """LTX-2.3 GRPO over the joint audio-video forward. Same checkpoint as ltx, so the family is named explicitly."""
+
+    forward_extra_streams = ("audio",)
+
+    @classmethod
+    def validate_args(cls, args: Namespace) -> None:
+        # The joint forward needs the engine's audio-video cross-attention on, which patch group ltx turns off.
+        if "ltx" in args.rollout_patch_groups:
+            raise ValueError(
+                "LTX audio-video training must not use --rollout-patch-group ltx: the engine's audio-video "
+                f"cross-attention must match the training forward; got {args.rollout_patch_groups}. The video-only "
+                "model is the ltx family (LTXTrainPipelineConfig)"
+            )
+        # The engine's audio rollout is validated without sequence parallelism. Left unset, the engine's SP degree is
+        # the GPUs of an engine that TP and CFG parallelism leave over.
+        tp_and_cfg = (args.sglang_tp_size or 1) * (2 if args.sglang_enable_cfg_parallel else 1)
+        sp_degree = args.sglang_sp_degree or args.rollout_num_gpus_per_engine // tp_and_cfg
+        if sp_degree > 1:
+            raise ValueError(
+                "LTX audio rollout is not validated under engine sequence parallelism: give every engine GPU to "
+                f"--sglang-tp-size, got an SP degree of {sp_degree}"
+            )
 
 
 def _velocity_to_noise_pred(modality, velocity: torch.Tensor) -> torch.Tensor:

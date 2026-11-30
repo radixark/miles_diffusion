@@ -91,6 +91,10 @@ def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple
     return {stream_name: values[stream_name] for stream_name in streams}
 
 
+# The removed --rollout-extra-streams and the value resolved from the model config: neither is a key a config file sets.
+_STREAM_LIST_KEYS = ("rollout_extra_streams", "forward_extra_streams")
+
+
 def parse_stream_names(value: str) -> list[str]:
     """``"visual,audio"`` -> ["visual", "audio"]."""
     return [stream_name.strip() for stream_name in value.split(",")]
@@ -227,8 +231,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     'Comma-separated latent streams the SFT loss supervises, e.g. "visual,audio", among those the '
                     "pair carries. A stream left out is still noised and fed to the DiT, keeping its native joint "
-                    "input, but adds no loss. RL trajectories carry the primary stream, plus any "
-                    "--rollout-extra-streams."
+                    "input, but adds no loss. RL trajectories carry the streams the model's forward reads."
                 ),
             )
             parser.add_argument(
@@ -289,7 +292,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "Registered family key, e.g. sd3, wan2_2, ltx, qwen_image, qwen_image21. Default: the longest "
                     "name pattern in --hf-checkpoint, so Qwen-Image-2.1 resolves to qwen_image21. Pass it when "
                     "the checkpoint does not carry the family name, which your own local weights usually do "
-                    "not. Use --train-pipeline-config-path instead for a family that is not registered."
+                    "not, or when two families train one checkpoint: an LTX-2.3 name resolves to ltx (video "
+                    "alone), and ltx_av (video with audio) is only ever named here. Use "
+                    "--train-pipeline-config-path instead for a family that is not registered."
                 ),
             )
             parser.add_argument(
@@ -336,18 +341,6 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=1,
                 help="Samples per prompt sent in one rollout request (sub-batch of the group).",
-            )
-            parser.add_argument(
-                "--rollout-extra-streams",
-                type=parse_stream_names,
-                default=[],
-                help=(
-                    'Comma-separated latent streams the engine rolls out besides the primary one, e.g. "audio". '
-                    "The Flow-GRPO converter pairs them with the primary stream; the model must be able to train "
-                    "them. A custom train-pair converter reads them from Sample.extra_streams itself; a custom "
-                    "generate function, like a replayed dump, skips the check that each stream was rolled out "
-                    "with its --diffusion-sde-type and --diffusion-noise-level."
-                ),
             )
             parser.add_argument(
                 "--rollout-video-dtype",
@@ -2004,9 +1997,10 @@ def validate_score_centering_args(args) -> None:
         raise ValueError(
             f"--diffusion-score-centering requires 0 < --diffusion-clip-range < 1, got {args.diffusion_clip_range}"
         )
-    if args.rollout_extra_streams:
+    if args.forward_extra_streams:
         raise ValueError(
-            "--diffusion-score-centering closes one stream's Gaussian integral; drop --rollout-extra-streams"
+            "--diffusion-score-centering closes one stream's Gaussian integral; this model's forward also reads "
+            f"{args.forward_extra_streams}"
         )
 
 
@@ -2274,19 +2268,25 @@ def miles_validate_args(args):
         raise ValueError(
             f"{cfg_cls.__name__} trains --diffusion-task {list(cfg_cls.tasks)}, got {args.diffusion_task!r}"
         )
-    if not set(args.rollout_extra_streams) <= set(cfg_cls.trainable_extra_streams):
+    # --config sets every key the parser does not define; a stream list typed there would be overwritten below.
+    already_set = [name for name in _STREAM_LIST_KEYS if name in vars(args)]
+    if already_set:
         raise ValueError(
-            f"{cfg_cls.__name__} trains the extra streams {list(cfg_cls.trainable_extra_streams)}, "
-            f"got --rollout-extra-streams {args.rollout_extra_streams}"
+            f"{already_set} is already set: a run's extra streams come from the model family "
+            f"({cfg_cls.__name__}.forward_extra_streams), and --rollout-extra-streams is gone"
         )
-    if len(set(args.rollout_extra_streams)) != len(args.rollout_extra_streams):
-        raise ValueError(f"--rollout-extra-streams names a stream twice: {args.rollout_extra_streams}")
-    if args.rollout_extra_streams and args.loss_type not in ("policy_loss", "custom_loss"):
+    if hasattr(cfg_cls, "trainable_extra_streams"):
         raise ValueError(
-            f"--rollout-extra-streams feeds the Flow-GRPO train pairs; the --loss-type {args.loss_type} converter "
-            "reads the primary stream alone"
+            f"{cfg_cls.__name__}.trainable_extra_streams is now forward_extra_streams: the streams the config's "
+            "forward reads besides the primary one"
         )
-    streams = (args.primary_stream, *args.rollout_extra_streams)
+    args.forward_extra_streams = list(cfg_cls.forward_extra_streams)
+    if args.forward_extra_streams and args.loss_type not in ("policy_loss", "custom_loss"):
+        raise ValueError(
+            f"{cfg_cls.__name__}'s forward reads {args.forward_extra_streams} besides the primary stream; the "
+            f"--loss-type {args.loss_type} converter reads the primary stream alone"
+        )
+    streams = (args.primary_stream, *args.forward_extra_streams)
     args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
@@ -2536,7 +2536,7 @@ def miles_validate_args(args):
     # stream with other settings is sent its own, and the engine echoes the settings it applied to it.
     args.rollout_extra_stream_sde_args = {
         stream_name: rollout_sde_kernel(stream_name)
-        for stream_name in args.rollout_extra_streams
+        for stream_name in args.forward_extra_streams
         if rollout_sde_kernel(stream_name) != rollout_sde_kernel(args.primary_stream)
     }
 
@@ -2597,6 +2597,8 @@ def miles_validate_args(args):
         with open(args.custom_config_path) as f:
             data = yaml.safe_load(f) or {}
         for k, v in data.items():
+            if k in _STREAM_LIST_KEYS:
+                raise ValueError(f"--custom-config-path sets {k}: a run's extra streams come from the model family")
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)

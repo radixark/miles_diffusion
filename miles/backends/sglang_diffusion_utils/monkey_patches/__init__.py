@@ -8,7 +8,7 @@ those groups before model construction.
 - ``qwen_image``: bitwise train<->rollout parity for the Qwen-Image DiT.
 - ``qwen_image21``: Qwen-Image 2.1 recomputes the text prefix every step instead of caching its K/V,
   like the trainer.
-- ``ltx``:  LTX audio-video cross-attention off (video-only train parity); joint audio-video training runs without it.
+- ``ltx``:  LTX audio-video cross-attention off (parity with the video-only ``ltx`` family); the ``ltx_av`` family runs without it.
 
 Patch modules are imported inside ``apply_*`` only, so CPU-only Ray actors
 can import this package without pulling sglang triton kernels. Adding a

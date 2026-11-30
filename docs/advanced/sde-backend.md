@@ -41,7 +41,7 @@ schedules use the same `sde` backend with a tuned η
 
 ### Per latent stream
 
-With `--rollout-extra-streams` (an audio-video model, for example), each latent stream can roll out with its own
+When the model's forward reads several latent streams (an audio-video model, for example), each can roll out with its own
 transition: `--diffusion-sde-type visual=cps,audio=ode`, `--diffusion-noise-level visual=0.7,audio=0.3`. A single
 value applies to every stream; a per-stream value must name each stream of the run. Flow-GRPO scores a step as one
 action over the streams it scores:
