@@ -1,9 +1,9 @@
-"""H3 packed forward on the SFT training path, without pretrained weights or encoders.
+"""H3 packed forward on the SFT and rollout training paths, without pretrained weights or encoders.
 
 One H3TrainPipelineConfig trains both tasks through one compute_noise_pred; a ref2va pair adds an audio target and
 references.
 
-    visual-only t2va input (an RL trajectory) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
+    visual-only t2va input (a DMD2 or NFT pair) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
          │ scatter into the packed video buffer at update_mask; audio rows stay zero at the video time
          ▼
     H3 DiT(hidden_states, audio_hidden_states, timestep = 1 - sigma, ...) over packed rows [0, cu_seqlens[1]);
@@ -11,7 +11,7 @@ references.
          ▼
     {"visual": -pred[:, update_mask]}   same [1, rows, 96] as the SFT target ──► sft_loss_formula
 
-    t2va SFT pair: every row of both streams is a target row
+    t2va SFT or Flow-GRPO pair: every row of both streams is a target row
     latents_input {"visual": [1, rows_v, 96], "audio": [1, rows_a, 32]}, each stream at its own sigma
          ▼
     H3 DiT timestep = (visual t, audio t); text rows follow visual t
@@ -34,6 +34,8 @@ references.
 What each test pins:
   t2va prediction     keeps the batch dim, so the SFT loss accepts it; the DiT sees no padding rows
   t2va joint pair     audio rows reach the DiT unchanged at the audio time; silence returns only "visual"
+  Flow-GRPO pair      the cond built from a rollout env runs the joint forward an SFT pair runs
+  rollout, no audio   a DMD2 or NFT pair keeps its audio rows zero at the video time and predicts only "visual"
   ref2va scatter      target and reference rows land in each stream's buffer, per-row timestep routing,
                       velocity sign, padding trim; for diffusers tuple and Transformer2DModelOutput returns
   audio time          moving the audio timestep leaves every other row's time alone
@@ -61,6 +63,7 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
 from miles.backends.fsdp_utils.models.diffusers.h3.parallel_plan import FSDP_PARALLEL_PLAN
+from miles.utils.types import CondKwargs
 
 
 class _VisualHead(nn.Module):
@@ -247,6 +250,58 @@ def test_t2va_joint_pair_feeds_audio_at_its_own_time(has_soundtrack):
         assert torch.equal(output["audio"], -latents["audio"] * model.audio_scale)
     else:
         assert output.keys() == {"visual"}
+
+
+def _t2va_layout():
+    # Packed rows: [text 0-1 | video 2-4 | audio 5-6 | pad 7]; t2va has no reference rows.
+    return {
+        "img_pos": torch.tensor([2, 3, 4]),
+        "audio_pos": torch.tensor([5, 6]),
+        "text_pos": torch.tensor([0, 1]),
+        "update_mask": torch.tensor([True, True, True]),
+        "img_position_ids": torch.arange(24.0).view(8, 3),
+        "cu_seqlens": torch.tensor([0, 7, 8]),
+    }
+
+
+def _rollout_cond():
+    """A t2va rollout pair's cond, as the Flow-GRPO, DMD2 and NFT prepare hooks build it from the denoising env."""
+    config, device = H3TrainPipelineConfig(), torch.device("cpu")
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=_t2va_layout(),
+        h3_token_tags=torch.tensor([1, 1, 0, 0, 0, 2, 2, -1]),
+    )
+    return config.collate_cond_for_sample_batch([config.prepare_cond_kwargs(env, device)], device)
+
+
+def test_flow_grpo_pair_runs_the_joint_forward_of_an_sft_pair():
+    """A rollout env carries no soundtrack flag, and the forward reads it once the pair has an audio stream."""
+    sft_cond = {
+        "encoder_hidden_states": torch.ones(1, 2, 8),
+        "h3_packed_layout": _t2va_layout(),
+        "h3_token_tags": torch.tensor([1, 1, 0, 0, 0, 2, 2, -1]),
+        "h3_target_has_soundtrack": True,
+    }
+    latents = {"visual": torch.full((1, 3, 96), 2.0), "audio": torch.full((1, 2, 32), 3.0)}
+    timesteps = {"visual": _timestep(0.25), "audio": _timestep(0.75)}
+    rollout_model, sft_model = _TwoHeads(), _TwoHeads()
+    output = _forward(rollout_model, latents, timesteps, _rollout_cond())
+    sft_output = _forward(sft_model, latents, timesteps, sft_cond)
+    assert output.keys() == sft_output.keys() == {"visual", "audio"}
+    for stream_name, prediction in sft_output.items():
+        assert torch.equal(output[stream_name], prediction)
+    for name, value in sft_model.inputs.items():
+        assert torch.equal(rollout_model.inputs[name], value), name
+
+
+def test_rollout_pair_without_audio_keeps_its_audio_rows_zero_at_the_video_time():
+    """DMD2 and NFT train the visual stream alone; the rollout cond's soundtrack flag must not reach their forward."""
+    model = _TwoHeads()
+    output = _forward(model, {"visual": torch.full((1, 3, 96), 2.0)}, {"visual": _timestep(0.25)}, _rollout_cond())
+    assert output.keys() == {"visual"}
+    assert not model.inputs["audio_hidden_states"].any()
+    assert torch.allclose(_row_timesteps(model), torch.full((7,), 0.75))
 
 
 @pytest.mark.parametrize("as_tuple", [False, True])

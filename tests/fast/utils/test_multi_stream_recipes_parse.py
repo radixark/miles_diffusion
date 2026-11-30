@@ -4,6 +4,8 @@ A run over several streams has to name the ones its main objective trains, so a 
 the launch node. Each recipe runs here with its launcher stubbed out, and the trainer arguments it builds are parsed
 and validated as train_diffusion.py does.
 
+    MiniMax H3 Flow-GRPO              video trained; audio rolled out as ode and fed
+    MiniMax H3 DMD2 and its --reference renders   the same streams; DMD2 trains the video alone
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -38,6 +40,21 @@ def _trainer_args(monkeypatch: pytest.MonkeyPatch, script_name: str, **script_ar
     set_default_diffusion_args(args)
     miles_validate_args(args)
     return args
+
+
+def test_h3_flow_grpo_trains_the_video_and_rolls_audio_out_as_ode(monkeypatch):
+    args = _trainer_args(monkeypatch, "run_diffusion_grpo_h3_t2va_2gpu", eval_interval=0)
+    assert args.forward_extra_streams == ["audio"]
+    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+
+
+@pytest.mark.parametrize("reference", ["", "teacher", "fasth3"])
+def test_h3_dmd2_and_its_reference_renders_parse(monkeypatch, reference):
+    args = _trainer_args(monkeypatch, "run_diffusion_dmd2_h3_t2va_16gpu_multinode", reference=reference)
+    assert args.forward_extra_streams == ["audio"]
+    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.diffusion_sde_type["audio"] == "ode"
 
 
 @pytest.mark.parametrize(

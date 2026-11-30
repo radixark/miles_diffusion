@@ -19,6 +19,7 @@ out as ode.
 
 A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
 sends no rollout request. NFT and DMD2 still train the primary stream alone.
+MiniMax H3 is such a model: its recipes train the video and write the audio stream out as ode.
 
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
@@ -150,6 +151,35 @@ def test_a_config_that_still_declares_the_old_stream_attribute_is_rejected(parse
     monkeypatch.setattr(parse.config, "trainable_extra_streams", ("echo",), raising=False)
     with pytest.raises(ValueError, match="trainable_extra_streams is now forward_extra_streams"):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"])
+
+
+def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypatch):
+    """Without a controller on the audio stream, the trainer could not feed the forward the audio rows the rollout saw."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+
+    def h3(loss_type: str) -> str:
+        return ARGV_BY_LOSS_TYPE[loss_type].replace("--diffusion-task t2i", "--diffusion-task t2va") + (
+            " --diffusion-guidance-scale 1.0"
+        )
+
+    args = parse(h3("policy_loss") + " --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode")
+    assert args.forward_extra_streams == ["audio"]
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+    assert args.sde_step_backend_path.keys() == {"visual"}
+    assert args.rollout_extra_stream_sde_args == {
+        "audio": {"rollout_sde_type": "ode", "rollout_noise_level": 0.7, "rollout_log_prob_no_const": True}
+    }
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
+
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(h3("policy_loss"))
+
+    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
+    assert args.rollout_extra_stream_sde_args == {}
 
 
 @pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
