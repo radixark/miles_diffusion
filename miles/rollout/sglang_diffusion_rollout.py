@@ -68,8 +68,8 @@ def build_rollout_sampling_params(
                 "rollout_return_dit_trajectory": True,
             }
         )
-        if args.rollout_extra_streams:
-            sampling_params["rollout_extra_streams"] = args.rollout_extra_streams
+        if args.extra_streams:
+            sampling_params["rollout_extra_streams"] = args.extra_streams
         if args.rollout_extra_stream_sde_args:
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
         if args.use_output_store:

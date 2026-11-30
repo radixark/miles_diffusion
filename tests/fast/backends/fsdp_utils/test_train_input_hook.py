@@ -75,7 +75,7 @@ def _actor(train_input, train_output, forwarded, **args):
             **{
                 "diffusion_recompute_old_log_prob": False,
                 "primary_stream": "visual",
-                "rollout_extra_streams": [],
+                "extra_streams": [],
                 **args,
             },
         ),
@@ -169,7 +169,7 @@ def test_the_metric_buffer_is_created_with_the_runs_streams():
         created.append(kwargs)
         return SimpleNamespace(reduce=lambda: {})
 
-    actor = _actor(None, None, [], primary_stream="main", rollout_extra_streams=["echo"])
+    actor = _actor(None, None, [], primary_stream="main", extra_streams=["echo"])
     _load_train_core(new_metric_buffer)(
         actor,
         rollout_id=0,

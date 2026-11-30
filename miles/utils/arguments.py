@@ -97,6 +97,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...]) -> list[str]:
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
+    if args.loss_type in ("nft", "dmd2") and supervised is None and len(streams) > 1:
+        raise ValueError(
+            f"this run rolls out the streams {list(streams)} and --loss-type {args.loss_type} trains the primary one "
+            f"alone: pass --fsdp-supervised-streams {streams[0]}"
+        )
     if supervised is None:
         if len(streams) > 1:
             raise ValueError(
@@ -108,6 +113,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...]) -> list[str]:
     if not supervised or len(set(supervised)) != len(supervised) or not set(supervised) <= set(streams):
         raise ValueError(
             f"--fsdp-supervised-streams names streams of this run {list(streams)}, each once; got {supervised}"
+        )
+    if args.loss_type in ("nft", "dmd2") and supervised != [streams[0]]:
+        raise ValueError(
+            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams {streams[0]}, "
+            f"got {supervised}"
         )
     return supervised
 
@@ -363,7 +373,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=parse_stream_names,
                 default=[],
                 help=(
-                    'Comma-separated latent streams the engine rolls out besides the primary one, e.g. "audio". '
+                    'Comma-separated latent streams the engine rolls out besides the primary one, e.g. "audio"; a '
+                    "stream the model's forward always reads (MiniMax H3's audio) needs no flag. "
                     "The Flow-GRPO converter pairs them with the primary stream; the model must be able to train "
                     "them. A custom train-pair converter reads them from Sample.extra_streams itself; a custom "
                     "generate function, like a replayed dump, skips the check that each stream was rolled out "
@@ -2302,6 +2313,17 @@ def miles_validate_args(args):
         raise ValueError(
             f"{cfg_cls.__name__} trains --diffusion-task {list(cfg_cls.tasks)}, got {args.diffusion_task!r}"
         )
+    if set(cfg_cls.forward_extra_streams) & set(cfg_cls.trainable_extra_streams):
+        raise ValueError(
+            f"{cfg_cls.__name__} lists {sorted(set(cfg_cls.forward_extra_streams) & set(cfg_cls.trainable_extra_streams))} "
+            "in both forward_extra_streams and trainable_extra_streams; a stream its forward always reads takes no flag"
+        )
+    named_forward_streams = [name for name in args.rollout_extra_streams if name in cfg_cls.forward_extra_streams]
+    if named_forward_streams:
+        raise ValueError(
+            f"{cfg_cls.__name__}'s forward always reads {named_forward_streams}, so every rollout carries them: "
+            f"drop them from --rollout-extra-streams {args.rollout_extra_streams}"
+        )
     if not set(args.rollout_extra_streams) <= set(cfg_cls.trainable_extra_streams):
         raise ValueError(
             f"{cfg_cls.__name__} trains the extra streams {list(cfg_cls.trainable_extra_streams)}, "
@@ -2314,7 +2336,10 @@ def miles_validate_args(args):
             f"--rollout-extra-streams feeds the Flow-GRPO train pairs; the --loss-type {args.loss_type} converter "
             "reads the primary stream alone"
         )
-    streams = (args.primary_stream, *args.rollout_extra_streams)
+    # The run's streams besides the primary one: the ones the model's forward reads, then the ones named by flag
+    # (only LTX still names one).
+    args.extra_streams = [*cfg_cls.forward_extra_streams, *args.rollout_extra_streams]
+    streams = (args.primary_stream, *args.extra_streams)
     args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams)
     if set(args.diffusion_sde_type) == {None}:
         # One value is the dynamics of the streams the main objective trains; noise on any other stream would
@@ -2573,7 +2598,7 @@ def miles_validate_args(args):
     # stream with other settings is sent its own, and the engine echoes the settings it applied to it.
     args.rollout_extra_stream_sde_args = {
         stream_name: rollout_sde_kernel(stream_name)
-        for stream_name in args.rollout_extra_streams
+        for stream_name in args.extra_streams
         if rollout_sde_kernel(stream_name) != rollout_sde_kernel(args.primary_stream)
     }
 

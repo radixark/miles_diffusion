@@ -56,10 +56,10 @@ def _own_row(row):
 
 def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
     """The rollout data of every stream the run trains on; the primary stream's is the sample's top-level fields."""
-    missing = [stream_name for stream_name in args.rollout_extra_streams if stream_name not in sample.extra_streams]
+    missing = [stream_name for stream_name in args.extra_streams if stream_name not in sample.extra_streams]
     if missing:
         raise ValueError(
-            f"the rollout response carries no rollout data for --rollout-extra-streams {missing} "
+            f"the rollout response carries no rollout data for the extra streams {missing} "
             f"(sample_index={sample.index}); the response has no rolled-out stream of that name"
         )
     return {
@@ -68,7 +68,7 @@ def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
             rollout_debug_tensors=sample.rollout_debug_tensors,
             dit_trajectory=sample.dit_trajectory,
         ),
-        **{stream_name: sample.extra_streams[stream_name] for stream_name in args.rollout_extra_streams},
+        **{stream_name: sample.extra_streams[stream_name] for stream_name in args.extra_streams},
     }
 
 

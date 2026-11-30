@@ -16,6 +16,9 @@ One rejected command line per validator shows the parser still calls it.
 several it must name them. One --diffusion-sde-type value is the dynamics of those streams and any other stream rolls
 out as ode; Flow-GRPO trains exactly the streams rolled out with noise.
 
+A model whose forward reads a second stream rolls it out under every rollout loss, without --rollout-extra-streams;
+SFT sends no rollout request. NFT and DMD2 still train the primary stream alone.
+
 --rollout-extra-streams on top of a recipe:
 
     a stream the model trains, under policy_loss or custom_loss        --> accepted
@@ -72,6 +75,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
     class _FakePipelineConfig:
         model_backend_path = "external.Backend"
         primary_stream = "main"
+        forward_extra_streams = ()
         trainable_extra_streams = ("echo",)
         supports_cfg_training = True
         tasks = ("t2i", "t2v")
@@ -90,6 +94,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         miles_validate_args(args)
         return args
 
+    run.config = _FakePipelineConfig
     return run
 
 
@@ -112,6 +117,49 @@ def test_extra_rollout_streams_the_model_trains_are_accepted(parse, loss_type):
         "echo"
     ]
     assert parse(argv).rollout_extra_streams == []
+
+
+@pytest.mark.parametrize("loss_type", list(ARGV_BY_LOSS_TYPE))
+def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, monkeypatch, loss_type):
+    """A loss that left one out would train a forward the rollout did not run."""
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    # SFT supervises the streams of its dataset pairs and names none of the run's.
+    supervised = "" if loss_type == "sft_loss" else " --fsdp-supervised-streams main"
+    args = parse(ARGV_BY_LOSS_TYPE[loss_type] + supervised)
+    assert args.extra_streams == ["side"]
+    assert args.rollout_extra_streams == []
+
+
+def test_forward_streams_come_before_the_streams_named_by_flag(parse, monkeypatch):
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --fsdp-supervised-streams main,side,echo"
+    )
+    assert args.extra_streams == ["side", "echo"]
+    assert args.rollout_extra_streams == ["echo"]
+
+
+def test_a_forward_stream_is_not_named_by_flag(parse, monkeypatch):
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    with pytest.raises(ValueError, match="forward always reads"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams side --fsdp-supervised-streams main")
+
+
+def test_a_config_lists_a_stream_as_a_forward_stream_or_as_a_flag_stream_not_both(parse, monkeypatch):
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    monkeypatch.setattr(parse.config, "trainable_extra_streams", ("side",))
+    with pytest.raises(ValueError, match="in both forward_extra_streams and trainable_extra_streams"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --fsdp-supervised-streams main")
+
+
+@pytest.mark.parametrize("loss_type", ["nft", "dmd2"])
+def test_nft_and_dmd2_train_the_primary_stream_alone(parse, monkeypatch, loss_type):
+    """Their converters and forwards read the primary stream; a second supervised stream would be named, not trained."""
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("side",))
+    with pytest.raises(ValueError, match="trains the primary stream alone"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main,side")
+    with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type])
 
 
 @pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])

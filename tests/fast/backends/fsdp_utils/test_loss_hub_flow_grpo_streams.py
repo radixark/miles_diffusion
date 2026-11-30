@@ -212,7 +212,7 @@ def test_converted_pairs_are_keyed_by_the_primary_stream_and_prepare_reads_them(
         extra_streams={"echo": RolloutStreamData(rollout_log_probs=torch.zeros(num_steps))},
         train_metadata={"sde_step_indices": sde_steps},
     )
-    args = SimpleNamespace(primary_stream="main", rollout_extra_streams=[])
+    args = SimpleNamespace(primary_stream="main", extra_streams=[])
     pairs = expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])["train_data"]
 
     prepared = flow_grpo_batch(_prepare_ctx(), pairs, microbatch_id=0, optim_step_idx=0)
@@ -259,7 +259,7 @@ def test_converter_pairs_every_requested_stream_from_its_own_trajectory():
         ),
     )
     sample = _sample_with_an_extra_stream({"echo": echo})
-    args = SimpleNamespace(primary_stream="main", rollout_extra_streams=["echo"])
+    args = SimpleNamespace(primary_stream="main", extra_streams=["echo"])
 
     pairs = expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])["train_data"]
 
@@ -285,9 +285,9 @@ def test_converter_pairs_every_requested_stream_from_its_own_trajectory():
 
 def test_a_requested_stream_the_response_lacks_is_an_error():
     """An engine without extra rollout streams ignores the request field; training would go on primary-only."""
-    args = SimpleNamespace(primary_stream="main", rollout_extra_streams=["echo"])
+    args = SimpleNamespace(primary_stream="main", extra_streams=["echo"])
 
-    with pytest.raises(ValueError, match="no rollout data for --rollout-extra-streams"):
+    with pytest.raises(ValueError, match="no rollout data for the extra streams"):
         expand_samples_to_train_pairs(args, [_sample_with_an_extra_stream({})], [0.5], [0.5])
 
 

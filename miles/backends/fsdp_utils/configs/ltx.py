@@ -20,6 +20,9 @@ class LTXTrainPipelineConfig(TrainPipelineConfig):
     hf_ckpt_name_patterns = ("ltx",)
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.ltx"
+    # With and without the ltx patch group, LTX is two models: the forward reads audio or it does not. For now
+    # --rollout-extra-streams and the patch group pick one, so audio comes from the flag, not forward_extra_streams.
+    # TODO: remove with the split into the ltx and ltx_av families.
     trainable_extra_streams = ("audio",)
     # A video-only run gives the audio branch no gradient, so it has no optimizer state.
     optimizer_state_allowed_missing = ["audio"]

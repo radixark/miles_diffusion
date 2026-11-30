@@ -31,7 +31,7 @@ def _args(**overrides):
         diffusion_log_prob_no_const={"visual": False},
         diffusion_debug_mode=False,
         rollout_video_dtype="uint8",
-        rollout_extra_streams=[],
+        extra_streams=[],
         rollout_extra_stream_sde_args={},
         train_pipeline_config_path=None,
         rm_type="none",
