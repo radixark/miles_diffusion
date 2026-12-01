@@ -16,10 +16,10 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled, so audio follows
-whatever the shared layers learn -- listen to the media. The three forwards still read the audio the
-rollout denoised: the critic and the teacher noise it at shift 1.25, which pairs the two clocks as the
-rollout does (12 : 3 = 5 : 1.25).
+Deviations: 768p 16:9 only (FastH3 mixes shapes). Both streams are distilled: the critic and the
+teacher score the audio on its own grid, shift 1.25, which pairs the two clocks as the rollout does
+(12 : 3 = 5 : 1.25), and the two streams' losses add with equal weight. The audio side has no
+reference recipe to follow and is not validated -- listen to the media.
 
 Prompts: the 248,219 unique VidProM prompts (248,221 lines) of vidprom_filtered_extended.txt (the list Self-Forcing, NVlabs/rcm
 and FastVideo's Wan data-free DMD train on), downloaded at a pinned revision and split here
@@ -184,7 +184,6 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         f"--diffusion-h3-duration-seconds {args.duration_seconds} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
-        "--fsdp-supervised-streams visual "
         # H3 drops fps from the request; this sets the playback rate of the logged and saved media.
         "--diffusion-fps 24 "
     )
@@ -245,6 +244,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             "--diffusion-model-family h3 "
             "--debug-rollout-only "
             f"{render_sde_args}"
+            "--fsdp-supervised-streams visual "
             "--num-rollout 0 "
             "--eval-interval 1 "
             f"--diffusion-eval-num-steps {eval_steps} "
@@ -274,6 +274,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             "--dmd2-score-sigma-range 0.001 0.999 "
             "--dmd2-critic-loss-space x0 "
             "--fsdp-flow-shift visual=5.0,audio=1.25 "
+            "--fsdp-supervised-streams visual,audio "
             "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
             "--diffusion-sde-type ode "
             f"{params_args}"

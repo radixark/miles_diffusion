@@ -19,7 +19,8 @@ out as ode.
 
 A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
 sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it names.
-MiniMax H3 is such a model: its recipes train the video and write the audio stream out as ode.
+MiniMax H3 is such a model: its Flow-GRPO recipe trains the video and writes the audio stream out as ode; its DMD2
+recipe distills both streams.
 
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
@@ -184,7 +185,10 @@ def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypat
     with pytest.raises(ValueError, match="name the ones the main objective trains"):
         parse(h3("policy_loss"))
 
-    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual --fsdp-flow-shift visual=3.0,audio=0.75")
+    args = parse(
+        h3("dmd2")
+        + " --fsdp-supervised-streams visual --fsdp-flow-shift visual=3.0,audio=0.75 --diffusion-flow-shift 12.0"
+    )
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
     assert args.rollout_extra_stream_sde_args == {}
 
