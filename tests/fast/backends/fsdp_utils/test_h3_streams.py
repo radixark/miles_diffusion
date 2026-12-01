@@ -3,7 +3,7 @@
 One H3TrainPipelineConfig trains both tasks through one compute_noise_pred; a ref2va pair adds an audio target and
 references.
 
-    visual-only t2va input (a DMD2 or NFT pair) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
+    visual-only t2va input (an NFT pair) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
          │ scatter into the packed video buffer at update_mask; audio rows stay zero at the video time
          ▼
     H3 DiT(hidden_states, audio_hidden_states, timestep = 1 - sigma, ...) over packed rows [0, cu_seqlens[1]);
@@ -35,7 +35,7 @@ What each test pins:
   t2va prediction     keeps the batch dim, so the SFT loss accepts it; the DiT sees no padding rows
   t2va joint pair     audio rows reach the DiT unchanged at the audio time; silence returns only "visual"
   Flow-GRPO pair      the cond built from a rollout env runs the joint forward an SFT pair runs
-  rollout, no audio   a DMD2 or NFT pair keeps its audio rows zero at the video time and predicts only "visual"
+  rollout, no audio   an NFT pair keeps its audio rows zero at the video time and predicts only "visual"
   ref2va scatter      target and reference rows land in each stream's buffer, per-row timestep routing,
                       velocity sign, padding trim; for diffusers tuple and Transformer2DModelOutput returns
   audio time          moving the audio timestep leaves every other row's time alone
@@ -297,7 +297,7 @@ def test_flow_grpo_pair_runs_the_joint_forward_of_an_sft_pair():
 
 
 def test_rollout_pair_without_audio_keeps_its_audio_rows_zero_at_the_video_time():
-    """DMD2 and NFT train the visual stream alone; the rollout cond's soundtrack flag must not reach their forward."""
+    """NFT feeds the visual stream alone; the rollout cond's soundtrack flag must not reach its forward."""
     model = _TwoHeads()
     output = _forward(model, {"visual": torch.full((1, 3, 96), 2.0)}, {"visual": _timestep(0.25)}, _rollout_cond())
     assert output.keys() == {"visual"}

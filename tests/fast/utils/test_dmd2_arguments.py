@@ -2,8 +2,8 @@
 
     defaults      ──► the expand path, --critic-load = --teacher-load, --critic-lr = --lr, unless the user
                       set them; no hook path: the loss hub selects the generator's and the critic's hooks by role
-    critic group  ──► scores with --teacher-load (no adapters), learns on a visual --fsdp-flow-shift grid,
-                      scores in a 0 <= MIN < MAX <= 1 --dmd2-score-sigma-range,
+    critic group  ──► scores with --teacher-load (no adapters), noises every stream the forward reads on its own
+                      --fsdp-flow-shift grid, scores in a 0 <= MIN < MAX <= 1 --dmd2-score-sigma-range,
                       takes --dmd2-critic-steps-per-rollout steps over each DP shard
     other losses  ──► --critic-load / --critic-lr have no consumer and are rejected
     teacher score ──► CFG --dmd2-teacher-guidance-scale >= 1
@@ -18,7 +18,7 @@ from argparse import Namespace
 
 import pytest
 
-from miles.utils.arguments import set_default_diffusion_args, validate_dmd2_args
+from miles.utils.arguments import set_default_diffusion_args, validate_dmd2_args, validate_flow_shifts
 
 
 def _args(**overrides):
@@ -32,6 +32,8 @@ def _args(**overrides):
         dmd2_critic_steps_per_rollout=5,
         dmd2_score_sigma_range=[0.02, 0.98],
         fsdp_flow_shift={"visual": 3.0},
+        primary_stream="visual",
+        forward_extra_streams=[],
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,
         use_lora=False,
@@ -111,14 +113,48 @@ def test_valid_dmd2_args_pass_unchanged():
     assert vars(args) == original
 
 
+def _streams(args):
+    return (args.primary_stream, *args.forward_extra_streams)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"forward_extra_streams": ["audio"], "fsdp_flow_shift": {"visual": 3.0, "audio": 1.5}},
+        # Only DMD2 noises every stream: another loss takes the shifts it is given, or none.
+        {"loss_type": "sft_loss", "forward_extra_streams": ["audio"]},
+        {"loss_type": "policy_loss", "fsdp_flow_shift": None},
+    ],
+)
+def test_flow_shifts_that_cover_what_the_loss_noises_pass(overrides):
+    args = _args(**overrides)
+    validate_flow_shifts(args, _streams(args))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"fsdp_flow_shift": None}, "shift for each of \\['visual'\\]"),
+        ({"fsdp_flow_shift": {"audio": 3.0}}, "shift for each of \\['visual'\\]"),
+        # The critic noises the audio it is fed too, so a shift for the visual stream alone is not enough.
+        ({"forward_extra_streams": ["audio"]}, "shift for each of \\['visual', 'audio'\\]"),
+        ({"fsdp_flow_shift": {"visual": -3.0}}, "must be finite and positive"),
+        ({"loss_type": "sft_loss", "fsdp_flow_shift": {"visual": float("inf")}}, "must be finite and positive"),
+    ],
+)
+def test_flow_shifts_that_cannot_noise_the_streams_are_rejected(overrides, message):
+    args = _args(**overrides)
+    with pytest.raises(ValueError, match=message):
+        validate_flow_shifts(args, _streams(args))
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
         ({"teacher_load": None}, "requires --teacher-load"),
         ({"dmd2_teacher_guidance_scale": None}, "--dmd2-teacher-guidance-scale >= 1"),
         ({"dmd2_teacher_guidance_scale": 0.5}, "--dmd2-teacher-guidance-scale >= 1"),
-        ({"fsdp_flow_shift": None}, "visual --fsdp-flow-shift"),
-        ({"fsdp_flow_shift": {"audio": 3.0}}, "visual --fsdp-flow-shift"),
         ({"dmd2_score_sigma_range": [0.5, 0.5]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [0.9, 0.1]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [-0.1, 0.5]}, "0 <= MIN < MAX <= 1"),

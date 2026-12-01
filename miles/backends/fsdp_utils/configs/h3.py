@@ -63,7 +63,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             )
         if args.loss_type == "sft_loss":
             return
-        # DMD2 and NFT feed the visual stream alone; a Ref2VA pair's reference audio rows take the audio time.
+        # A Ref2VA pair's reference audio rows take the audio time, which NFT does not feed. DMD2 feeds it, but no
+        # Ref2VA DMD2 run is validated yet.
         if ref2va and args.loss_type != "policy_loss" and not args.debug_rollout_only:
             raise ValueError(
                 "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO), or render with "
@@ -195,8 +196,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        SFT and Flow-GRPO feed both streams. DMD2 and NFT feed the visual stream alone, so their audio rows stay
-        zero at the video time.
+        SFT, Flow-GRPO and DMD2 feed both streams. NFT feeds the visual stream alone, so its audio rows stay zero
+        at the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond

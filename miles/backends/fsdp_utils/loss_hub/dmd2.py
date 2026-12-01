@@ -14,8 +14,9 @@ import torch
 
 from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
-from miles.backends.fsdp_utils.metrics import record_rollout_train_abs_diff, step_metric_key
+from miles.backends.fsdp_utils.metrics import STEP_SCHEMA, record_rollout_train_abs_diff, step_metric_key
 from miles.utils.metric_buffer import MetricBuffer
+from miles.utils.train_data_utils import stack_train_pair_field
 
 
 def prepare_critic_batch(
@@ -26,7 +27,7 @@ def prepare_critic_batch(
     optim_step_idx: int,
     pad_to_len: int | None = None,
 ) -> PreparedBatches:
-    """SFT flow matching on the student's x0 predictions, conditioned on their rollout prompts.
+    """SFT flow matching on the student's x0 predictions of every stream, conditioned on their rollout prompts.
 
     The last step's samples are scored at their noisy inputs. Under --dmd2-critic-scoring reuse-critic-step that step
     trains on the scoring draw (grid points from the scoring range) with the teacher on the same inputs. Under
@@ -76,7 +77,7 @@ def _sft_pairs(ctx: DiffusionLossContext, batch: list[dict]) -> list[dict]:
     config = ctx.train_pipeline_config
     return [
         {
-            "latent": {"visual": pair["x0"]},
+            "latent": pair["x0"],
             "cond_kwargs": config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, ctx.device),
         }
         for pair in batch
@@ -145,14 +146,20 @@ def critic_loss_formula(
             fake_batch, fake_pred = prepared, new_pred
         else:
             fake_batch, fake_pred = actor_forward_batch, actor_forward_pred
-        keep_scores(batch, fake_batch, fake_pred, teacher_batch, teacher_pred, train_output_inputs)
+        keep_scores(
+            ctx.args.fsdp_supervised_streams,
+            batch,
+            fake_batch,
+            fake_pred,
+            teacher_batch,
+            teacher_pred,
+            train_output_inputs,
+        )
     if ctx.args.dmd2_critic_loss_space == "x0":
-        latents = prepared.latents["visual"]
-        sigmas = prepared.extras["sigmas"]["visual"].view(len(batch), *([1] * (latents.ndim - 1)))
         # x0 = x_sigma - sigma v, so the MSE on x0 weights the velocity MSE by sigma^2.
-        x0_target = latents - sigmas * prepared.extras["target"]["visual"]
-        prepared = dataclasses.replace(prepared, extras={**prepared.extras, "target": {"visual": x0_target}})
-        new_pred = {"visual": latents - sigmas * new_pred["visual"].float()}
+        x0_target = _x0_from_velocity(prepared, prepared.extras["target"])
+        new_pred = _x0_from_velocity(prepared, new_pred)
+        prepared = dataclasses.replace(prepared, extras={**prepared.extras, "target": x0_target})
     return sft_loss_formula(
         ctx,
         batch,
@@ -168,7 +175,18 @@ def critic_loss_formula(
     )
 
 
+def _x0_from_velocity(prepared: PreparedBatch, velocities: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Per stream, ``x0 = x_sigma - sigma v`` at the batch's noisy input."""
+    x0 = {}
+    for stream_name, velocity in velocities.items():
+        latents = prepared.latents[stream_name]
+        sigmas = prepared.extras["sigmas"][stream_name].view(-1, *([1] * (latents.ndim - 1)))
+        x0[stream_name] = latents - sigmas * velocity.float()
+    return x0
+
+
 def keep_scores(
+    supervised_streams: list[str],
     batch: list[dict],
     fake_batch: PreparedBatch,
     fake_pred: dict[str, torch.Tensor],
@@ -176,23 +194,29 @@ def keep_scores(
     real_pred: dict[str, torch.Tensor],
     train_output_inputs: list,
 ) -> None:
-    """Per sample, x0_fake = x_s - sigma v_critic and x0_real = x_s - sigma v_teacher, each at its own batch's
-    noisy input, for score_last_step_samples."""
-
-    def x0(prepared: PreparedBatch, pred: dict[str, torch.Tensor]) -> torch.Tensor:
-        latents = prepared.latents["visual"]
-        sigmas = prepared.extras["sigmas"]["visual"].view(len(batch), *([1] * (latents.ndim - 1)))
-        return latents - sigmas * pred["visual"].detach().float()
-
-    for pair, real, fake in zip(batch, x0(real_batch, real_pred), x0(fake_batch, fake_pred), strict=True):
-        train_output_inputs.append((pair["sample_index"], real, fake))
+    """Per sample and distilled stream, x0_fake = x_s - sigma v_critic and x0_real = x_s - sigma v_teacher, each at
+    its own batch's noisy input, for score_last_step_samples."""
+    real = _x0_from_velocity(real_batch, {name: real_pred[name].detach() for name in supervised_streams})
+    fake = _x0_from_velocity(fake_batch, {name: fake_pred[name].detach() for name in supervised_streams})
+    for index, pair in enumerate(batch):
+        train_output_inputs.append(
+            (
+                pair["sample_index"],
+                {stream_name: x0[index] for stream_name, x0 in real.items()},
+                {stream_name: x0[index] for stream_name, x0 in fake.items()},
+            )
+        )
 
 
 def score_last_step_samples(
     ctx: DiffusionLossContext, train_pairs: list[dict], train_output_inputs: list
 ) -> dict[int, dict]:
-    """The teacher's and the critic's x0 kept at each scored sample's noisy input, by sample."""
-    return {index: {"x0_real": real.cpu(), "x0_fake": fake.cpu()} for index, real, fake in train_output_inputs}
+    """The teacher's and the critic's x0 kept at each scored sample's noisy input, by sample and stream."""
+
+    def cpu(x0: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {stream_name: stream_x0.cpu() for stream_name, stream_x0 in x0.items()}
+
+    return {index: {"x0_real": cpu(real), "x0_fake": cpu(fake)} for index, real, fake in train_output_inputs}
 
 
 def _is_scoring_step(ctx: DiffusionLossContext, optim_step_idx: int) -> bool:
@@ -240,7 +264,7 @@ def generator_batch(
     optim_step_idx: int,
     pad_to_len: int | None = None,
 ) -> PreparedBatch:
-    """The student's step ``i`` on its own rollout input ``x_i``, unguided.
+    """The student's step ``i`` on its own rollout input ``x_i`` of every stream, each at its own time, unguided.
 
     The pairs carry their own noise, so ``microbatch_id`` and ``optim_step_idx`` are part of every prepare hook's
     signature and unused here.
@@ -250,15 +274,15 @@ def generator_batch(
     device = ctx.device
     config = ctx.train_pipeline_config
     component_name, model = next(iter(ctx.models.items()))
-    latents = torch.stack([pair["latent"] for pair in batch]).to(device=device, dtype=torch.float32)
-    timesteps = torch.tensor([pair["timestep"] for pair in batch], device=device, dtype=torch.float32)
-    sigmas = torch.tensor([pair["sigma"] for pair in batch], device=device, dtype=torch.float32)
+    timesteps = stack_train_pair_field(batch, "timestep", device)
     pos_list = [config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, device) for pair in batch]
-    # DMD2 trains the visual stream alone, so the pair carries no other stream.
     return PreparedBatch(
-        latents={"visual": latents},
-        timesteps={"visual": timesteps},
-        timesteps_for_model={"visual": config.process_timestep_as_input(timesteps)},
+        latents=stack_train_pair_field(batch, "latent", device),
+        timesteps=timesteps,
+        timesteps_for_model={
+            stream_name: config.process_timestep_as_input(stream_timesteps)
+            for stream_name, stream_timesteps in timesteps.items()
+        },
         model=model,
         component_name=component_name,
         guidance_scale=1.0,
@@ -269,7 +293,7 @@ def generator_batch(
         neg_cond=None,
         joint_cond=None,
         advantage=torch.ones(len(batch), device=device, dtype=torch.float32),
-        extras={"sigmas": sigmas},
+        extras={"sigmas": stack_train_pair_field(batch, "sigma", device)},
     )
 
 
@@ -291,35 +315,94 @@ def dmd2_loss_formula(
     write_old_log_prob: bool = False,
     old_log_prob_from_new: bool = False,
 ) -> torch.Tensor:
-    """Distribution matching: x0's gradient is ``g / numel``, ``g = (x0_fake - x0_real) / mean|x0 - x0_real|``."""
-    latents = prepared.latents["visual"]
-    sigmas = prepared.extras["sigmas"].view(len(batch), *([1] * (latents.ndim - 1)))
-    x0 = latents - sigmas * new_pred["visual"].float()
+    """Distribution matching, per distilled stream: x0's gradient is ``g / numel``, ``g = (x0_fake - x0_real) /
+    mean|x0 - x0_real|`` over that stream's own elements. A pair's loss sums its streams, so a stream's weight does
+    not depend on its size.
+    """
     scores = ctx.external_data["critic"]
-    x0_real = torch.stack([scores[pair["sample_index"]]["x0_real"] for pair in batch]).to(x0.device)
-    x0_fake = torch.stack([scores[pair["sample_index"]]["x0_fake"] for pair in batch]).to(x0.device)
-    reduce_dims = tuple(range(1, x0.ndim))
+    supervised_streams = ctx.args.fsdp_supervised_streams
+    x0_by_stream = _x0_from_velocity(prepared, new_pred)
+    loss_sum = 0.0
+    for stream_name in supervised_streams:
+        x0 = x0_by_stream[stream_name]
+        x0_real = torch.stack([scores[pair["sample_index"]]["x0_real"][stream_name] for pair in batch]).to(x0.device)
+        x0_fake = torch.stack([scores[pair["sample_index"]]["x0_fake"][stream_name] for pair in batch]).to(x0.device)
+        reduce_dims = tuple(range(1, x0.ndim))
+        with torch.no_grad():
+            grad = torch.nan_to_num((x0_fake - x0_real) / (x0 - x0_real).abs().mean(dim=reduce_dims, keepdim=True))
+        stream_loss = 0.5 * (x0 - (x0 - grad).detach()).square().mean(dim=reduce_dims)
+        loss_sum = loss_sum + stream_loss.sum()
+        _record_distillation_health(
+            metrics,
+            batch,
+            stream_loss=stream_loss,
+            grad=grad,
+            x0=x0,
+            x0_real=x0_real,
+            x0_fake=x0_fake,
+            stream=stream_name if len(supervised_streams) > 1 else None,
+        )
     with torch.no_grad():
-        grad = torch.nan_to_num((x0_fake - x0_real) / (x0 - x0_real).abs().mean(dim=reduce_dims, keepdim=True))
-    per_pair = 0.5 * (x0 - (x0 - grad).detach()).square().mean(dim=reduce_dims)
-    loss_sum = per_pair.sum()
-
-    with torch.no_grad():
-        bsz = len(batch)
-        metrics.emit_mean("loss", total=loss_sum, count=bsz)
-        rollout_x0 = torch.stack([pair["x0"] for pair in batch]).to(device=x0.device, dtype=torch.float32)
-        record_rollout_train_abs_diff(metrics, "x0", x0, rollout_x0)
-        per_pair = {
-            "dmd2_grad_abs_mean": grad.abs().mean(dim=reduce_dims),
-            "dmd2_score_gap_abs_mean": (x0_fake - x0_real).abs().mean(dim=reduce_dims),
-            "dmd2_teacher_dist_abs_mean": (x0 - x0_real).abs().mean(dim=reduce_dims),
-            "x0_mean_abs_diff": (x0 - rollout_x0).abs().mean(dim=reduce_dims),
-        }
-        for key in ("dmd2_grad_abs_mean", "dmd2_score_gap_abs_mean", "dmd2_teacher_dist_abs_mean"):
-            metrics.emit_mean(key, total=per_pair[key].sum(), count=bsz)
-        metrics.emit_mean("dmd2_x0_mean", total=x0.flatten(1).mean(dim=1).sum(), count=bsz)
-        metrics.emit_mean("dmd2_x0_std", total=x0.flatten(1).std(dim=1).sum(), count=bsz)
-        for index, pair in enumerate(batch):
-            for key, values in per_pair.items():
-                metrics.emit_mean(step_metric_key(key, pair["step_index"]), total=values[index], count=1)
+        metrics.emit_mean("loss", total=loss_sum, count=len(batch))
+    _record_rollout_parity(metrics, batch, x0_by_stream, stack_train_pair_field(batch, "x0", ctx.device))
     return loss_sum
+
+
+@torch.no_grad()
+def _record_distillation_health(
+    metrics: MetricBuffer,
+    batch: list[dict],
+    *,
+    stream_loss: torch.Tensor,
+    grad: torch.Tensor,
+    x0: torch.Tensor,
+    x0_real: torch.Tensor,
+    x0_fake: torch.Tensor,
+    stream: str | None,
+) -> None:
+    """One distilled stream's health keys, overall and per stop step; ``stream`` also logs each as ``<key>_<stream>``.
+
+    How the keys of a step reduce over streams: ``loss`` sums the distilled ones, these keys average them, and
+    ``x0_mean_abs_diff`` (_record_rollout_parity) is the mean over the elements of every fed stream.
+    """
+    bsz = len(batch)
+    reduce_dims = tuple(range(1, x0.ndim))
+    if stream is not None:
+        metrics.emit_mean(f"loss_{stream}", total=stream_loss.sum(), count=bsz)
+    per_pair = {
+        "dmd2_grad_abs_mean": grad.abs().mean(dim=reduce_dims),
+        "dmd2_score_gap_abs_mean": (x0_fake - x0_real).abs().mean(dim=reduce_dims),
+        "dmd2_teacher_dist_abs_mean": (x0 - x0_real).abs().mean(dim=reduce_dims),
+        "dmd2_x0_mean": x0.flatten(1).mean(dim=1),
+        "dmd2_x0_std": x0.flatten(1).std(dim=1),
+    }
+    for key, values in per_pair.items():
+        metrics.emit_mean(key, total=values.sum(), count=bsz)
+        if stream is not None:
+            metrics.emit_mean(f"{key}_{stream}", total=values.sum(), count=bsz)
+        if key in STEP_SCHEMA:
+            for index, pair in enumerate(batch):
+                metrics.emit_mean(step_metric_key(key, pair["step_index"]), total=values[index], count=1)
+
+
+@torch.no_grad()
+def _record_rollout_parity(
+    metrics: MetricBuffer,
+    batch: list[dict],
+    x0_by_stream: dict[str, torch.Tensor],
+    rollout_x0_by_stream: dict[str, torch.Tensor],
+) -> None:
+    """The trainer's replay of the rollout step against the rollout's x0, for every stream the forward predicts,
+    distilled or not; several streams also log each one's own ``x0_mean_abs_diff_<stream>``."""
+    # Both keys weight a stream by its share of the elements; a lone stream's share is exactly 1.
+    num_elements = sum(x0[0].numel() for x0 in x0_by_stream.values())
+    per_pair_diff = 0.0
+    for stream_name, x0 in x0_by_stream.items():
+        rollout_x0 = rollout_x0_by_stream[stream_name]
+        record_rollout_train_abs_diff(
+            metrics, "x0", x0, rollout_x0, stream=stream_name if len(x0_by_stream) > 1 else None
+        )
+        stream_diff = (x0 - rollout_x0).abs().mean(dim=tuple(range(1, x0.ndim)))
+        per_pair_diff = per_pair_diff + (x0[0].numel() / num_elements) * stream_diff
+    for index, pair in enumerate(batch):
+        metrics.emit_mean(step_metric_key("x0_mean_abs_diff", pair["step_index"]), total=per_pair_diff[index], count=1)
