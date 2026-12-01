@@ -1,8 +1,9 @@
 """E2E: MiniMax H3 t2va 4-step DMD2 (data-free), 2-GPU colocate (FSDP DP=2 over the student,
 the critic and the teacher, one tp2 sglang rollout engine, no reward), 2 rollouts of 4
-prompts: 2 critic steps of 2 samples, then 1 student step on the last 2 — runs the recipe
-script itself with its single-node knobs and checks its metric series against the registered
-standard (tests/ci/fixtures/e2e_standards/). Two GPUs cannot hold the full-parameter recipe,
+prompts: 2 critic steps of 2 samples, then 1 student step on the last 2, both streams
+distilled — runs the recipe script itself with its single-node knobs and checks its metric
+series, the audio's own among them, against the registered standard
+(tests/ci/fixtures/e2e_standards/). Two GPUs cannot hold the full-parameter recipe,
 and its CPU-offloaded form (--fsdp-cpu-offload, about 1.6 TB of host memory) does not fit the
 shared CI node next to another e2e, so the student and the critic train LoRA adapters over
 frozen bf16 bases here (--lora, about 110 GB per GPU at the critic step). Runs with
@@ -48,5 +49,8 @@ register_e2e_ci(
         "train/dmd2_x0_mean",
         "train/dmd2_x0_std",
         "train/x0_mean_abs_diff",
+        "train/x0_mean_abs_diff_visual",
+        "train/x0_mean_abs_diff_audio",
+        "train/dmd2_grad_abs_mean_audio",
     ],
 )
