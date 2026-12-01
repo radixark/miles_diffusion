@@ -7,7 +7,8 @@
                       takes --dmd2-critic-steps-per-rollout steps over each DP shard
     other losses  ──► --critic-load / --critic-lr have no consumer and are rejected
     teacher score ──► CFG --dmd2-teacher-guidance-scale >= 1
-    actor         ──► unguided rollouts, one step per rollout, no old-log-prob recompute (no ratio)
+    actor         ──► unguided rollouts whose stop step lands on x0 (ode or cps, not sde), one step per rollout,
+                      no old-log-prob recompute (no ratio)
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -32,6 +33,7 @@ def _args(**overrides):
         dmd2_critic_steps_per_rollout=5,
         dmd2_score_sigma_range=[0.02, 0.98],
         fsdp_flow_shift={"visual": 3.0},
+        diffusion_sde_type={"visual": "ode"},
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,
         use_lora=False,
@@ -104,8 +106,9 @@ def test_dmd2_fills_the_expand_path_and_touches_no_hook_path():
     }
 
 
-def test_valid_dmd2_args_pass_unchanged():
-    args = _args()
+@pytest.mark.parametrize("sde_type", ["ode", "cps"])
+def test_valid_dmd2_args_pass_unchanged(sde_type):
+    args = _args(diffusion_sde_type={"visual": sde_type})
     original = vars(args).copy()
     validate_dmd2_args(args)
     assert vars(args) == original
@@ -119,6 +122,8 @@ def test_valid_dmd2_args_pass_unchanged():
         ({"dmd2_teacher_guidance_scale": 0.5}, "--dmd2-teacher-guidance-scale >= 1"),
         ({"fsdp_flow_shift": None}, "visual --fsdp-flow-shift"),
         ({"fsdp_flow_shift": {"audio": 3.0}}, "visual --fsdp-flow-shift"),
+        # The default --diffusion-sde-type: the stop step would return x0 plus noise.
+        ({"diffusion_sde_type": {"visual": "sde"}}, "roll \\['visual'\\] out with --diffusion-sde-type ode or cps"),
         ({"dmd2_score_sigma_range": [0.5, 0.5]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [0.9, 0.1]}, "0 <= MIN < MAX <= 1"),
         ({"dmd2_score_sigma_range": [-0.1, 0.5]}, "0 <= MIN < MAX <= 1"),
