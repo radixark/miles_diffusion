@@ -1,4 +1,4 @@
-"""MiniMax H3: video-only Flow-GRPO and joint audio/video Ref2VA SFT."""
+"""MiniMax H3: Flow-GRPO and SFT through one joint audio/video forward."""
 
 from __future__ import annotations
 
@@ -24,13 +24,15 @@ def _without_padding_tail(layout: dict, token_tags: torch.Tensor) -> tuple[torch
 
 @register_train_pipeline_config("h3")
 class H3TrainPipelineConfig(TrainPipelineConfig):
-    """MiniMax H3: t2va video-only GRPO, and joint video/audio SFT of t2va or Ref2VA through one packed forward."""
+    """MiniMax H3: t2va GRPO, and SFT of t2va or Ref2VA, through one packed forward over video and audio."""
 
     tasks = ("t2va", "ref2va")
     hf_ckpt_name_patterns = ("minimax-h3", "minimax_h3", "/h3")
     supports_cfg_training = False
-    # No loss reaches the audio head when audio is unsupervised (GRPO, or SFT with --fsdp-supervised-streams visual),
-    # so its LoRA may hold no optimizer state.
+    # Video and audio rows share one attention sequence, so the forward reads both.
+    forward_extra_streams = ("audio",)
+    # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta
+    # regularizes it, so its LoRA may hold no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
     enable_autocast = False
 
@@ -107,6 +109,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             }
         if cond.h3_token_tags is not None:
             kwargs["h3_token_tags"] = cond.h3_token_tags.to(device)
+        # A rollout always generates the soundtrack.
+        kwargs["h3_target_has_soundtrack"] = True
         return kwargs
 
     def collate_cond_for_sample_batch(
@@ -139,11 +143,12 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
             row group         rows                 time                             when
             target video      update_mask          visual                           always
-            target audio      audio_update_mask    audio                            latents_input has audio (SFT)
+            target audio      audio_update_mask    audio                            latents_input has audio
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        RL feeds the visual stream alone, so its audio rows stay zero at the video time.
+        SFT and Flow-GRPO feed both streams. DMD2 and NFT feed the visual stream alone, so their audio rows stay
+        zero at the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond
