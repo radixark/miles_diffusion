@@ -15,11 +15,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from miles.backends.fsdp_utils.parallel import build_sp_groups
-from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
+from miles.backends.fsdp_utils.sequence_parallel.attention import shard_sequence, usp_attention
 
 
 SP_SIZE = 4
-SHAPE = (2, 128, 8, 64)  # [batch, global sequence, heads, head dim]
+SHAPE = (2, 128, 8, 64)  # [batch, global sequence, heads, head dim]; --sequence-length replaces the second
 DTYPE = torch.bfloat16
 
 # These bounds compare production-dtype Ring attention against the same
@@ -27,6 +27,10 @@ DTYPE = torch.bfloat16
 # quantization step for this input band; the bounds leave only a small margin.
 # Pure Ulysses is a lossless permutation around per-head attention, so both its
 # forward and dQ/dK/dV are required to remain bitwise identical.
+# Gathered keys and values (asked for, or forced by ring members of unequal
+# lengths) run one kernel call per member over the whole sequence: the forward
+# and dQ are bitwise identical too, and dK/dV keep the bound, being sums of the
+# members' contributions in the production dtype.
 TOLERANCES = {
     2: {"forward": (8e-3, 1e-3), "backward": (8e-3, 2.5e-4)},
     1: {"forward": (8e-3, 1e-3), "backward": (8e-3, 2.5e-4)},
@@ -51,12 +55,13 @@ def _sdpa(query, key, value):
     return output.transpose(1, 2).contiguous()
 
 
-def _make_full_inputs(device):
+def _make_full_inputs(device, sequence_length):
+    shape = (SHAPE[0], sequence_length, *SHAPE[2:])
     generator = torch.Generator(device=device).manual_seed(20260721)
-    query = torch.randn(SHAPE, device=device, dtype=DTYPE, generator=generator) * 0.5
-    key = torch.randn(SHAPE, device=device, dtype=DTYPE, generator=generator) * 0.5
-    value = torch.randn(SHAPE, device=device, dtype=DTYPE, generator=generator) * 0.5
-    grad_output = torch.randn(SHAPE, device=device, dtype=DTYPE, generator=generator) * 0.1
+    query = torch.randn(shape, device=device, dtype=DTYPE, generator=generator) * 0.5
+    key = torch.randn(shape, device=device, dtype=DTYPE, generator=generator) * 0.5
+    value = torch.randn(shape, device=device, dtype=DTYPE, generator=generator) * 0.5
+    grad_output = torch.randn(shape, device=device, dtype=DTYPE, generator=generator) * 0.1
     for tensor in (query, key, value, grad_output):
         dist.broadcast(tensor, src=0)
     return query, key, value, grad_output
@@ -77,14 +82,9 @@ def _run_reference(query, key, value, grad_output):
     return output.detach(), (query.grad.detach(), key.grad.detach(), value.grad.detach())
 
 
-def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_backend):
-    rank = dist.get_rank()
-    local_sequence = SHAPE[1] // SP_SIZE
-    start = rank * local_sequence
-    query = query[:, start : start + local_sequence].detach().clone().requires_grad_(True)
-    key = key[:, start : start + local_sequence].detach().clone().requires_grad_(True)
-    value = value[:, start : start + local_sequence].detach().clone().requires_grad_(True)
-    local_grad_output = grad_output[:, start : start + local_sequence].contiguous()
+def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_backend, gather_key_value):
+    query, key, value = (_local_shard(x).detach().clone().requires_grad_(True) for x in (query, key, value))
+    local_grad_output = _local_shard(grad_output)
 
     output = usp_attention(
         query,
@@ -94,15 +94,14 @@ def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_bac
         ring_group=ring_group,
         local_attention_fn=_sdpa,
         ring_backend=ring_backend,
+        gather_key_value=gather_key_value,
     )
     output.backward(local_grad_output)
     return output.detach(), (query.grad.detach(), key.grad.detach(), value.grad.detach())
 
 
 def _local_shard(tensor):
-    local_sequence = SHAPE[1] // SP_SIZE
-    start = dist.get_rank() * local_sequence
-    return tensor[:, start : start + local_sequence].contiguous()
+    return shard_sequence(tensor, dist.get_rank(), SP_SIZE, dim=1).contiguous()
 
 
 def _global_stats(actual, expected):
@@ -152,6 +151,9 @@ def main():
     parser.add_argument("--ulysses-degree", type=int, choices=(1, 2, 4), required=True)
     parser.add_argument("--ring-backend", choices=("_native_cudnn",), default=None)
     parser.add_argument("--deterministic", action="store_true")
+    # A length the four ranks cannot split evenly: the first shards hold one more row.
+    parser.add_argument("--sequence-length", type=int, default=SHAPE[1])
+    parser.add_argument("--gather-key-value", action="store_true")
     args = parser.parse_args()
 
     if args.deterministic:
@@ -167,13 +169,14 @@ def main():
     assert dist.get_world_size() == SP_SIZE
 
     ulysses_group, ring_group = _create_usp_groups(args.ulysses_degree)
-    full_inputs = _make_full_inputs(device)
+    full_inputs = _make_full_inputs(device, args.sequence_length)
+    usp_args = (ulysses_group, ring_group, args.ring_backend, args.gather_key_value)
     kernel_tag = "" if args.ring_backend is None else "-cudnn"
     topology = f"sp4-u{args.ulysses_degree}r{SP_SIZE // args.ulysses_degree}{kernel_tag}"
 
     if args.deterministic:
-        output_1, grads_1 = _run_usp(*full_inputs, ulysses_group, ring_group, args.ring_backend)
-        output_2, grads_2 = _run_usp(*full_inputs, ulysses_group, ring_group, args.ring_backend)
+        output_1, grads_1 = _run_usp(*full_inputs, *usp_args)
+        output_2, grads_2 = _run_usp(*full_inputs, *usp_args)
         _assert_bitwise(f"{topology} deterministic forward", output_1, output_2)
         for name, actual, expected in zip(("dQ", "dK", "dV"), grads_1, grads_2, strict=True):
             _assert_bitwise(f"{topology} deterministic {name}", actual, expected)
@@ -184,9 +187,10 @@ def main():
         return
 
     reference_output, reference_grads = _run_reference(*full_inputs)
-    usp_output, usp_grads = _run_usp(*full_inputs, ulysses_group, ring_group, args.ring_backend)
+    usp_output, usp_grads = _run_usp(*full_inputs, *usp_args)
     local_reference_output = _local_shard(reference_output)
-    if args.ulysses_degree == SP_SIZE:
+    gathered = args.ulysses_degree < SP_SIZE and (args.gather_key_value or args.sequence_length % SP_SIZE != 0)
+    if args.ulysses_degree == SP_SIZE or gathered:
         _assert_bitwise(f"{topology} forward", usp_output, local_reference_output)
     else:
         rtol, atol = TOLERANCES[args.ulysses_degree]["forward"]
@@ -194,7 +198,7 @@ def main():
 
     for name, actual, expected in zip(("dQ", "dK", "dV"), usp_grads, reference_grads, strict=True):
         local_expected = _local_shard(expected)
-        if args.ulysses_degree == SP_SIZE:
+        if args.ulysses_degree == SP_SIZE or (gathered and name == "dQ"):
             _assert_bitwise(f"{topology} {name}", actual, local_expected)
         else:
             rtol, atol = TOLERANCES[args.ulysses_degree]["backward"]
