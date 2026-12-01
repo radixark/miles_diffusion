@@ -5,6 +5,10 @@ group inside attention, sequence sharded outside), so training numerics stay
 aligned with rollout; the collectives only move data. Local attention is torch
 SDPA by default and may be injected by the model adapter; ring attention uses
 torch's ring templates with an aten fused op selected per RING_KERNELS.
+
+A sequence the group size does not divide is sharded unevenly (the first shards hold
+one more row). The collectives exchange equal buffers, so a shorter shard is padded for
+the exchange and the padding rows are dropped before anything attends to them.
 """
 
 import torch
@@ -38,15 +42,41 @@ class _GatherSequence(torch.autograd.Function):
 
 
 def shard_sequence(x, sp_rank, sp_size, dim=1):
-    s = x.shape[dim]
-    if s % sp_size:
-        raise ValueError(f"sequence length {s} is not divisible by sp_size {sp_size}")
-    s_local = s // sp_size
-    return x.narrow(dim, sp_rank * s_local, s_local)
+    # the first `remainder` shards hold one more row
+    quotient, remainder = divmod(x.shape[dim], sp_size)
+    start = sp_rank * quotient + min(sp_rank, remainder)
+    return x.narrow(dim, start, quotient + (sp_rank < remainder))
+
+
+def _gather_member_lengths(x, group, dim):
+    """Every group member's length along ``dim``, in group-rank order."""
+    local = torch.tensor([x.shape[dim]], dtype=torch.int64, device=x.device)
+    lengths = torch.empty(dist.get_world_size(group), dtype=torch.int64, device=x.device)
+    dist.all_gather_into_tensor(lengths, local, group=group)
+    return lengths.tolist()
+
+
+def _pad_to_length(x, length, dim):
+    """Zero rows appended along ``dim`` up to ``length``."""
+    if x.shape[dim] == length:
+        return x
+    shape = list(x.shape)
+    shape[dim] = length - x.shape[dim]
+    return torch.cat([x, x.new_zeros(shape)], dim=dim)
+
+
+def _locate_real_rows(lengths, device):
+    """Where the members' real rows sit in the concatenation of their buffers, each padded to the longest."""
+    longest = max(lengths)
+    return torch.cat([member * longest + torch.arange(length, device=device) for member, length in enumerate(lengths)])
 
 
 def gather_sequence(x, group, sp_rank, sp_size, dim=1):
-    return _GatherSequence.apply(x, group, sp_rank, sp_size, dim)
+    lengths = _gather_member_lengths(x, group, dim)
+    gathered = _GatherSequence.apply(_pad_to_length(x, max(lengths), dim), group, sp_rank, sp_size, dim)
+    if len(set(lengths)) == 1:
+        return gathered
+    return gathered.index_select(dim, _locate_real_rows(lengths, x.device))
 
 
 class _AllToAllSingle(torch.autograd.Function):
@@ -186,21 +216,67 @@ class _RingAttention(torch.autograd.Function):
         return grad_q, grad_k, grad_v, None, None, None
 
 
-def usp_attention(query, key, value, ulysses_group=None, ring_group=None, local_attention_fn=None, ring_backend=None):
+def _sdpa(query, key, value):
+    """Plain SDPA on [B, S, H, D] tensors; the queries may be fewer rows than the keys."""
+    scale = query.shape[-1] ** -0.5
+    out = torch.nn.functional.scaled_dot_product_attention(
+        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), dropout_p=0.0, is_causal=False, scale=scale
+    )
+    return out.transpose(1, 2).contiguous()
+
+
+def _gathered_key_value_attention(query, key, value, ring_group, lengths, local_attention_fn):
+    """Each member attends its own queries over every member's keys and values, gathered whole.
+
+    The exact attention with no log-sum-exp merge, for any shard lengths. A member holds the full keys and values
+    while it attends, where rotating them holds one shard at a time.
+    """
+    ring_rank = dist.get_group_rank(ring_group, dist.get_rank())
+    real_rows = _locate_real_rows(lengths, query.device)
+    key, value = (
+        _GatherSequence.apply(_pad_to_length(x, max(lengths), 1), ring_group, ring_rank, len(lengths), 1).index_select(
+            1, real_rows
+        )
+        for x in (key, value)
+    )
+    return (local_attention_fn or _sdpa)(query, key, value)
+
+
+def usp_attention(
+    query,
+    key,
+    value,
+    ulysses_group=None,
+    ring_group=None,
+    local_attention_fn=None,
+    ring_backend=None,
+    gather_key_value=False,
+):
     """USP self-attention on [B, S_local, H, D] tensors; returns the same layout.
 
     Ulysses all-to-all temporarily gathers the sequence (sharding heads), ring
     attention covers the remaining split. Without Ring, ``local_attention_fn`` may
     route the gathered tensors through the model's configured attention backend;
     the fallback is plain SDPA. With Ring, ``ring_backend`` picks the local
-    kernel per ``RING_KERNELS``.
+    kernel per ``RING_KERNELS``; ``gather_key_value``, or ring members of unequal
+    lengths, replace the rotation by ``_gathered_key_value_attention``.
     """
     if ulysses_group is not None:
-        query = ulysses_input_all_to_all(query, ulysses_group)
-        key = ulysses_input_all_to_all(key, ulysses_group)
-        value = ulysses_input_all_to_all(value, ulysses_group)
+        local_length = query.shape[1]
+        ulysses_lengths = _gather_member_lengths(query, ulysses_group, 1)
+        uneven = len(set(ulysses_lengths)) > 1
+        real_rows = _locate_real_rows(ulysses_lengths, query.device)
+        query, key, value = (
+            ulysses_input_all_to_all(_pad_to_length(x, max(ulysses_lengths), 1), ulysses_group)
+            for x in (query, key, value)
+        )
+        if uneven:
+            query, key, value = (x.index_select(1, real_rows) for x in (query, key, value))
 
-    if ring_group is not None:
+    ring_lengths = None if ring_group is None else _gather_member_lengths(query, ring_group, 1)
+    if ring_group is not None and (gather_key_value or len(set(ring_lengths)) > 1):
+        out = _gathered_key_value_attention(query, key, value, ring_group, ring_lengths, local_attention_fn)
+    elif ring_group is not None:
         if ring_backend not in RING_KERNELS:
             raise ValueError(f"ring attention has no kernel for attention backend {ring_backend!r}")
         scale = query.shape[-1] ** -0.5
@@ -214,13 +290,12 @@ def usp_attention(query, key, value, ulysses_group=None, ring_group=None, local_
     elif local_attention_fn is not None:
         out = local_attention_fn(query, key, value)
     else:
-        scale = query.shape[-1] ** -0.5
-        q = query.transpose(1, 2)
-        k = key.transpose(1, 2)
-        v = value.transpose(1, 2)
-        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False, scale=scale)
-        out = out.transpose(1, 2).contiguous()  # [B, S, H, D]
+        out = _sdpa(query, key, value)
 
     if ulysses_group is not None:
-        out = ulysses_output_all_to_all(out, ulysses_group)
+        if uneven:
+            # Back to the padded layout the exchange carries: each member's rows first, its padding after.
+            padded = out.new_zeros(out.shape[0], len(ulysses_lengths) * max(ulysses_lengths), *out.shape[2:])
+            out = padded.index_copy(1, real_rows, out)
+        out = ulysses_output_all_to_all(out, ulysses_group).narrow(1, 0, local_length)
     return out
