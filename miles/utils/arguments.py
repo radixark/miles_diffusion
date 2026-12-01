@@ -91,6 +91,18 @@ def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple
     return {stream_name: values[stream_name] for stream_name in streams}
 
 
+def parse_hf_checkpoint_components(value: str) -> dict[str, str]:
+    """``"transformer=transformer_ref"`` -> {"transformer": "transformer_ref"}: a checkpoint component per module."""
+    terms = [tuple(name.strip() for name in term.split("=")) for term in value.split(",")]
+    if any(len(term) != 2 or not all(term) for term in terms):
+        raise argparse.ArgumentTypeError(f"expected <module>=<component>[,<module>=<component>...], got {value!r}")
+    module_names = [module_name for module_name, _ in terms]
+    # A dict would keep the last of two components and train weights the command does not show.
+    if len(set(module_names)) != len(module_names):
+        raise argparse.ArgumentTypeError(f"a module is named twice in {value!r}")
+    return dict(terms)
+
+
 def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str) -> list[str]:
     """The streams the main objective trains. A rollout loss on a forward that reads several has to name them."""
     supervised = args.fsdp_supervised_streams
@@ -547,9 +559,20 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default="transformer",
                 help=(
                     "Comma-separated names of the sglang-d pipeline modules to train and push "
-                    "updated weights to. Defaults to 'transformer', the DiT component for "
+                    "updated weights to. Defaults to 'transformer', the DiT of "
                     "diffusers-based pipelines. For dual-expert models (Wan2.2) pass "
                     "'transformer,transformer_2' to train both the high- and low-noise DiT."
+                ),
+            )
+            parser.add_argument(
+                "--hf-checkpoint-component",
+                type=parse_hf_checkpoint_components,
+                default={},
+                help=(
+                    "Comma-separated <module>=<component> terms: read the trained module <module> from the "
+                    "component <component> of every HF checkpoint this run loads (--hf-checkpoint, --critic-load, "
+                    "--teacher-load, --ref-load). A module of --update-weight-target-module that is not listed "
+                    "reads the component of its own name."
                 ),
             )
             parser.add_argument(
@@ -2285,6 +2308,16 @@ def miles_validate_args(args):
         )
     if len(set(args.update_weight_target_modules)) != len(args.update_weight_target_modules):
         raise ValueError(f"--update-weight-target-module has duplicates: {args.update_weight_target_module!r}")
+    untrained_modules = sorted(set(args.hf_checkpoint_component) - set(args.update_weight_target_modules))
+    if untrained_modules:
+        raise ValueError(
+            f"--hf-checkpoint-component names {untrained_modules}, which --update-weight-target-module "
+            f"{args.update_weight_target_module!r} does not train"
+        )
+    args.hf_checkpoint_components = {
+        module_name: args.hf_checkpoint_component.get(module_name, module_name)
+        for module_name in args.update_weight_target_modules
+    }
     validate_loss_hook_paths(args)
     validate_reference_model_args(args)
     validate_actor_lora_adapter(args)

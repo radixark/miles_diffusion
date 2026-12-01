@@ -107,6 +107,7 @@ def make_model_loader_args():
         hf_checkpoint="actor",
         use_lora=True,
         update_weight_target_modules=["transformer", "transformer_2"],
+        hf_checkpoint_components={"transformer": "transformer", "transformer_2": "transformer_2"},
         fsdp_master_dtype="fp32",
         fsdp_reduce_dtype="fp32",
         diffusion_forward_dtype="fp32",

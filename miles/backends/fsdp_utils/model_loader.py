@@ -28,7 +28,8 @@ def load_fsdp_models(
     cpu_offload: bool = False,
 ) -> dict[str, torch.nn.Module]:
     models = {}
-    for component_index, component in enumerate(args.update_weight_target_modules):
+    for module_index, module_name in enumerate(args.update_weight_target_modules):
+        component = args.hf_checkpoint_components[module_name]
         # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
         use_lora = lora_adapter_paths is not None or (trainable and args.use_lora)
         safetensors_files = (
@@ -55,7 +56,7 @@ def load_fsdp_models(
         if trainable and args.gradient_checkpointing:
             model_backend.enable_gradient_checkpointing(model)
         if lora_adapter_paths is not None:
-            model = load_lora_adapter(model, lora_adapter_paths[component_index], trainable=trainable)
+            model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
         model.train(trainable)
@@ -63,7 +64,7 @@ def load_fsdp_models(
             model.requires_grad_(False)
 
         if not materialize_weights and any(not parameter.is_meta for parameter in model.parameters()):
-            raise RuntimeError(f"{component} did not honor meta initialization")
+            raise RuntimeError(f"{module_name} did not honor meta initialization")
         if dist.get_rank() == 0:
             source = "rank 0 loads and broadcasts"
             if safetensors_files is not None:
@@ -97,7 +98,7 @@ def load_fsdp_models(
         # A natively CPU-offloaded model never sleeps, so its buffers stay on the GPU.
         if args.offload_train and not cpu_offload:
             move_model(model, "cpu")
-        models[component] = model
+        models[module_name] = model
     return models
 
 

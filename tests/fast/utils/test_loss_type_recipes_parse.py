@@ -24,6 +24,10 @@ MiniMax H3 is such a model: its recipes train the video and write the audio stre
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
 
+--hf-checkpoint-component names the checkpoint component a trained module is read from; a module it does not list
+reads the component of its own name. A malformed term, a module named twice and a module the run does not train are
+each an error.
+
 The arguments pass through load_fsdp_args, set_default_diffusion_args and miles_validate_args exactly as parse_args
 runs them, so a validator that reads a value the defaults no longer fill fails here, not on the launch node.
 """
@@ -180,6 +184,38 @@ def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypat
     args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
     assert args.rollout_extra_stream_sde_args == {}
+
+
+def test_every_trained_module_gets_a_checkpoint_component(parse):
+    """The loader reads one entry per trained module: a module left out would fail there, on every rank."""
+    argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --update-weight-target-module transformer,transformer_2"
+    assert parse(argv).hf_checkpoint_components == {"transformer": "transformer", "transformer_2": "transformer_2"}
+    assert parse(argv + " --hf-checkpoint-component transformer_2=low_noise").hf_checkpoint_components == {
+        "transformer": "transformer",
+        "transformer_2": "low_noise",
+    }
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("transformer_ref", "expected <module>=<component>"),
+        ("transformer=", "expected <module>=<component>"),
+        ("transformer=a=b", "expected <module>=<component>"),
+        ("transformer=a,transformer=b", "a module is named twice"),
+    ],
+)
+def test_a_malformed_checkpoint_component_term_is_rejected(parse, capsys, value, message):
+    """A term read loosely would train another component's weights than the command shows."""
+    with pytest.raises(SystemExit):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + f" --hf-checkpoint-component {value}")
+    assert message in capsys.readouterr().err
+
+
+def test_a_checkpoint_component_for_a_module_the_run_does_not_train_is_rejected(parse):
+    """Ignored, a mistyped module name would leave the run on the weights of the default component."""
+    with pytest.raises(ValueError, match=r"names \['transfomer'\], which --update-weight-target-module"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --hf-checkpoint-component transfomer=transformer_ref")
 
 
 @pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
