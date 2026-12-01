@@ -41,8 +41,9 @@ What each test pins:
   audio time          moving the audio timestep leaves every other row's time alone
   silent target       audio rows still reach the DiT at the audio time; only the visual prediction returns
   reference times     taken from conditioning, and clamped to max(target t, reference t) as native H3 does
-  ref2va validation   SFT only (rollout serves t2va); micro-batch-size 1 and an audio --fsdp-flow-shift (every H3
-                      SFT) are required
+  ref2va rollout      the rollout cond's reference rows run the forward an SFT pair runs
+  ref2va validation   micro-batch-size 1 and an audio --fsdp-flow-shift (every H3 SFT) are required; the rollout
+                      side is in tests/fast/rollout/test_h3_ref2va_rollout.py
   tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
   mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
@@ -304,6 +305,32 @@ def test_rollout_pair_without_audio_keeps_its_audio_rows_zero_at_the_video_time(
     assert torch.allclose(_row_timesteps(model), torch.full((7,), 0.75))
 
 
+def test_ref2va_rollout_pair_runs_the_forward_of_an_sft_pair():
+    """The engine returns the reference rows it fed; the trained forward must scatter them as SFT's does."""
+    latents, timesteps, sft_cond = _case()
+    config, device = H3TrainPipelineConfig(), torch.device("cpu")
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=sft_cond["h3_packed_layout"],
+        h3_token_tags=sft_cond["h3_token_tags"],
+        h3_reference_visual=sft_cond["h3_reference_visual"],
+        h3_reference_audio=sft_cond["h3_reference_audio"],
+        h3_reference_visual_timestep=sft_cond["h3_reference_visual_timestep"],
+        h3_reference_audio_timestep=sft_cond["h3_reference_audio_timestep"],
+    )
+    rollout_cond = config.collate_cond_for_sample_batch([config.prepare_cond_kwargs(env, device)], device)
+    rollout_model, sft_model = _TwoHeads(), _TwoHeads()
+    output = _forward(rollout_model, latents, timesteps, rollout_cond)
+    sft_output = _forward(sft_model, latents, timesteps, sft_cond)
+    assert output.keys() == sft_output.keys() == {"visual", "audio"}
+    for name in output:
+        assert torch.equal(output[name], sft_output[name])
+    for name, value in sft_model.inputs.items():
+        assert torch.equal(rollout_model.inputs[name], value), name
+    # A t2va rollout cond pins no rows, so its forward takes the reference-free path.
+    assert "h3_reference_visual" not in _rollout_cond()
+
+
 @pytest.mark.parametrize("as_tuple", [False, True])
 def test_ref2va_scatter_independent_timesteps_and_velocity_direction(as_tuple):
     latents, timesteps, cond = _case()
@@ -408,7 +435,6 @@ def _sft_args(**overrides):
 @pytest.mark.parametrize(
     "overrides,message",
     [
-        ({"loss_type": "policy_loss", "train_only": False, "use_lora": True, "lora_ipc_weight_sync": True}, "t2va"),
         ({"micro_batch_size": 2}, "micro-batch-size 1"),
         ({"fsdp_flow_shift": {"visual": 8.0}}, "audio"),
         ({"fsdp_flow_shift": None}, "audio"),

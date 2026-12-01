@@ -27,6 +27,7 @@ and the old config attribute are each an error.
 --hf-checkpoint-component names the checkpoint component a trained module is read from; a module it does not list
 reads the component of its own name. A malformed term, a module named twice and a module the run does not train are
 each an error. MiniMax H3 trains its DiT as ``transformer`` for both tasks and asserts the component of the task.
+An H3 Ref2VA Flow-GRPO command line on Ref2VA engines passes every validator.
 
 The arguments pass through load_fsdp_args, set_default_diffusion_args and miles_validate_args exactly as parse_args
 runs them, so a validator that reads a value the defaults no longer fill fails here, not on the launch node.
@@ -209,6 +210,20 @@ def test_h3_names_the_checkpoint_component_of_the_tasks_dit(parse, monkeypatch):
             parse(argv)
     with pytest.raises(ValueError, match="pass .* --hf-checkpoint-component transformer=transformer, got"):
         parse(t2va + component)
+
+
+def test_an_h3_ref2va_flow_grpo_command_line_passes_validation(parse, monkeypatch):
+    """A validator left SFT-only for ref2va would stop the run on the launch node."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"].replace("--diffusion-task t2i", "--diffusion-task ref2va")
+        + " --diffusion-guidance-scale 1.0 --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode"
+        + " --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
+    )
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
 
 
 def test_every_trained_module_gets_a_checkpoint_component(parse):
