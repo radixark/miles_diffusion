@@ -49,10 +49,6 @@ TINY = dict(
 )
 
 
-class _H3Config:
-    model_package = "miles.backends.fsdp_utils.models.h3"
-
-
 def _is_fp32(name):
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in parallel_plan.FSDP_PARALLEL_PLAN.param_dtype_patterns)
 
@@ -168,7 +164,7 @@ def test_a_checkpoint_loads_as_a_diffusers_load_does(tmp_path, master_dtype):
         tmp_path, subfolder="transformer", torch_dtype=master_dtype
     )
 
-    backend = MilesModelBackend(_H3Config())
+    backend = MilesModelBackend(H3TrainPipelineConfig)
     with model_init_context(materialize_weights=True):
         loaded = backend.load_component(
             "transformer", checkpoint_path=str(tmp_path), master_dtype=master_dtype, materialize_weights=True
@@ -198,7 +194,7 @@ def test_a_checkpoint_loads_as_a_diffusers_load_does(tmp_path, master_dtype):
 
 
 def test_package_plans_and_attention_backend():
-    backend = MilesModelBackend(_H3Config())
+    backend = MilesModelBackend(H3TrainPipelineConfig)
     _, native = _tiny_pair()
 
     plan = backend.fsdp_parallel_plan(native)
