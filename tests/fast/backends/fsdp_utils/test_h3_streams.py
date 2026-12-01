@@ -41,8 +41,8 @@ What each test pins:
   audio time          moving the audio timestep leaves every other row's time alone
   silent target       audio rows still reach the DiT at the audio time; only the visual prediction returns
   reference times     taken from conditioning, and clamped to max(target t, reference t) as native H3 does
-  ref2va validation   SFT only (rollout serves t2va); transformer_ref, micro-batch-size 1 and an audio
-                      --fsdp-flow-shift (every H3 SFT) are required
+  ref2va validation   SFT only (rollout serves t2va); micro-batch-size 1 and an audio --fsdp-flow-shift (every H3
+                      SFT) are required
   tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
   mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
@@ -393,7 +393,7 @@ def _sft_args(**overrides):
                 "diffusion_task": "ref2va",
                 "loss_type": "sft_loss",
                 "train_only": True,
-                "update_weight_target_modules": ["transformer_ref"],
+                "hf_checkpoint_components": {"transformer": "transformer_ref"},
                 "micro_batch_size": 1,
                 "fsdp_flow_shift": {"visual": 8.0, "audio": 3.0},
                 "seed": 42,
@@ -409,7 +409,6 @@ def _sft_args(**overrides):
     "overrides,message",
     [
         ({"loss_type": "policy_loss", "train_only": False, "use_lora": True, "lora_ipc_weight_sync": True}, "t2va"),
-        ({"update_weight_target_modules": ["transformer"]}, "transformer_ref"),
         ({"micro_batch_size": 2}, "micro-batch-size 1"),
         ({"fsdp_flow_shift": {"visual": 8.0}}, "audio"),
         ({"fsdp_flow_shift": None}, "audio"),
@@ -461,7 +460,7 @@ def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
     latents, _, cond = _case()
     batch = [{"latent": {name: latent[0] for name, latent in latents.items()}, "cond_kwargs": cond}]
     context = DiffusionLossContext(
-        models={"transformer_ref": model},
+        models={"transformer": model},
         train_pipeline_config=config,
         sde_backends={},
         args=args,
@@ -487,7 +486,7 @@ def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
         "visual": torch.Size((1, 2, 96)),
         "audio": torch.Size((1, 3, 32)),
     }
-    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer_ref"], sigma_buckets=5)
+    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer"], sigma_buckets=5)
     loss = sft_loss_formula(
         context,
         batch,

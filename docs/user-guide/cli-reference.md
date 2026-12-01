@@ -209,7 +209,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-generator-device` | str | `cuda` | |
 | `--rollout-patch-group` | str | – | Comma-separated numeric-parity patch groups: `qwen_image`, `wan`, `ltx` (the video-only `ltx` family needs it; `ltx_av` must not have it). |
 | `--update-weight-target-module` | str | `transformer` | Modules to train and sync. Wan2.2: `transformer,transformer_2`. |
-| `--hf-checkpoint-component` | str | – | `<module>=<component>[,...]`: the checkpoint component a trained module is read from, in every HF checkpoint the run loads. Default: the component of the module's own name. |
+| `--hf-checkpoint-component` | str | – | `<module>=<component>[,...]`: the checkpoint component a trained module is read from, in every HF checkpoint the run loads. Default: the component of the module's own name. MiniMax H3 Ref2VA: `transformer=transformer_ref`. |
 | `--update-weight-buffer-size` | int | 512 MiB | Weight-sync chunk size in bytes. |
 | `--rollout-seed` | int | `42` | |
 | `--rollout-shuffle` | flag | off | Shuffle the prompt order once per epoch (seeded by `--rollout-seed`). Off reads the jsonl in file order; the SFT rollout (`miles.rollout.sft_rollout`) shuffles every epoch regardless. |

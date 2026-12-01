@@ -52,11 +52,16 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
             raise ValueError("H3 SFT requires --fsdp-flow-shift visual=...,audio=...")
-        if args.diffusion_task == "ref2va":
-            if args.loss_type != "sft_loss":
-                raise ValueError("H3 rollout serves only the t2va task")
-            if args.update_weight_target_modules != ["transformer_ref"]:
-                raise ValueError("H3 Ref2VA SFT requires --update-weight-target-module transformer_ref")
+        if args.diffusion_task == "ref2va" and args.loss_type != "sft_loss":
+            raise ValueError("H3 rollout serves only the t2va task")
+        # The checkpoint keeps the Ref2VA DiT in a component of its own; an engine serves either one as transformer.
+        component = "transformer_ref" if args.diffusion_task == "ref2va" else "transformer"
+        if args.hf_checkpoint_components != {"transformer": component}:
+            raise ValueError(
+                f"H3 trains its DiT as the module transformer, and --diffusion-task {args.diffusion_task} reads it "
+                f"from the checkpoint's {component} component: pass --update-weight-target-module transformer "
+                f"--hf-checkpoint-component transformer={component}, got {args.hf_checkpoint_components}"
+            )
 
     @classmethod
     def apply_rollout_sampling_params(

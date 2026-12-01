@@ -26,7 +26,7 @@ and the old config attribute are each an error.
 
 --hf-checkpoint-component names the checkpoint component a trained module is read from; a module it does not list
 reads the component of its own name. A malformed term, a module named twice and a module the run does not train are
-each an error.
+each an error. MiniMax H3 trains its DiT as ``transformer`` for both tasks and asserts the component of the task.
 
 The arguments pass through load_fsdp_args, set_default_diffusion_args and miles_validate_args exactly as parse_args
 runs them, so a validator that reads a value the defaults no longer fill fails here, not on the launch node.
@@ -184,6 +184,31 @@ def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypat
     args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
     assert args.rollout_extra_stream_sde_args == {}
+
+
+def test_h3_names_the_checkpoint_component_of_the_tasks_dit(parse, monkeypatch):
+    """An old Ref2VA command, or one without the component, would train the t2va DiT or push to a module no engine has."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+    sft = ARGV_BY_LOSS_TYPE["sft_loss"].replace(
+        "--fsdp-flow-shift 5", "--fsdp-flow-shift visual=8,audio=3 --diffusion-guidance-scale 1.0"
+    )
+    ref2va = sft.replace("--diffusion-task t2v", "--diffusion-task ref2va")
+    t2va = sft.replace("--diffusion-task t2v", "--diffusion-task t2va")
+    component = " --hf-checkpoint-component transformer=transformer_ref"
+
+    args = parse(ref2va + component)
+    assert args.update_weight_target_modules == ["transformer"]
+    assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+    assert parse(t2va).hf_checkpoint_components == {"transformer": "transformer"}
+
+    for argv in (ref2va, ref2va + " --update-weight-target-module transformer_ref"):
+        with pytest.raises(ValueError, match="pass .* --hf-checkpoint-component transformer=transformer_ref, got"):
+            parse(argv)
+    with pytest.raises(ValueError, match="pass .* --hf-checkpoint-component transformer=transformer, got"):
+        parse(t2va + component)
 
 
 def test_every_trained_module_gets_a_checkpoint_component(parse):
