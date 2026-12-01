@@ -10,7 +10,7 @@ from argparse import Namespace
 import pytest
 
 from miles.backends.sglang_diffusion_utils import sglang_diffusion_engine
-from miles.rollout.sglang_diffusion_rollout import build_rollout_sampling_params
+from miles.rollout.sglang_diffusion_rollout import build_rollout_generate_payload, build_rollout_sampling_params
 
 
 def test_an_engine_that_drops_unnamed_request_keys_is_not_launched(monkeypatch):
@@ -80,3 +80,26 @@ def test_h3_sends_the_visual_flow_shift_by_name_and_its_own_fields_in_extra():
     # H3's sampling params take no guidance_scale_2: left in the request, the engine answers 400.
     assert "guidance_scale_2" not in sampling_params
     assert sampling_params["extra_sampling_params"].keys() == {"task", "conditions", "target", "audio_flow_shift"}
+
+
+@pytest.mark.parametrize("make_args", [_args, _h3_args], ids=["generic", "h3"])
+@pytest.mark.parametrize("evaluation", [False, True], ids=["train", "eval"])
+def test_the_installed_engine_names_every_key_the_builder_and_the_family_hook_write(make_args, evaluation):
+    """An engine older than a named field would not run the rollout on the value md sent."""
+    from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import RolloutRequest
+
+    # Every optional branch of the builder is on.
+    args = make_args(
+        diffusion_guidance_scale_2=3.5,
+        diffusion_negative_prompt="blurry",
+        diffusion_output_num_frames=81,
+        diffusion_fps=16,
+        forward_extra_streams=["audio"],
+        rollout_extra_stream_sde_args={"audio": {"rollout_sde_type": "ode"}},
+        use_output_store=True,
+        rm_type="none",
+    )
+    payload = build_rollout_generate_payload(build_rollout_sampling_params(args, evaluation=evaluation), "a prompt")
+    request_fields = RolloutRequest.model_fields.keys()
+    assert payload.keys() <= request_fields
+    assert not payload.get("extra_sampling_params", {}).keys() & request_fields
