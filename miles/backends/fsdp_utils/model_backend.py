@@ -157,6 +157,10 @@ class MilesModelBackend(BaseModelBackend):
             materialize_weights=materialize_weights,
         )
 
+    def safetensors_files(self, component: str, *, checkpoint_path: str) -> list[Path] | None:
+        files = getattr(self._pkg.loading, "safetensors_files", None)
+        return None if files is None else files(component, checkpoint_path=checkpoint_path)
+
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         self._pkg.modeling.enable_gradient_checkpointing(model)
 

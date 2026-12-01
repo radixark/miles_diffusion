@@ -6,8 +6,9 @@ Onboarding a model family:
   ``DiffusersModelBackend`` loads it; add
   ``models/diffusers/<family>/parallel_plan.py`` for its FSDP precision plan.
 
-- **Native modeling** (official repo code, non-diffusers checkpoint): add a
-  package ``models/<family>/`` with at least:
+- **Native modeling** (the model's own code, the official library's or ours,
+  whatever layout its checkpoint has): add a package ``models/<family>/`` with
+  at least:
 
   - ``loading.py`` — checkpoint resolution/materialization and ``load_component``
   - ``modeling.py`` — ``enable_gradient_checkpointing``,
@@ -25,5 +26,6 @@ Onboarding a model family:
   Model-specific forward semantics live on the family config
   (``compute_noise_pred`` override), not in the trainer.
 
-  See ``models/ltx/`` for the reference package.
+  See ``models/ltx/`` (wraps the official library) and ``models/h3/`` (carries
+  the DiT itself).
 """
