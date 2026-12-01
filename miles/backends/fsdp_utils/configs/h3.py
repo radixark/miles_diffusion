@@ -79,7 +79,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             }
         )
         if args.diffusion_flow_shift is not None:
-            extra_sampling_params["flow_shift"] = float(args.diffusion_flow_shift)
+            sampling_params["flow_shift"] = float(args.diffusion_flow_shift)
         # MiniMaxH3SamplingParams marks CFG/canvas fields init=False; canvas comes from target.
         for key in (
             "guidance_scale",

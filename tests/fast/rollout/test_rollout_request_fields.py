@@ -60,3 +60,23 @@ def test_base_sampling_fields_are_sent_by_name():
     sampling_params = build_rollout_sampling_params(_args(diffusion_guidance_scale_2=3.5))
     assert (sampling_params["quality"], sampling_params["guidance_scale_2"]) == ("exact", 3.5)
     assert "extra_sampling_params" not in sampling_params
+
+
+def _h3_args(**overrides):
+    return _args(
+        train_pipeline_config_path="miles.backends.fsdp_utils.configs.h3.H3TrainPipelineConfig",
+        diffusion_task="t2va",
+        diffusion_h3_aspect_ratio="16:9",
+        diffusion_h3_duration_seconds=5.0,
+        diffusion_flow_shift=8.0,
+        diffusion_audio_flow_shift=3.0,
+        **overrides,
+    )
+
+
+def test_h3_sends_the_visual_flow_shift_by_name_and_its_own_fields_in_extra():
+    sampling_params = build_rollout_sampling_params(_h3_args(diffusion_guidance_scale_2=3.5))
+    assert sampling_params["flow_shift"] == 8.0
+    # H3's sampling params take no guidance_scale_2: left in the request, the engine answers 400.
+    assert "guidance_scale_2" not in sampling_params
+    assert sampling_params["extra_sampling_params"].keys() == {"task", "conditions", "target", "audio_flow_shift"}
