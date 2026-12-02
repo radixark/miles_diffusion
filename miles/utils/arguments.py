@@ -942,9 +942,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "How rollout train pairs are dealt to DP ranks. contiguous gives each rank an "
                     "adjacent block, so a micro-batch can reproduce a rollout microgroup exactly. "
-                    "stride deals them round-robin, reproducing the miles-core dispatch that strides "
-                    "for sequence-length balance -- diffusion samples are equal-sized, so stride is "
-                    "only useful for the legacy parity check."
+                    "stride deals samples round-robin, which balances the ranks when the samples of "
+                    "different prompts differ in cost (Ref2VA references)."
                 ),
             )
             parser.add_argument(

@@ -238,7 +238,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--micro-batch-size-sample` | int | – | 2D: samples per DiT-forward tile. |
 | `--micro-batch-size-tstep` | int | – | 2D: SDE timesteps per tile. Set with the above. |
 | `--diffusion-train-iter-order` | enum | `sample_major` | `sample_major` / `timestep_major`. Tile visit order; only meaningful with the 2D pair. |
-| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals round-robin. |
+| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals samples round-robin, which balances the ranks when samples of different prompts differ in cost. |
 | `--num-rollout` | int | – | Required unless `--num-epoch` is set. |
 | `--num-epoch` | int | – | |
 | `--start-rollout-id` | int | – | Resumed from `--load` when unset. |
