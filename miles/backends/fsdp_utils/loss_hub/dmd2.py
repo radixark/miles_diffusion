@@ -254,7 +254,7 @@ def generator_batch(
     timesteps = torch.tensor([pair["timestep"] for pair in batch], device=device, dtype=torch.float32)
     sigmas = torch.tensor([pair["sigma"] for pair in batch], device=device, dtype=torch.float32)
     pos_list = [config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, device) for pair in batch]
-    # Rollout trajectories carry only the visual stream.
+    # DMD2 trains the visual stream alone, so the pair carries no other stream.
     return PreparedBatch(
         latents={"visual": latents},
         timesteps={"visual": timesteps},

@@ -47,7 +47,7 @@ def nft_batch(
         stable_hash("nft_corrupt", int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
     )
     xt = corrupt(x0, t, sample_noise(x0, generator=noise_generator))
-    # Rollout trajectories carry only the visual stream.
+    # NFT trains the visual stream alone, so the pair carries no other stream.
     return PreparedBatch(
         latents={"visual": xt},
         timesteps={"visual": t},

@@ -36,7 +36,7 @@ import torch
 from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
 from miles.utils.train_data_utils import TrainDataDPSplitter
 
-_ARGS = SimpleNamespace(primary_stream="visual", rollout_extra_streams=[])
+_ARGS = SimpleNamespace(primary_stream="visual", forward_extra_streams=[])
 
 
 # --------------------------------------------------------------------------------------
@@ -129,6 +129,7 @@ def _mk_sample(index: int, num_steps: int, sde_idx, chan: int = 4, with_debug=Tr
         rollout_log_probs=rollout_log_probs,
         train_metadata={"sde_step_indices": list(sde_idx)},
         rollout_debug_tensors=dbg,
+        extra_streams={},
     )
 
 

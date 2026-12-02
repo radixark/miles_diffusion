@@ -2,7 +2,8 @@
 
     policy_loss + sde (stock backend) + debug mode + rollout log-probs + clip in (0, 1) --> allowed
     nft / cps / custom backend / no debug mode / recompute old log-prob / clip >= 1    --> rejected
-    extra rollout streams (the closed form is one stream's Gaussian)                  --> rejected
+    a second stream rolled out with sde or cps (the closed form is one stream's Gaussian) --> rejected
+    streams rolled out as ode next to the sde stream                                   --> allowed
     flag off                                                                          --> anything goes
 """
 
@@ -26,7 +27,6 @@ def _args(**overrides):
         diffusion_debug_mode=True,
         diffusion_recompute_old_log_prob=False,
         diffusion_clip_range=1e-4,
-        rollout_extra_streams=[],
     )
     values.update(overrides)
     return Namespace(**values)
@@ -39,12 +39,11 @@ def _args(**overrides):
         (dict(loss_type="sft_loss"), "policy_loss"),
         (dict(loss_type="custom_loss"), "policy_loss"),
         (dict(diffusion_sde_type={"visual": "cps"}), "--diffusion-sde-type sde"),
-        (dict(diffusion_sde_type={"visual": "sde", "audio": "ode"}), "--diffusion-sde-type sde"),
+        (dict(diffusion_sde_type={"visual": "sde", "audio": "sde"}), "one stream on"),
         (dict(sde_step_backend_path="my.Backend"), "default SDE step backend"),
         (dict(diffusion_debug_mode=False), "--diffusion-debug-mode"),
         (dict(diffusion_recompute_old_log_prob=True), "--diffusion-recompute-old-log-prob"),
         (dict(diffusion_clip_range=1.0), "--diffusion-clip-range"),
-        (dict(rollout_extra_streams=["audio"]), "--rollout-extra-streams"),
     ],
 )
 def test_rejects_setups_outside_the_gaussian_closed_form(overrides, match):
@@ -54,6 +53,11 @@ def test_rejects_setups_outside_the_gaussian_closed_form(overrides, match):
 
 def test_accepts_the_flow_grpo_sde_setup():
     validate_score_centering_args(_args())
+
+
+def test_accepts_an_ode_stream_next_to_the_sde_stream():
+    """The closed form is the sde stream's Gaussian; a stream rolled out without noise adds nothing to it."""
+    validate_score_centering_args(_args(diffusion_sde_type={"visual": "sde", "audio": "ode"}))
 
 
 def test_flag_off_validates_nothing():
