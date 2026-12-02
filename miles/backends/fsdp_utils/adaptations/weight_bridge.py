@@ -1,7 +1,7 @@
 """WeightBridge: the registered train->rollout parameter-name/shape contract for the FSDP backend.
 
 HF/FSDP training and the SGLang rollout loader don't always agree on param names/shapes (e.g. the H3 rollout
-loads the native FL2VA layout while training holds the Diffusers one). Each disagreeing model registers a
+loads its native layout while training holds the Diffusers one). Each disagreeing model registers a
 ParamTransform (a ``matches`` selector + an ``expand`` that rewrites the materialized tensor) instead of
 editing the sync loop. ``expand`` never touches DTensor/device state, so transforms are CPU-unit-testable.
 """

@@ -55,12 +55,20 @@ def _own_row(row):
 
 
 def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
-    """The rollout data of every stream the run trains on; the primary stream's is the sample's top-level fields."""
-    missing = [stream_name for stream_name in args.rollout_extra_streams if stream_name not in sample.extra_streams]
+    """The rollout data of every stream the forward reads; the primary stream's is the sample's top-level fields."""
+    missing = [stream_name for stream_name in args.forward_extra_streams if stream_name not in sample.extra_streams]
     if missing:
         raise ValueError(
-            f"the rollout response carries no rollout data for --rollout-extra-streams {missing} "
+            f"the rollout response carries no rollout data for the extra streams {missing} "
             f"(sample_index={sample.index}); the response has no rolled-out stream of that name"
+        )
+    # The engine rolls out the streams it is asked for, so these come from a replayed dump or a custom generate
+    # function: samples of a model with another forward.
+    unread = [stream_name for stream_name in sample.extra_streams if stream_name not in args.forward_extra_streams]
+    if unread:
+        raise ValueError(
+            f"the rollout response carries rolled-out streams {unread} that the model's forward does not read "
+            f"(sample_index={sample.index})"
         )
     return {
         args.primary_stream: RolloutStreamData(
@@ -68,7 +76,7 @@ def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
             rollout_debug_tensors=sample.rollout_debug_tensors,
             dit_trajectory=sample.dit_trajectory,
         ),
-        **{stream_name: sample.extra_streams[stream_name] for stream_name in args.rollout_extra_streams},
+        **{stream_name: sample.extra_streams[stream_name] for stream_name in args.forward_extra_streams},
     }
 
 

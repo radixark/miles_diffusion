@@ -12,10 +12,22 @@ turns on the lora_base reference by default.
 The log-prob form the request asks for follows the SDE type; a custom step backend goes to the scored streams.
 One rejected command line per validator shows the parser still calls it.
 
---rollout-extra-streams on top of a recipe:
+--fsdp-supervised-streams names the streams the main objective trains: a rollout loss on a forward that reads one
+stream trains it, on one that reads several it must name them. One --diffusion-sde-type value is every stream's;
+Flow-GRPO trains exactly the streams rolled out with sde or cps, so a stream that is fed and not trained is written
+out as ode.
 
-    a stream the model trains, under policy_loss or custom_loss        --> accepted
-    a stream it does not train / named twice / under nft                --> rejected
+A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
+sends no rollout request. NFT and DMD2 still train the primary stream alone.
+MiniMax H3 is such a model: its recipes train the video and write the audio stream out as ode.
+
+The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
+and the old config attribute are each an error.
+
+--hf-checkpoint-component names the checkpoint component a trained module is read from; a module it does not list
+reads the component of its own name. A malformed term, a module named twice and a module the run does not train are
+each an error. MiniMax H3 trains its DiT as ``transformer`` for both tasks and asserts the component of the task.
+An H3 Ref2VA Flow-GRPO command line on Ref2VA engines passes every validator.
 
 The arguments pass through load_fsdp_args, set_default_diffusion_args and miles_validate_args exactly as parse_args
 runs them, so a validator that reads a value the defaults no longer fill fails here, not on the launch node.
@@ -33,6 +45,7 @@ import pytest
 
 from miles.backends.fsdp_utils.arguments import load_fsdp_args
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+from miles.rollout.sglang_diffusion_rollout import build_rollout_sampling_params
 from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
 from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 
@@ -42,6 +55,10 @@ COMMON_ARGV = (
     "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 --micro-batch-size 1 "
     "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout --rm-type pickscore "
 )
+# The last --diffusion-model-family wins: this picks the fake family whose forward reads the stream "echo".
+ECHO_MODEL = " --diffusion-model-family echo_model"
+# With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
+SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
 ARGV_BY_LOSS_TYPE = {
     "policy_loss": COMMON_ARGV + "--loss-type policy_loss --diffusion-sde-type sde",
     "nft": COMMON_ARGV
@@ -68,7 +85,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
     class _FakePipelineConfig:
         model_backend_path = "external.Backend"
         primary_stream = "main"
-        trainable_extra_streams = ("echo",)
+        forward_extra_streams = ()
         supports_cfg_training = True
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
@@ -77,7 +94,13 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         def validate_args(cls, args: Namespace) -> None:
             pass
 
-    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: _FakePipelineConfig)
+    class _FakeEchoPipelineConfig(_FakePipelineConfig):
+        forward_extra_streams = ("echo",)
+
+    configs = {"echo_model": _FakeEchoPipelineConfig}
+    monkeypatch.setattr(
+        train_pipeline_config, "get_train_pipeline_config_cls", lambda family: configs.get(family, _FakePipelineConfig)
+    )
 
     def run(argv: str) -> Namespace:
         monkeypatch.setattr(sys, "argv", shlex.split(argv))
@@ -86,6 +109,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         miles_validate_args(args)
         return args
 
+    run.config = _FakePipelineConfig
     return run
 
 
@@ -101,16 +125,191 @@ def test_the_models_primary_stream_is_resolved_into_args(parse):
 
 
 @pytest.mark.parametrize("loss_type", ["policy_loss", "custom_loss"])
-def test_extra_rollout_streams_the_model_trains_are_accepted(parse, loss_type):
-    """Rejecting custom_loss would lock out the custom converters the flag's help tells to read the streams."""
+def test_the_streams_the_models_forward_reads_are_resolved_into_args(parse, loss_type):
+    """Rejecting custom_loss would lock out custom converters, which read the streams from Sample.extra_streams."""
     argv = ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", f"--loss-type {loss_type}")
-    assert parse(argv + " --rollout-extra-streams echo").rollout_extra_streams == ["echo"]
-    assert parse(argv).rollout_extra_streams == []
+    assert parse(argv + ECHO_MODEL + " --fsdp-supervised-streams main,echo").forward_extra_streams == ["echo"]
+    assert parse(argv).forward_extra_streams == []
+
+
+def test_the_removed_stream_flag_is_not_parsed(parse, capsys):
+    """A flag argparse still swallowed would let an old audio-video command train the video-only family."""
+    with pytest.raises(SystemExit):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo")
+    assert "unrecognized arguments: --rollout-extra-streams echo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--config", "--custom-config-path"])
+@pytest.mark.parametrize("key", ["rollout_extra_streams", "forward_extra_streams"])
+def test_a_stream_list_typed_in_a_config_file_is_rejected(parse, tmp_path, flag, key):
+    """--config sets every key the parser does not define, and the model's list would overwrite the typed one unseen;
+    --custom-config-path overrides after validation, so the request would follow the file and the per-stream
+    settings the model."""
+    config = tmp_path / "config.yaml"
+    config.write_text(f"{key}: [echo]\n")
+    with pytest.raises(ValueError, match=key):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + f" {flag} {config}")
+
+
+def test_a_config_that_still_declares_the_old_stream_attribute_is_rejected(parse, monkeypatch):
+    """A custom config written for the flag would otherwise lose its extra stream without a word."""
+    monkeypatch.setattr(parse.config, "trainable_extra_streams", ("echo",), raising=False)
+    with pytest.raises(ValueError, match="trainable_extra_streams is now forward_extra_streams"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"])
+
+
+def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypatch):
+    """Without a controller on the audio stream, the trainer could not feed the forward the audio rows the rollout saw."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+
+    def h3(loss_type: str) -> str:
+        return ARGV_BY_LOSS_TYPE[loss_type].replace("--diffusion-task t2i", "--diffusion-task t2va") + (
+            " --diffusion-guidance-scale 1.0"
+        )
+
+    args = parse(h3("policy_loss") + " --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode")
+    assert args.forward_extra_streams == ["audio"]
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+    assert args.sde_step_backend_path.keys() == {"visual"}
+    assert args.rollout_extra_stream_sde_args == {
+        "audio": {"rollout_sde_type": "ode", "rollout_noise_level": 0.7, "rollout_log_prob_no_const": True}
+    }
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
+
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(h3("policy_loss"))
+
+    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
+    assert args.rollout_extra_stream_sde_args == {}
+
+
+def test_h3_names_the_checkpoint_component_of_the_tasks_dit(parse, monkeypatch):
+    """An old Ref2VA command, or one without the component, would train the t2va DiT or push to a module no engine has."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+    sft = ARGV_BY_LOSS_TYPE["sft_loss"].replace(
+        "--fsdp-flow-shift 5", "--fsdp-flow-shift visual=8,audio=3 --diffusion-guidance-scale 1.0"
+    )
+    ref2va = sft.replace("--diffusion-task t2v", "--diffusion-task ref2va")
+    t2va = sft.replace("--diffusion-task t2v", "--diffusion-task t2va")
+    component = " --hf-checkpoint-component transformer=transformer_ref"
+
+    args = parse(ref2va + component)
+    assert args.update_weight_target_modules == ["transformer"]
+    assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+    assert parse(t2va).hf_checkpoint_components == {"transformer": "transformer"}
+
+    for argv in (ref2va, ref2va + " --update-weight-target-module transformer_ref"):
+        with pytest.raises(ValueError, match="pass .* --hf-checkpoint-component transformer=transformer_ref, got"):
+            parse(argv)
+    with pytest.raises(ValueError, match="pass .* --hf-checkpoint-component transformer=transformer, got"):
+        parse(t2va + component)
+
+
+def test_an_h3_ref2va_flow_grpo_command_line_passes_validation(parse, monkeypatch):
+    """A validator left SFT-only for ref2va would stop the run on the launch node."""
+    from miles.backends.fsdp_utils.configs import train_pipeline_config
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"].replace("--diffusion-task t2i", "--diffusion-task ref2va")
+        + " --diffusion-guidance-scale 1.0 --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode"
+        + " --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
+    )
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+
+
+def test_every_trained_module_gets_a_checkpoint_component(parse):
+    """The loader reads one entry per trained module: a module left out would fail there, on every rank."""
+    argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --update-weight-target-module transformer,transformer_2"
+    assert parse(argv).hf_checkpoint_components == {"transformer": "transformer", "transformer_2": "transformer_2"}
+    assert parse(argv + " --hf-checkpoint-component transformer_2=low_noise").hf_checkpoint_components == {
+        "transformer": "transformer",
+        "transformer_2": "low_noise",
+    }
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("transformer_ref", "expected <module>=<component>"),
+        ("transformer=", "expected <module>=<component>"),
+        ("transformer=a=b", "expected <module>=<component>"),
+        ("transformer=a,transformer=b", "a module is named twice"),
+    ],
+)
+def test_a_malformed_checkpoint_component_term_is_rejected(parse, capsys, value, message):
+    """A term read loosely would train another component's weights than the command shows."""
+    with pytest.raises(SystemExit):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + f" --hf-checkpoint-component {value}")
+    assert message in capsys.readouterr().err
+
+
+def test_a_checkpoint_component_for_a_module_the_run_does_not_train_is_rejected(parse):
+    """Ignored, a mistyped module name would leave the run on the weights of the default component."""
+    with pytest.raises(ValueError, match=r"names \['transfomer'\], which --update-weight-target-module"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --hf-checkpoint-component transfomer=transformer_ref")
+
+
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
+def test_a_rollout_run_over_one_stream_trains_that_stream(parse, loss_type):
+    assert parse(ARGV_BY_LOSS_TYPE[loss_type]).fsdp_supervised_streams == ["main"]
+
+
+def test_a_rollout_run_over_several_streams_must_name_the_supervised_ones(parse):
+    """A default would decide for the user which streams the main objective trains."""
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-model-family echo_model")
+
+
+@pytest.mark.parametrize(
+    "supervised",
+    [
+        pytest.param("other", id="a stream the forward does not read"),
+        pytest.param("main,main", id="a stream named twice"),
+    ],
+)
+def test_supervised_streams_are_streams_the_forward_reads(parse, supervised):
+    with pytest.raises(ValueError, match=r"names streams _FakeEchoPipelineConfig's forward reads, \['main', 'echo'\]"):
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"]
+            + f" --diffusion-model-family echo_model --fsdp-supervised-streams {supervised}"
+        )
+
+
+def test_a_stream_that_is_fed_and_not_trained_is_written_out_as_ode(parse):
+    """One --diffusion-sde-type value is every stream's. Filling ode into the stream the user left unsupervised would
+    put a value nobody typed into the request, so the command line has to say it."""
+    argv = ARGV_BY_LOSS_TYPE["policy_loss"] + ECHO_MODEL + " --fsdp-supervised-streams main"
+    with pytest.raises(ValueError, match=r"rolls \['echo'\] out as sde or cps.*fed and not trained rolls out as ode$"):
+        parse(argv)
+
+    args = parse(argv + " --diffusion-sde-type main=sde,echo=ode")
+    assert args.diffusion_sde_type == {"main": "sde", "echo": "ode"}
+    assert args.sde_step_backend_path == {"main": "miles.backends.fsdp_utils.sde_step_backend.FlowSdeStepBackend"}
+    assert args.rollout_extra_stream_sde_args["echo"]["rollout_sde_type"] == "ode"
+
+
+def test_a_custom_loss_the_launcher_cannot_import_parses_when_its_streams_agree(parse):
+    """The stream checks look the loss formula up only when the streams disagree: a hook module that only the
+    trainers can import must not be loaded at parse time."""
+    custom = "--loss-type custom_loss --custom-loss-function-path not_installed.losses.formula"
+    parse(ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", custom))
 
 
 def test_every_stream_of_the_run_gets_the_sde_settings(parse):
     """A stream missing from these maps raises a KeyError on the first rollout request or training step."""
-    args = parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-noise-level 0.4 --rollout-extra-streams echo")
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --diffusion-noise-level 0.4 --diffusion-model-family echo_model --fsdp-supervised-streams main,echo"
+    )
     assert args.diffusion_sde_type == {"main": "sde", "echo": "sde"}
     assert args.diffusion_noise_level == {"main": 0.4, "echo": 0.4}
     assert args.diffusion_log_prob_no_const == {"main": False, "echo": False}
@@ -124,7 +323,8 @@ def test_an_extra_stream_differing_only_in_noise_level_is_sent_its_own(parse):
     """Comparing only the dynamics would send no override: the engine would roll the stream out at the primary's noise
     level while the loss scores it at its own, and with no override nothing checks the echo."""
     args = parse(
-        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --diffusion-noise-level main=0.7,echo=0.3"
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --diffusion-noise-level main=0.7,echo=0.3"
     )
     assert args.rollout_extra_stream_sde_args == {
         "echo": {"rollout_sde_type": "sde", "rollout_noise_level": 0.3, "rollout_log_prob_no_const": False}
@@ -140,7 +340,9 @@ def test_the_sde_defaults_hold_for_every_stream(parse):
 
 def test_no_kl_beta_means_no_kl_on_any_stream_and_no_reference(parse):
     """A default that left a stream unresolved, or turned the reference on, would change every recipe without KL."""
-    args = parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo")
+    args = parse(
+        ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo"
+    )
     assert args.diffusion_kl_beta == {"main": 0.0, "echo": 0.0}
     assert args.ref_mode == "none"
 
@@ -149,7 +351,7 @@ def test_each_stream_takes_its_own_sde_settings(parse):
     """The request must carry the extra stream's own kernel, and an ode stream gets no backend to score it with."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-noise-level main=0.7,echo=0.2"
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-noise-level main=0.7,echo=0.2"
     )
 
     assert args.diffusion_sde_type == {"main": "sde", "echo": "ode"}
@@ -170,13 +372,17 @@ def test_each_stream_takes_its_own_sde_settings(parse):
 def test_per_stream_sde_settings_must_name_every_stream(parse, sde_type):
     """Filling a missing stream from a default would hide a typo in a stream name."""
     with pytest.raises(ValueError, match="give one value, or one for each of"):
-        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + f" --rollout-extra-streams echo --diffusion-sde-type {sde_type}")
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"]
+            + f" --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --diffusion-sde-type {sde_type}"
+        )
 
 
 def test_one_kl_beta_covers_every_scored_stream(parse):
     """The recipes pass one positive beta; a rule against one beta over mixed forms must not catch scored streams."""
     args = parse(
-        ARGV_BY_LOSS_TYPE["policy_loss"] + " --rollout-extra-streams echo --diffusion-kl-beta 0.04 --use-lora"
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --diffusion-kl-beta 0.04 --use-lora"
     )
     assert args.diffusion_kl_beta == {"main": 0.04, "echo": 0.04}
     assert args.ref_mode == "lora_base"
@@ -186,7 +392,7 @@ def test_a_kl_beta_on_the_ode_stream_alone_turns_on_the_lora_base_reference(pars
     """Reading one beta for the reference default would leave a run with only an extra stream's KL without one."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta main=0,echo=0.04"
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta main=0,echo=0.04"
         + " --use-lora"
     )
     assert args.diffusion_kl_beta == {"main": 0.0, "echo": 0.04}
@@ -211,7 +417,7 @@ def test_one_kl_beta_over_ode_and_scored_streams_is_rejected(parse, kl_beta, los
     """One beta would hold the ode stream's velocity MSE 60-1000x harder per element than the scored stream's KL."""
     argv = (
         ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", loss)
-        + f" --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta {kl_beta}"
+        + f" --diffusion-model-family echo_model --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode --diffusion-kl-beta {kl_beta}"
         + " --use-lora"
     )
     if raises:
@@ -221,20 +427,52 @@ def test_one_kl_beta_over_ode_and_scored_streams_is_rejected(parse, kl_beta, los
         parse(argv)
 
 
+@pytest.mark.parametrize("loss_type", list(ARGV_BY_LOSS_TYPE))
+def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, monkeypatch, loss_type):
+    """A loss whose request left one out would train a forward the rollout did not run."""
+    monkeypatch.setattr(parse.config, "forward_extra_streams", ("echo",))
+    if loss_type == "sft_loss":
+        # SFT sends no rollout request, and supervises the streams of its dataset pairs.
+        assert parse(ARGV_BY_LOSS_TYPE[loss_type]).forward_extra_streams == ["echo"]
+        return
+    args = parse(
+        ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main --diffusion-sde-type " + SDE_TYPES[loss_type]
+    )
+    # The fake config cannot be imported by path, and a config adds nothing to these fields.
+    args.train_pipeline_config_path = None
+    assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
+
+
+@pytest.mark.parametrize("loss_type", ["nft", "dmd2"])
+def test_nft_and_dmd2_train_the_primary_stream_alone(parse, loss_type):
+    """Their converters and forwards read the primary stream; a second supervised stream would be named, not trained."""
+    with pytest.raises(ValueError, match="trains the primary stream alone"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+    with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
+
+
 @pytest.mark.parametrize(
-    ("loss_type", "extra_streams", "match"),
+    "loss",
     [
-        pytest.param("policy_loss", "audio", "trains the extra streams", id="a stream the model cannot train"),
-        pytest.param("policy_loss", "echo,echo", "twice", id="a stream named twice"),
-        pytest.param("nft", "echo", "reads the primary stream alone", id="nft: its converter drops the stream"),
-        pytest.param("dmd2", "echo", "reads the primary stream alone", id="dmd2: its converter drops the stream"),
-        pytest.param("sft_loss", "echo", "reads the primary stream alone", id="sft: its converter drops the stream"),
+        pytest.param("--loss-type nft", id="nft"),
+        pytest.param(
+            "--loss-type custom_loss --custom-loss-function-path miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula",
+            id="the NFT formula as a custom loss",
+        ),
     ],
 )
-def test_extra_rollout_streams_that_would_not_be_trained_are_rejected(parse, loss_type, extra_streams, match):
-    """Each of these would otherwise fail after the engine loaded, or roll a stream out that nothing trains on."""
-    with pytest.raises(ValueError, match=match):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + f" --rollout-extra-streams {extra_streams}")
+def test_nft_rejects_a_kl_beta_named_for_a_stream_it_does_not_regularize(parse, loss):
+    """NFT reads the primary stream's beta: one named for another stream would be dropped while its reference
+    forward still ran. The check follows the formula, so the NFT formula as a custom loss is covered too."""
+    argv = (
+        ARGV_BY_LOSS_TYPE["nft"].replace("--loss-type nft", loss)
+        + ECHO_MODEL
+        + " --fsdp-supervised-streams main --use-lora --diffusion-kl-beta "
+    )
+    with pytest.raises(ValueError, match=r"NFT loss regularizes the primary stream alone: got .*\{'echo': 0.5\}"):
+        parse(argv + "main=0,echo=0.5")
+    assert parse(argv + "main=0.5,echo=0").diffusion_kl_beta == {"main": 0.5, "echo": 0.0}
 
 
 def test_a_stream_named_twice_in_a_per_stream_flag_is_rejected(parse, capsys):
@@ -242,7 +480,7 @@ def test_a_stream_named_twice_in_a_per_stream_flag_is_rejected(parse, capsys):
     with pytest.raises(SystemExit):
         parse(
             ARGV_BY_LOSS_TYPE["policy_loss"]
-            + " --rollout-extra-streams echo --diffusion-noise-level main=0.7,echo=0.3,echo=0.5"
+            + " --diffusion-model-family echo_model --diffusion-noise-level main=0.7,echo=0.3,echo=0.5"
         )
     assert "a stream is named twice" in capsys.readouterr().err
 
@@ -269,7 +507,7 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
     """An ode stream with a backend would be scored: a zero-noise transition in the joint log-prob."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --sde-step-backend-path my_pkg.Backend --rollout-extra-streams echo --diffusion-sde-type main=sde,echo=ode"
+        + " --sde-step-backend-path my_pkg.Backend --diffusion-model-family echo_model --fsdp-supervised-streams main --diffusion-sde-type main=sde,echo=ode"
     )
     assert args.sde_step_backend_path == {"main": "my_pkg.Backend"}
 
@@ -281,8 +519,9 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "--diffusion-sde-type cps --diffusion-noise-level 0", "must be positive", id="the SDE scoring rules"
         ),
         pytest.param(
-            "--diffusion-score-centering --diffusion-debug-mode --rollout-extra-streams echo",
-            "drop --rollout-extra-streams",
+            "--diffusion-score-centering --diffusion-debug-mode --diffusion-model-family echo_model "
+            "--fsdp-supervised-streams main,echo",
+            "closes one stream's Gaussian integral",
             id="the score-centering rules",
         ),
     ],

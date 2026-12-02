@@ -89,8 +89,8 @@ class TrainPipelineConfig(abc.ABC):
     tasks: tuple[str, ...] = ()
     # The name this family's forward gives the latent stream at the top level of a rollout response.
     primary_stream: str = "visual"
-    # Extra streams the training forward can train; the engine pipeline declares its own rollout support.
-    trainable_extra_streams: tuple[str, ...] = ()
+    # The streams the trained forward reads besides the primary one; the engine rolls them out next to it.
+    forward_extra_streams: tuple[str, ...] = ()
     lora_target_modules: list[str] = ["to_q", "to_k", "to_v", "to_out.0"]
     optimizer_state_allowed_missing: list[str] = []
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
@@ -126,6 +126,12 @@ class TrainPipelineConfig(abc.ABC):
         family-specific passthrough. Families whose sgl-d request schema rejects some
         of the generic fields drop them here.
         """
+
+    @classmethod
+    def rollout_sample_params(cls, args, sample) -> dict:
+        """This family's ``extra_sampling_params`` fields that come from one dataset sample, e.g. its reference
+        media; default none. Called by the built-in generate path only."""
+        return {}
 
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""

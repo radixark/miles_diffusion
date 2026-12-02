@@ -111,11 +111,14 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-train-iter-order sample_major "
     )
 
+    # The reward reads the video alone: the audio rolls out without noise and is fed to the forward, not scored.
+    stream_args = "--diffusion-sde-type visual=sde,audio=ode --fsdp-supervised-streams visual "
+
     diffusion_args = (
         "--diffusion-num-steps 10 "
         "--diffusion-guidance-scale 1.0 "
         "--diffusion-noise-level 0.7 "
-        "--diffusion-sde-type sde "
+        f"{stream_args}"
         "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
         "--diffusion-num-sde-steps 2 "
         "--diffusion-sde-window-range 1,4 "
