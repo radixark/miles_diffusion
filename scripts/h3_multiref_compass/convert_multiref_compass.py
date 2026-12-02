@@ -3,7 +3,8 @@
 Usage:
     hf download --repo-type dataset zxhhhhhh/MultiRef-Compass \\
         --revision fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d --local-dir /data/MultiRef-Compass
-    python3 scripts/convert_multiref_compass.py /data/MultiRef-Compass /data/multiref_compass_h3_ref2va
+    python3 scripts/h3_multiref_compass/convert_multiref_compass.py \\
+        /data/MultiRef-Compass /data/multiref_compass_h3_ref2va
 
 MultiRef-Compass (CC-BY-4.0) holds data/samples.jsonl, images/ and reference_videos/. This writes train.jsonl,
 eval.jsonl and conversion_report.json, one row per converted sample in the format miles' Dataset reads with

@@ -34,7 +34,8 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 def _trainer_args(
     monkeypatch: pytest.MonkeyPatch, script_name: str, *, execute_args: tuple = ("/prompts",), **script_args
 ) -> Namespace:
-    spec = importlib.util.spec_from_file_location(script_name, SCRIPTS / f"{script_name}.py")
+    script_path = SCRIPTS / f"{script_name}.py"
+    spec = importlib.util.spec_from_file_location(script_path.stem, script_path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     launched = {}
@@ -74,7 +75,7 @@ def test_h3_ref2va_flow_grpo_trains_both_streams_on_installed_fa4(monkeypatch):
     monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: True)
     args = _trainer_args(
         monkeypatch,
-        "run_diffusion_grpo_h3_ref2va_8gpu",
+        "h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu",
         execute_args=(),
         train_data="/data/train.jsonl",
         eval_interval=0,

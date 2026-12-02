@@ -31,8 +31,9 @@ num_steps_per_rollout optimizer steps; the GRPO group is n_samples_per_prompt.
 Usage:
     hf download --repo-type dataset zxhhhhhh/MultiRef-Compass \\
         --revision fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d --local-dir /data/MultiRef-Compass
-    python3 scripts/convert_multiref_compass.py /data/MultiRef-Compass /data/multiref_compass_h3_ref2va
-    python3 scripts/run_diffusion_grpo_h3_ref2va_8gpu.py \\
+    python3 scripts/h3_multiref_compass/convert_multiref_compass.py \\
+        /data/MultiRef-Compass /data/multiref_compass_h3_ref2va
+    python3 scripts/h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu.py \\
         --train-data /data/multiref_compass_h3_ref2va/train.jsonl \\
         --eval-data /data/multiref_compass_h3_ref2va/eval.jsonl
 """
