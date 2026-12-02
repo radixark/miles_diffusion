@@ -4,13 +4,18 @@ Usage:
     hf download --repo-type dataset zxhhhhhh/MultiRef-Compass \\
         --revision fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d --local-dir /data/MultiRef-Compass
     python3 scripts/h3_multiref_compass/convert_multiref_compass.py \\
-        /data/MultiRef-Compass /data/multiref_compass_h3_ref2va
+        /data/MultiRef-Compass /data/MultiRef-Compass/h3_ref2va
 
 MultiRef-Compass (CC-BY-4.0) holds data/samples.jsonl, images/ and reference_videos/. This writes train.jsonl,
 eval.jsonl and conversion_report.json, one row per converted sample in the format miles' Dataset reads with
 --input-key input:
 
     {"input": prompt, "conditions": [{"type", "uri", "role": "reference"}, ...], "metadata": {...}}
+
+A uri is the reference's path relative to the output folder, which miles' Dataset anchors at the jsonl's own folder.
+With the output inside the dataset folder, as above, that folder can be copied or mounted anywhere. Each engine
+opens the references of its requests itself, so a run on several nodes keeps the folder on storage that every node
+mounts at the same path.
 
 The benchmark cites a reference by its slot; H3 numbers references per type, in request order:
 
@@ -28,6 +33,7 @@ are held out. Eval rows take the boards in turn, so the first 16 rows hold 4 of 
 import collections
 import itertools
 import json
+import os
 import pathlib
 import random
 import re
@@ -40,16 +46,18 @@ VIDEO_KEY = "reference_video_1"
 HANDLE = re.compile(r"@(Image|Video|Audio)(\d+)")
 
 
-def convert(sample: dict, dataset_dir: pathlib.Path) -> dict | None:
+def convert(sample: dict, dataset_dir_from_output: str) -> dict | None:
     """The sample's row, or None when its prompt cites a reference it does not carry."""
+
+    def uri(key: str) -> str:
+        return os.path.normpath(os.path.join(dataset_dir_from_output, sample[key]))
+
     image_slot_keys = [(slot, key) for slot, key in enumerate(IMAGE_KEYS, 1) if sample[key]]
     tags = {f"Image{slot}": f"<Picture {ordinal}>" for ordinal, (slot, _) in enumerate(image_slot_keys, 1)}
-    conditions = [
-        {"type": "image", "uri": str(dataset_dir / sample[key]), "role": "reference"} for _, key in image_slot_keys
-    ]
+    conditions = [{"type": "image", "uri": uri(key), "role": "reference"} for _, key in image_slot_keys]
     if sample[VIDEO_KEY]:
         tags["Video1"] = "<Video 1>"
-        conditions.append({"type": "video", "uri": str(dataset_dir / sample[VIDEO_KEY]), "role": "reference"})
+        conditions.append({"type": "video", "uri": uri(VIDEO_KEY), "role": "reference"})
     cited = {kind + slot for kind, slot in HANDLE.findall(sample["prompt"])}
     if not cited <= tags.keys():
         return None
@@ -65,10 +73,11 @@ def main() -> None:
         sys.exit(__doc__)
     dataset_dir, output_dir = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve()
     samples = [json.loads(line) for line in (dataset_dir / "data/samples.jsonl").read_text().splitlines() if line]
+    dataset_dir_from_output = os.path.relpath(dataset_dir, output_dir)
 
     rows_by_board, dropped = collections.defaultdict(list), []
     for sample in samples:
-        row = convert(sample, dataset_dir)
+        row = convert(sample, dataset_dir_from_output)
         if row is None:
             dropped.append(sample["sample_id"])
         else:
