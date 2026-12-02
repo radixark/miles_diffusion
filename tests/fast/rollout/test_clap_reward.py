@@ -193,7 +193,7 @@ def _parse(monkeypatch, reward_args: str) -> Namespace:
         "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 "
         "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
         "--diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
-        f"--rollout-extra-streams audio --rollout-patch-group ltx_av --rm-type clap {reward_args}"
+        f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --rm-type clap {reward_args}"
     )
     monkeypatch.setattr(sys, "argv", shlex.split(argv))
     args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
