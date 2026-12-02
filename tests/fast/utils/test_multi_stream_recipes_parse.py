@@ -73,13 +73,7 @@ def test_h3_ref2va_sft_reads_its_dit_from_the_ref2va_component(monkeypatch):
 def test_h3_ref2va_flow_grpo_trains_both_streams_on_installed_fa4(monkeypatch):
     # CPU CI has no flash_attn.cute; deterministic mode checks for it before any actor starts.
     monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: True)
-    args = _trainer_args(
-        monkeypatch,
-        "h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu",
-        execute_args=(),
-        train_data="/data/train.jsonl",
-        eval_interval=0,
-    )
+    args = _trainer_args(monkeypatch, "h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu", eval_interval=0)
     assert args.fsdp_supervised_streams == ["visual", "audio"]
     assert args.diffusion_sde_type == {"visual": "cps", "audio": "cps"}
     assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}

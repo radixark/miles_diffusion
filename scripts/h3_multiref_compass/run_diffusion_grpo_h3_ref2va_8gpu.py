@@ -3,7 +3,8 @@ rewards colocated.
 
 Each request carries its dataset row's reference images / video, and the Ref2VA DiT (the checkpoint's
 transformer_ref) trains as the module `transformer` and runs on the engines' Ref2VA partition. Data:
-MultiRef-Compass, converted by convert_multiref_compass.py.
+MultiRef-Compass, which the launcher downloads at a pinned revision into --data-dir and converts there with
+convert_multiref_compass.py on every launch.
 
 Both streams roll out as cps at noise level 0.8 and both are trained: the reward has a video term (PickScore over 8
 frames) and an audio term (CLAP on the soundtrack), summed on raw scores by miles' weighted mixture. Each weight is
@@ -34,15 +35,10 @@ Batch math: rollout_batch_size prompts x n_samples_per_prompt samples per rollou
 num_steps_per_rollout optimizer steps; the GRPO group is n_samples_per_prompt.
 
 Usage:
-    hf download --repo-type dataset zxhhhhhh/MultiRef-Compass \\
-        --revision fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d --local-dir /data/MultiRef-Compass
-    python3 scripts/h3_multiref_compass/convert_multiref_compass.py \\
-        /data/MultiRef-Compass /data/MultiRef-Compass/h3_ref2va
-    python3 scripts/h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu.py \\
-        --train-data /data/MultiRef-Compass/h3_ref2va/train.jsonl \\
-        --eval-data /data/MultiRef-Compass/h3_ref2va/eval.jsonl
+    python3 scripts/h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu.py
 """
 
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,13 +47,14 @@ import typer
 import miles.utils.external_utils.command_utils as U
 
 MODEL = "MiniMaxAI/MiniMax-H3"
+DATASET = "zxhhhhhh/MultiRef-Compass"
+DATASET_REVISION = "fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d"
+CONVERTER = Path(__file__).with_name("convert_multiref_compass.py")
 WANDB_PROJECT = "miles-diffusion-grpo"
 
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
-    train_data: str = ""
-    eval_data: str = ""
     num_rollout: int = 20
     rollout_batch_size: int = 8
     n_samples_per_prompt: int = 8
@@ -66,19 +63,28 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # The first eval_size rows of eval.jsonl, four per board: 16 rows at 20 steps take ~20 min on 8 GPUs.
     eval_size: int = 16
     save_interval: int = 5
+    data_dir: str = "/root/datasets"
     extra_args: str = ""
 
 
-def _eval_slice(eval_data: str, eval_size: int) -> str:
-    eval_slice = Path(eval_data).with_name(f"val_{eval_size}.jsonl")
-    if not eval_slice.exists():
-        with open(eval_data) as f:
-            lines = [next(f) for _ in range(eval_size)]
-        eval_slice.write_text("".join(lines))
-    return str(eval_slice)
+def prepare(args: ScriptArgs) -> str:
+    """Download MultiRef-Compass and convert it; returns the folder of the rollout rows, inside the dataset's."""
+    dataset_dir = U.hf_download_dataset(DATASET, data_dir=args.data_dir, revision=DATASET_REVISION)
+    rows_dir = f"{dataset_dir}/h3_ref2va"
+    U.exec_command(f"python3 {shlex.quote(str(CONVERTER))} {shlex.quote(dataset_dir)} {shlex.quote(rows_dir)}")
+    return rows_dir
 
 
-def execute(args: ScriptArgs) -> None:
+def _eval_slice(rows_dir: str, eval_size: int) -> str:
+    """The first eval_size rows of eval.jsonl, rewritten on every launch as the rows are."""
+    eval_data = Path(rows_dir) / f"val_{eval_size}.jsonl"
+    with open(Path(rows_dir) / "eval.jsonl") as f:
+        lines = [next(f) for _ in range(eval_size)]
+    eval_data.write_text("".join(lines))
+    return str(eval_data)
+
+
+def execute(args: ScriptArgs, rows_dir: str) -> None:
     run_name = f"diffusion_grpo_h3_ref2va_{U.create_run_id()}"
 
     ckpt_args = (
@@ -90,7 +96,7 @@ def execute(args: ScriptArgs) -> None:
 
     rollout_args = (
         "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
-        f"--prompt-data {args.train_data} "
+        f"--prompt-data {rows_dir}/train.jsonl "
         "--input-key input "
         "--rollout-shuffle "
         f"--rollout-batch-size {args.rollout_batch_size} "
@@ -125,7 +131,7 @@ def execute(args: ScriptArgs) -> None:
     if args.eval_interval:
         eval_args = (
             f"--eval-interval {args.eval_interval} "
-            f"--eval-prompt-data ref2va_val {_eval_slice(args.eval_data, args.eval_size)} "
+            f"--eval-prompt-data ref2va_val {_eval_slice(rows_dir, args.eval_size)} "
             "--n-samples-per-eval-prompt 1 "
             "--diffusion-eval-num-steps 20 "
         )
@@ -211,7 +217,8 @@ def execute(args: ScriptArgs) -> None:
 
 @U.dataclass_cli
 def main(args: ScriptArgs) -> None:
-    execute(args)
+    rows_dir = prepare(args)
+    execute(args, rows_dir)
 
 
 if __name__ == "__main__":
