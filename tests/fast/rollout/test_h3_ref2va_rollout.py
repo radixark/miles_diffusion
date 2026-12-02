@@ -135,6 +135,15 @@ def _rollout_args(**overrides):
         pytest.param({}, id="ref2va Flow-GRPO on the ref2va partition"),
         pytest.param({"sglang_model_variant": "Ref2VA"}, id="the variant in another case, as the engine reads it"),
         pytest.param({"loss_type": "dmd2", "debug_rollout_only": True}, id="a ref2va render"),
+        pytest.param(
+            {
+                "loss_type": "dmd2",
+                "fsdp_flow_shift": {"visual": 5.0, "audio": 1.25},
+                "diffusion_flow_shift": 12.0,
+                "diffusion_audio_flow_shift": 3.0,
+            },
+            id="ref2va DMD2, which feeds the audio time",
+        ),
         pytest.param({"diffusion_task": "t2va", "sglang_model_variant": None}, id="t2va on the default partition"),
         pytest.param(
             {"loss_type": "sft_loss", "fsdp_flow_shift": {"visual": 8.0, "audio": 3.0}, "sglang_model_variant": None},
@@ -164,7 +173,6 @@ def test_task_and_partition_that_agree_pass(overrides):
             "drop --custom-generate-function-path",
             id="a generate function that never sends the conditions",
         ),
-        pytest.param({"loss_type": "dmd2"}, "train under --loss-type policy_loss", id="ref2va DMD2"),
         pytest.param({"loss_type": "nft"}, "train under --loss-type policy_loss", id="ref2va NFT"),
     ],
 )

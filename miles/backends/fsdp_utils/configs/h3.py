@@ -63,11 +63,10 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             )
         if args.loss_type == "sft_loss":
             return
-        # A Ref2VA pair's reference audio rows take the audio time, which NFT does not feed. DMD2 feeds it, but no
-        # Ref2VA DMD2 run is validated yet.
-        if ref2va and args.loss_type != "policy_loss" and not args.debug_rollout_only:
+        # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
+        if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
             raise ValueError(
-                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO), or render with "
+                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO) or dmd2, or render with "
                 "--debug-rollout-only"
             )
         if ref2va and args.custom_generate_function_path is not None:

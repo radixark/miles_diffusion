@@ -42,6 +42,8 @@ What each test pins:
   silent target       audio rows still reach the DiT at the audio time; only the visual prediction returns
   reference times     taken from conditioning, and clamped to max(target t, reference t) as native H3 does
   ref2va rollout      the rollout cond's reference rows run the forward an SFT pair runs
+  ref2va DMD2 pair    the student's and the critic's batch each scatter the rollout cond's reference rows and
+                      time them against that batch's own two clocks
   ref2va validation   micro-batch-size 1 and an audio --fsdp-flow-shift (every H3 SFT) are required; the rollout
                       side is in tests/fast/rollout/test_h3_ref2va_rollout.py
   tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
@@ -58,13 +60,14 @@ import pytest
 import torch
 from torch import nn
 
+import miles.backends.fsdp_utils.loss_hub.dmd2 as dmd2
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
 from miles.backends.fsdp_utils.models.diffusers.h3.parallel_plan import FSDP_PARALLEL_PLAN
-from miles.utils.types import CondKwargs
+from miles.utils.types import CondKwargs, DenoisingEnv
 
 
 class _VisualHead(nn.Module):
@@ -329,6 +332,71 @@ def test_ref2va_rollout_pair_runs_the_forward_of_an_sft_pair():
         assert torch.equal(rollout_model.inputs[name], value), name
     # A t2va rollout cond pins no rows, so its forward takes the reference-free path.
     assert "h3_reference_visual" not in _rollout_cond()
+
+
+def test_ref2va_dmd2_pair_feeds_the_student_and_the_critic_the_reference_rows():
+    """Both DMD2 prepare hooks build their cond from the rollout env, so each forward scatters the references and
+    times them against its own two clocks: the student's rollout times, the critic's draw on its sigma grid."""
+    latents, timesteps, sft_cond = _case()
+    config, layout = H3TrainPipelineConfig(), sft_cond["h3_packed_layout"]
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=layout,
+        h3_token_tags=sft_cond["h3_token_tags"],
+        h3_reference_visual=sft_cond["h3_reference_visual"],
+        h3_reference_audio=sft_cond["h3_reference_audio"],
+        # Below every time the two batches use, so the reference rows show the clamp.
+        h3_reference_visual_timestep=0.0,
+        h3_reference_audio_timestep=0.0,
+    )
+    pair = {
+        "latent": {name: latent[0] for name, latent in latents.items()},
+        "x0": {name: torch.zeros_like(latent[0]) for name, latent in latents.items()},
+        "timestep": {name: timestep[0] for name, timestep in timesteps.items()},
+        "sigma": {name: timestep[0] / 1000.0 for name, timestep in timesteps.items()},
+        "denoising_env": DenoisingEnv(pos_cond_kwargs=env, neg_cond_kwargs=None),
+        "sample_index": 0,
+        "step_index": 0,
+    }
+    ctx = DiffusionLossContext(
+        models={"transformer": _TwoHeads()},
+        train_pipeline_config=config,
+        sde_backends={},
+        args=Namespace(
+            seed=7,
+            micro_batch_size=1,
+            num_steps_per_rollout=2,
+            fsdp_flow_shift={"visual": 5.0, "audio": 1.25},
+            fsdp_supervised_streams=["visual", "audio"],
+            log_loss_sigma_bucket=0,
+            dmd2_teacher_guidance_scale=1.0,
+            dmd2_score_sigma_range=[0.02, 0.98],
+            dmd2_critic_loss_space="x0",
+            dmd2_critic_scoring="reuse-critic-step",
+        ),
+        forward_dtype=torch.float32,
+        device=torch.device("cpu"),
+        rollout_id=0,
+        dp_rank=0,
+    )
+    student = dmd2.generator_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0)
+    critic = dmd2.prepare_critic_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0).actor
+    assert critic.timesteps["visual"] != student.timesteps["visual"]
+
+    for prepared in (student, critic):
+        model = _TwoHeads()
+        output = _forward(model, prepared.latents, prepared.timesteps_for_model, prepared.pos_cond)
+        assert output.keys() == {"visual", "audio"}
+        row_times = _row_timesteps(model)
+        for name, input_key, mask_key, positions_key in (
+            ("visual", "hidden_states", "update_mask", "img_pos"),
+            ("audio", "audio_hidden_states", "audio_update_mask", "audio_pos"),
+        ):
+            mask = layout[mask_key]
+            assert torch.equal(model.inputs[input_key][:, mask], prepared.latents[name])
+            assert torch.equal(model.inputs[input_key][:, ~mask], sft_cond[f"h3_reference_{name}"][None])
+            stream_time = 1.0 - prepared.timesteps[name] / 1000.0
+            assert torch.allclose(row_times[layout[positions_key]], stream_time.expand(len(mask)))
 
 
 @pytest.mark.parametrize("as_tuple", [False, True])
