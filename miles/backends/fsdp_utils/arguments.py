@@ -30,7 +30,8 @@ class FSDPArgs:
     adam_beta2: float = 0.999
     adam_eps: float = 1e-8
 
-    # diffusers set_attention_backend value; None keeps the default. Ring attention accepts the RING_KERNELS subset.
+    # A diffusers set_attention_backend value; None keeps the default. On the diffusers backend _flash_3 and _flash_4
+    # are md's own names (see models/diffusers/installed_flash_attn.py). Ring attention accepts the RING_KERNELS subset.
     fsdp_attention_backend: str | None = None
 
     # Logging
@@ -94,41 +95,14 @@ def parse_fsdp_cli(extra_args_provider=None):
 # governs torch-native ops, so an unlisted custom kernel runs nondeterministic
 # silently under deterministic mode.
 #   native / _native_*  (SDPA)      : torch's flag (needs warn_only=False)
-#   flash* / _flash_3*  (flash-attn): patch deterministic= on (flag can't reach it)
-#   sage / xformers / flex / aiter  : opaque to torch, no hook -> reject (validate)
-
-# diffusers dispatches flash through these module globals (FA3 op reads them too).
-_FLASH_ATTN_DISPATCH_FNS = (
-    "flash_attn_func",
-    "flash_attn_varlen_func",
-    "flash_attn_3_func",
-    "flash_attn_3_varlen_func",
-)
-
-
-def deterministic_capable_flash_fns():
-    """diffusers flash entry points whose signature accepts a `deterministic` arg."""
-    import inspect
-
-    import diffusers.models.attention_dispatch as ad
-
-    out = []
-    for name in _FLASH_ATTN_DISPATCH_FNS:
-        fn = getattr(ad, name, None)
-        if fn is None:
-            continue
-        try:
-            if "deterministic" in inspect.signature(fn).parameters:
-                out.append(name)
-        except (TypeError, ValueError):
-            continue
-    return out
+#   _flash_3 / _flash_4  (installed flash-attn): deterministic= passed by models/diffusers/installed_flash_attn.py
+#   anything else: no hook -> reject (validate)
 
 
 def validate_attention_args(args):
     """Fail fast (driver-side, before any actor launches) on deterministic-mode misconfig.
 
-    Enforces the support matrix documented above _FLASH_ATTN_DISPATCH_FNS.
+    Enforces the support matrix documented above.
     """
     if not args.deterministic_mode:
         return
@@ -136,19 +110,21 @@ def validate_attention_args(args):
     name = "" if backend is None else backend.lower()
     if backend is None or "native" in name or "math" in name:
         return
-    if "flash" in name:
-        if not deterministic_capable_flash_fns():
+    from .models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN, installed_flash_attn_takes_deterministic
+
+    if backend in INSTALLED_FLASH_ATTN:
+        if not installed_flash_attn_takes_deterministic(backend):
+            module_name, _ = INSTALLED_FLASH_ATTN[backend]
             raise RuntimeError(
-                "deterministic_mode with a flash attention backend, but no diffusers "
-                "flash entry point exposes a deterministic argument (is flash-attn "
-                "installed and recent enough?)."
+                f"deterministic_mode with attention backend '{backend}', but {module_name} "
+                "is not installed or its flash_attn_func has no deterministic argument."
             )
         return
     raise ValueError(
         f"deterministic_mode cannot guarantee a deterministic backward for attention "
         f"backend '{backend}': it is a custom kernel opaque to "
         f"torch.use_deterministic_algorithms with no deterministic hook here. Use a "
-        f"flash (flash/_flash_3) or native (SDPA) backend."
+        f"native (SDPA) backend or one of {sorted(INSTALLED_FLASH_ATTN)}."
     )
 
 
