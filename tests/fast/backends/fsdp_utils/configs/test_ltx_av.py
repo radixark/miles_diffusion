@@ -1,11 +1,17 @@
 """LTX audio-video training forward:
 
-    latents {"visual"}           --> model(video=V, audio=None) --> {"visual"}           the video-only rounding path
-    latents {"visual", "audio"}  --> model(video=V, audio=A)    --> {"visual", "audio"}  each from its own Modality
+    ltx     latents {"visual"}           --> model(video=V, audio=None) --> {"visual"}           the video-only rounding path
+    ltx_av  latents {"visual", "audio"}  --> model(video=V, audio=A)    --> {"visual", "audio"}  each from its own Modality
+    either family, the other's streams   --> rejected before the model runs
+    ltx, a replayed audio-video sample   --> rejected by the converter on parsed args, not paired down to its video
     A.positions                  == the engine's audio RoPE coordinates, kept in fp32
-    validate_args                --> patch group and extra streams agree; no engine SP for audio
-    an audio command line         --> passes the real parser
-    audio with patch group ltx    --> rejected on the real parser too (the parser calls the checks)
+    validate_args                --> each family asserts the patch group its forward needs; no engine SP for ltx_av
+    an LTX checkpoint name        --> the video-only family ltx; ltx_av is named, by key or by config path
+    an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
+                                     streams it trains, and can train the video alone with the audio written as ode
+    audio-video streams on ltx    --> the error names the config the checkpoint name resolved
+    ltx_av under nft / dmd2 / sft --> rejected by its validate_args; Flow-GRPO and a custom loss are taken
+    ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
 """
@@ -24,9 +30,11 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from miles.backends.fsdp_utils.configs.ltx import LTXTrainPipelineConfig
+from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXTrainPipelineConfig
 from miles.backends.fsdp_utils.models.ltx.positions import prepare_audio_positions, prepare_video_positions
 
+# The command line of an audio-video run: the family, and the streams the main objective trains.
+AUDIO_VIDEO = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio"
 HEIGHT, WIDTH, NUM_FRAMES, FPS = 64, 96, 9, 24  # 2 x 2 x 3 latent grid -> 12 video tokens
 NUM_AUDIO_FRAMES = 7
 
@@ -79,8 +87,8 @@ class _RecordingModel:
         return self._velocity(video), self._velocity(audio)
 
 
-def _config() -> LTXTrainPipelineConfig:
-    config = LTXTrainPipelineConfig()
+def _config(with_audio: bool) -> LTXTrainPipelineConfig | LTXAVTrainPipelineConfig:
+    config = (LTXAVTrainPipelineConfig if with_audio else LTXTrainPipelineConfig)()
     config.configure(
         Namespace(
             diffusion_height=HEIGHT, diffusion_width=WIDTH, diffusion_output_num_frames=NUM_FRAMES, diffusion_fps=FPS
@@ -156,7 +164,7 @@ def _video_only_reference(config, model, latents, timesteps, cond):
 class TestVideoOnlyForward:
     # Catches any change to the video-only rounding path (a cast, an op order) that strict e2e standards would see.
     def test_video_only_forward_keeps_its_rounding_path(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=False)
+        config, latents, timesteps, cond = _config(with_audio=False), *_inputs(with_audio=False)
         model, reference_model = _RecordingModel(), _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -177,7 +185,7 @@ class TestVideoOnlyForward:
 class TestJointForward:
     # Catches the audio Modality built from the wrong stream's inputs, with bf16 positions, or left uncast.
     def test_audio_modality_inputs(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         model = _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -200,7 +208,7 @@ class TestJointForward:
     # Catches a stream converted with another stream's sigma, one sigma for the whole batch, or a missing clamp.
     def test_each_stream_converts_its_own_velocity(self):
         # noise_pred = (x - x0) / sigma with x0 = x - sigma * v in fp32, per sample; sigma 0 is clamped to 1e-8.
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         model = _RecordingModel()
 
         noise_pred = _compute_noise_pred(config, model, latents, timesteps, cond)
@@ -215,7 +223,7 @@ class TestJointForward:
 
     # Catches a prediction cut off from the graph (a detached velocity): the loss would not train that stream.
     def test_each_prediction_carries_the_gradient(self):
-        config, latents, timesteps, cond = _config(), *_inputs(with_audio=True)
+        config, latents, timesteps, cond = _config(with_audio=True), *_inputs(with_audio=True)
         latents = {name: latent.clone().requires_grad_() for name, latent in latents.items()}
 
         noise_pred = _compute_noise_pred(config, _RecordingModel(), latents, timesteps, cond)
@@ -223,6 +231,44 @@ class TestJointForward:
         for stream_name in ("visual", "audio"):
             (grad,) = torch.autograd.grad(noise_pred[stream_name].float().sum(), latents[stream_name])
             assert grad.abs().sum() > 0, stream_name
+
+
+class TestForwardStreams:
+    # Catches a batch of the other family's streams: it would run the other model against this family's engine,
+    # whose audio-video cross-attention the patch group has set for this family's forward.
+    @pytest.mark.parametrize("config_reads_audio", [True, False])
+    def test_a_batch_of_the_other_familys_streams_is_rejected(self, config_reads_audio):
+        config = _config(with_audio=config_reads_audio)
+        latents, timesteps, cond = _inputs(with_audio=not config_reads_audio)
+        model = _RecordingModel()
+
+        with pytest.raises(ValueError, match="forward reads the streams"):
+            _compute_noise_pred(config, model, latents, timesteps, cond)
+        assert model.calls == []
+
+    def test_a_replayed_audio_video_sample_is_rejected_under_the_video_only_family(self, monkeypatch):
+        """On parsed ltx args: paired down to its video, the sample would train a forward the joint model never ran."""
+        from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+        from miles.utils.types import DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
+
+        args = _parse(monkeypatch, patch_group="ltx")
+        num_steps = 4
+        sample = Sample(
+            index=0,
+            prompt="a prompt",
+            rollout_log_probs=torch.zeros(num_steps),
+            denoising_env=DenoisingEnv(),
+            dit_trajectory=DiTTrajectory(
+                latents=torch.randn(num_steps + 1, 2, 3),
+                timesteps=torch.linspace(900.0, 0.0, num_steps + 1),
+                sigmas=torch.linspace(0.9, 0.0, num_steps + 1),
+            ),
+            extra_streams={"audio": RolloutStreamData(rollout_log_probs=torch.zeros(num_steps))},
+            train_metadata={"sde_step_indices": [1, 2]},
+        )
+
+        with pytest.raises(ValueError, match=r"rolled-out streams \['audio'\]"):
+            expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])
 
 
 class TestAudioPositions:
@@ -237,11 +283,34 @@ class TestAudioPositions:
         assert torch.equal(positions[1], positions[0])
 
 
+def _parse(monkeypatch, model="", patch_group=None, gpus_per_engine=1):
+    # Through parse: the family's streams are resolved, and its checks run after the defaults set TP and split
+    # the patch groups.
+    from miles.backends.fsdp_utils.arguments import load_fsdp_args
+    from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
+
+    argv = (
+        "test --hf-checkpoint Lightricks/LTX-2.3 --diffusion-task t2v --prompt-data prompts.jsonl "
+        "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --num-rollout 1 "
+        f"--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine {gpus_per_engine} "
+        "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        f"--rm-type pickscore --diffusion-sde-type cps --diffusion-guidance-scale 1.0 {model}"
+        + (f" --rollout-patch-group {patch_group}" if patch_group else "")
+    )
+    monkeypatch.setattr(sys, "argv", shlex.split(argv))
+    args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+    set_default_diffusion_args(args)
+    miles_validate_args(args)
+    return args
+
+
 class TestValidateArgs:
     @staticmethod
-    def _args(extra_streams, patch_groups, *, gpus_per_engine=1, tp_size=None, sp_degree=None, cfg_parallel=False):
+    def _args(
+        patch_groups, *, loss_type="policy_loss", gpus_per_engine=1, tp_size=None, sp_degree=None, cfg_parallel=False
+    ):
         return Namespace(
-            rollout_extra_streams=extra_streams,
+            loss_type=loss_type,
             rollout_patch_groups=patch_groups,
             rollout_num_gpus_per_engine=gpus_per_engine,
             sglang_tp_size=tp_size,
@@ -250,27 +319,34 @@ class TestValidateArgs:
         )
 
     @pytest.mark.parametrize(
-        ("extra_streams", "patch_groups"),
-        [([], ["ltx"]), (["audio"], ["ltx_av"]), (["audio"], ["ltx_av", "wan"])],
+        ("config_cls", "patch_groups"),
+        [(LTXTrainPipelineConfig, ["ltx"]), (LTXAVTrainPipelineConfig, []), (LTXAVTrainPipelineConfig, ["wan"])],
     )
-    def test_accepted(self, extra_streams, patch_groups):
-        LTXTrainPipelineConfig.validate_args(self._args(extra_streams, patch_groups))
+    def test_accepted(self, config_cls, patch_groups):
+        config_cls.validate_args(self._args(patch_groups))
 
-    # Catches a run whose engine cross-attention (patch group) does not match the forward it trains.
+    # Catches a run whose engine cross-attention (patch group) does not match the forward its family trains. The
+    # error names the other family: it is what a user who picked the wrong one needs.
     @pytest.mark.parametrize(
-        ("extra_streams", "patch_groups", "message"),
+        ("config_cls", "patch_groups", "message"),
         [
-            (["audio"], ["ltx"], "needs --rollout-patch-group ltx_av"),
-            (["audio"], [], "needs --rollout-patch-group ltx_av"),
-            (["audio"], ["ltx_av", "ltx"], "needs --rollout-patch-group ltx_av"),
-            ([], ["ltx_av"], "needs --rollout-patch-group ltx,"),
-            ([], [], "needs --rollout-patch-group ltx,"),
-            ([], ["ltx", "ltx_av"], "needs --rollout-patch-group ltx,"),
+            (
+                LTXAVTrainPipelineConfig,
+                ["ltx"],
+                r"must not use --rollout-patch-group ltx.*the ltx family \(LTXTrainPipelineConfig\)$",
+            ),
+            (LTXAVTrainPipelineConfig, ["wan", "ltx"], "must not use --rollout-patch-group ltx"),
+            (
+                LTXTrainPipelineConfig,
+                [],
+                r"needs --rollout-patch-group ltx.*the ltx_av family \(LTXAVTrainPipelineConfig\)$",
+            ),
+            (LTXTrainPipelineConfig, ["wan"], "needs --rollout-patch-group ltx"),
         ],
     )
-    def test_patch_group_must_match_the_streams(self, extra_streams, patch_groups, message):
+    def test_patch_group_must_match_the_family(self, config_cls, patch_groups, message):
         with pytest.raises(ValueError, match=message):
-            LTXTrainPipelineConfig.validate_args(self._args(extra_streams, patch_groups))
+            config_cls.validate_args(self._args(patch_groups))
 
     # The engine's SP degree, when unset, is the GPUs TP and CFG parallelism leave over; audio rollout needs it at 1.
     @pytest.mark.parametrize(
@@ -289,55 +365,83 @@ class TestValidateArgs:
         self, gpus_per_engine, tp_size, sp_degree, cfg_parallel, accepted
     ):
         args = self._args(
-            ["audio"],
-            ["ltx_av"],
+            [],
             gpus_per_engine=gpus_per_engine,
             tp_size=tp_size,
             sp_degree=sp_degree,
             cfg_parallel=cfg_parallel,
         )
         if accepted:
-            LTXTrainPipelineConfig.validate_args(args)
+            LTXAVTrainPipelineConfig.validate_args(args)
         else:
             with pytest.raises(ValueError, match="engine sequence parallelism"):
-                LTXTrainPipelineConfig.validate_args(args)
+                LTXAVTrainPipelineConfig.validate_args(args)
 
     def test_video_only_keeps_engine_sequence_parallelism(self):
-        LTXTrainPipelineConfig.validate_args(self._args([], ["ltx"], gpus_per_engine=2, tp_size=1))
-
-    def _parse(self, monkeypatch, patch_group, gpus_per_engine=1):
-        # Through parse: LTX declares audio, and its checks run after the defaults set TP and split the patch groups.
-        from miles.backends.fsdp_utils.arguments import load_fsdp_args
-        from miles.utils.arguments import (
-            get_miles_extra_args_provider,
-            miles_validate_args,
-            set_default_diffusion_args,
-        )
-
-        argv = (
-            "test --hf-checkpoint Lightricks/LTX-2.3 --diffusion-task t2v --prompt-data prompts.jsonl "
-            "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --num-rollout 1 "
-            f"--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine {gpus_per_engine} "
-            "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
-            "--rm-type pickscore --diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
-            f"--rollout-extra-streams audio --rollout-patch-group {patch_group}"
-        )
-        monkeypatch.setattr(sys, "argv", shlex.split(argv))
-        args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
-        set_default_diffusion_args(args)
-        miles_validate_args(args)
-        return args
+        LTXTrainPipelineConfig.validate_args(self._args(["ltx"], gpus_per_engine=2, tp_size=1))
 
     @pytest.mark.parametrize("gpus_per_engine", [1, 2])
     def test_audio_command_line_parses(self, monkeypatch, gpus_per_engine):
-        args = self._parse(monkeypatch, "ltx_av", gpus_per_engine)
-        assert args.diffusion_model_family == "ltx"
-        assert args.rollout_extra_streams == ["audio"]
-        assert args.rollout_patch_groups == ["ltx_av"]
+        from miles.rollout.sglang_diffusion_rollout import build_rollout_sampling_params
+
+        args = _parse(monkeypatch, AUDIO_VIDEO, gpus_per_engine=gpus_per_engine)
+        assert args.diffusion_model_family == "ltx_av"
+        assert args.forward_extra_streams == ["audio"]
+        assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
+        assert "ltx" not in args.rollout_patch_groups
         assert args.sglang_tp_size == gpus_per_engine
+
+    def test_an_ltx_checkpoint_name_alone_is_the_video_only_family(self, monkeypatch):
+        """A name that resolved the joint model would roll audio out for every video-only command line."""
+        from miles.rollout.sglang_diffusion_rollout import build_rollout_sampling_params
+
+        args = _parse(monkeypatch, patch_group="ltx")
+        assert args.diffusion_model_family == "ltx"
+        assert args.forward_extra_streams == []
+        assert "rollout_extra_streams" not in build_rollout_sampling_params(args)
+
+    def test_the_audio_video_config_named_by_path_reads_the_same_streams(self, monkeypatch):
+        path = "miles.backends.fsdp_utils.configs.ltx.LTXAVTrainPipelineConfig"
+        args = _parse(monkeypatch, f"--train-pipeline-config-path {path} --fsdp-supervised-streams visual,audio")
+        assert args.diffusion_model_family is None
+        assert args.forward_extra_streams == ["audio"]
+
+    def test_the_audio_video_family_can_train_the_video_alone(self, monkeypatch):
+        """The audio then rolls out without noise and still conditions the joint forward."""
+        video_alone = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual"
+        with pytest.raises(ValueError, match=r"rolls \['audio'\] out as sde or cps"):
+            _parse(monkeypatch, video_alone)
+        args = _parse(monkeypatch, f"{video_alone} --diffusion-sde-type visual=cps,audio=ode")
+        assert args.diffusion_sde_type == {"visual": "cps", "audio": "ode"}
+        assert args.sde_step_backend_path.keys() == {"visual"}
+
+    def test_audio_video_streams_named_for_the_video_only_family_point_at_its_config(self, monkeypatch):
+        """An old audio-video command line minus its removed flag resolves ltx by name and stops here first."""
+        with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
+            _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
+
+    # NFT and DMD2 feed the forward the video alone: the video-only model against an engine whose cross-attention is
+    # on. The other family takes every loss.
+    @pytest.mark.parametrize(
+        ("loss_type", "accepted"),
+        [("policy_loss", True), ("custom_loss", True), ("nft", False), ("dmd2", False), ("sft_loss", False)],
+    )
+    def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
+        args = self._args([], loss_type=loss_type)
+        if accepted:
+            LTXAVTrainPipelineConfig.validate_args(args)
+        else:
+            with pytest.raises(ValueError, match=f"LTX audio-video trains under .*, got {loss_type}"):
+                LTXAVTrainPipelineConfig.validate_args(args)
+        LTXTrainPipelineConfig.validate_args(self._args(["ltx"], loss_type=loss_type))
 
     def test_a_parsed_command_line_reaches_the_ltx_checks(self, monkeypatch):
         """The rules are tested on hand-built namespaces; a parser that no longer called them would roll audio out
         with the engine's audio-video cross-attention off while the trainer runs the joint forward."""
-        with pytest.raises(ValueError, match="not ltx"):
-            self._parse(monkeypatch, "ltx")
+        with pytest.raises(ValueError, match="must not use --rollout-patch-group ltx"):
+            _parse(monkeypatch, AUDIO_VIDEO, "ltx")
+        with pytest.raises(ValueError, match="needs --rollout-patch-group ltx.*ltx_av"):
+            _parse(monkeypatch)
+        nft = "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema"
+        with pytest.raises(ValueError, match="LTX audio-video trains under"):
+            _parse(monkeypatch, f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual {nft}")

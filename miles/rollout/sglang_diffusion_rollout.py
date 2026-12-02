@@ -68,8 +68,8 @@ def build_rollout_sampling_params(
                 "rollout_return_dit_trajectory": True,
             }
         )
-        if args.rollout_extra_streams:
-            sampling_params["rollout_extra_streams"] = args.rollout_extra_streams
+        if args.forward_extra_streams:
+            sampling_params["rollout_extra_streams"] = args.forward_extra_streams
         if args.rollout_extra_stream_sde_args:
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
         if args.use_output_store:
@@ -184,11 +184,12 @@ def check_extra_stream_sde_args(args: Namespace, samples: list[Sample]) -> None:
     """Reject a response whose extra stream was not rolled out with the settings the request gave it.
 
     An engine without per-stream settings ignores the request field and echoes nothing; Flow-GRPO would score the
-    stream with settings the engine never used.
+    stream with settings the engine never used. Only this module's generate function runs the check: a custom one,
+    like a replayed dump, does not.
     """
     for sample in samples:
         for stream_name, sde_args in args.rollout_extra_stream_sde_args.items():
-            # A stream the engine did not roll out at all is the converter's error to report.
+            # A stream the engine did not roll out at all is the Flow-GRPO converter's error to report.
             if stream_name not in sample.extra_streams:
                 continue
             echoed = sample.extra_streams[stream_name].rollout_sde_kernel
