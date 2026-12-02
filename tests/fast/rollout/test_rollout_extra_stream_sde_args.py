@@ -74,7 +74,11 @@ async def test_generate_checks_every_training_response(monkeypatch, evaluation):
     parsed = [Sample(index=0, extra_streams={"audio": RolloutStreamData(rollout_log_probs=torch.zeros(2))})]
     parser = SimpleNamespace(apply_raw=SimpleNamespace(remote=lambda pending, raw: parsed))
     state = SimpleNamespace(
-        step_strategy_fn=None, next_parser_idx=lambda: 0, parser_inflight=[0], response_parsers=[parser]
+        step_strategy_fn=None,
+        train_pipeline_config_cls=None,
+        next_parser_idx=lambda: 0,
+        parser_inflight=[0],
+        response_parsers=[parser],
     )
 
     async def post(url, payload, raw):

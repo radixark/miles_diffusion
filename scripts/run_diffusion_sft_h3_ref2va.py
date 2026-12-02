@@ -41,8 +41,7 @@ def execute(args: ScriptArgs) -> None:
     ckpt_args = (
         f"--hf-checkpoint {MODEL} --sft-encoder-checkpoint {MODEL} "
         f"--save {args.output_dir}/{run_name}/ckpt --save-interval 20 "
-        # Ref2VA weights live in the transformer_ref component.
-        "--update-weight-target-module transformer_ref "
+        "--hf-checkpoint-component transformer=transformer_ref "
     )
     if args.resume_ckpt:
         ckpt_args += f"--load {args.resume_ckpt} "

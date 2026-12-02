@@ -39,6 +39,11 @@ class CondKwargs:
     # MiniMax H3 packed-sequence replay metadata (from rollout denoising_env).
     h3_packed_layout: dict | None = None
     h3_token_tags: torch.Tensor | None = None
+    # MiniMax H3 Ref2VA: the request's reference rows as the rollout fed them, and their times (1 is clean).
+    h3_reference_visual: torch.Tensor | None = None
+    h3_reference_audio: torch.Tensor | None = None
+    h3_reference_visual_timestep: float | None = None
+    h3_reference_audio_timestep: float | None = None
     # Krea2: joint text+image 3-axis RoPE coordinates (seq_len, 3).
     pos: torch.Tensor | None = None
     # Cosmos3: token-level conditioning (no separate text encoder).
