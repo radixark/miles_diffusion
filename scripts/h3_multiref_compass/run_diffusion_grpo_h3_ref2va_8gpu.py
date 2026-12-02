@@ -25,6 +25,11 @@ groups (here 4 prompts x 8 samples) instead of half of every group (8 prompts x 
 
 --sglang-lora-merge-mode dynamic: merging the LoRA into bf16 engine weights rounds away about half of its update.
 
+--use-output-store: the engines put each training request's latents, conditions and generated output in Mooncake
+(over RDMA) and answer with a reference; the reward actors and the trainer read them there. --rollout-video-dtype uint8
+makes a clip 0.36 GiB instead of 1.43 GiB, so a rollout's 64 clips fit the default 72gb store; PickScore quantizes
+the same way, and CLAP reads the audio.
+
 Batch math: rollout_batch_size prompts x n_samples_per_prompt samples per rollout, split into
 num_steps_per_rollout optimizer steps; the GRPO group is n_samples_per_prompt.
 
@@ -152,6 +157,7 @@ def execute(args: ScriptArgs) -> None:
 
     wandb_args = U.get_default_wandb_args(__file__, run_id=run_name, project=WANDB_PROJECT, wandb_log_num_images=4)
 
+    # the launcher starts the Mooncake master on the --output-store-mooncake-master port
     sglang_args = (
         "--use-miles-router "
         "--sglang-model-variant ref2va "
@@ -163,6 +169,8 @@ def execute(args: ScriptArgs) -> None:
         "--sglang-ring-degree 1 "
         "--sglang-dit-precision bf16 "
         "--update-weight-buffer-size 2147483648 "
+        "--use-output-store --output-store-mooncake-master 127.0.0.1:50071 "
+        "--rollout-video-dtype uint8 "
     )
 
     train_backend_args = (
