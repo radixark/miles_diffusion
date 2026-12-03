@@ -7,6 +7,7 @@ import time
 
 from miles.dashboard.collector import COLLECTOR_ACTOR_NAME, CollectorConfig
 from miles.dashboard.store import run_dir
+from miles.utils.logging_utils import redact_args_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ def init_dashboard(args) -> bool:
         workspace=str(run_dir(args.miles_dashboard_workspace, start_ts)),
         run_name="miles-diffusion",
         start_ts=start_ts,
-        args_snapshot=dict(vars(args)),
+        args_snapshot=redact_args_snapshot(vars(args)),
     )
     handle = None
     try:

@@ -5,11 +5,16 @@ import ipaddress
 import logging
 import multiprocessing
 import os
+import secrets
 import time
 from typing import TYPE_CHECKING
 
 import requests
-from sglang.srt.utils.common import kill_process_tree
+
+try:
+    from sglang.srt.utils.process import kill_process_tree
+except ImportError:
+    from sglang.srt.utils.common import kill_process_tree
 
 from miles.ray.ray_actor import RayActor
 from miles.utils.arguments import rollout_merges_lora
@@ -142,6 +147,8 @@ class SGLangDiffusionEngine(RayActor):
             nccl_port=nccl_port,
         )
 
+        self.admin_api_key = server_args_dict.get("admin_api_key")
+
         self.node_rank = server_args_dict.get("node_rank", 0)
         self.server_host = server_args_dict["host"]
         self.server_port = server_args_dict["port"]
@@ -206,7 +213,14 @@ class SGLangDiffusionEngine(RayActor):
             return
 
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        if self.admin_api_key:
+            response = requests.post(
+                url,
+                json=payload or {},
+                headers={"Authorization": f"Bearer {self.admin_api_key}"},
+            )
+        else:
+            response = requests.post(url, json=payload or {})
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -386,7 +400,9 @@ def _compute_server_args(args, host, port, nccl_port):
         kwargs["flow_shift"] = float(args.diffusion_flow_shift)
 
     # Forward remaining ServerArgs fields set via --sglang-* CLI (ulysses_degree, ring_degree, dp_size, etc.).
-    for attr in dataclasses.fields(ServerArgs):
+    server_arg_fields = dataclasses.fields(ServerArgs)
+    server_arg_names = {attr.name for attr in server_arg_fields}
+    for attr in server_arg_fields:
         if hasattr(args, f"sglang_{attr.name}") and attr.name not in kwargs:
             kwargs[attr.name] = getattr(args, f"sglang_{attr.name}")
 
@@ -402,4 +418,6 @@ def _compute_server_args(args, host, port, nccl_port):
         if val is not None and val != getattr(PipelineConfig, field_name, None):
             kwargs[field_name] = val
 
+    if "admin_api_key" in server_arg_names and not kwargs.get("admin_api_key"):
+        kwargs["admin_api_key"] = os.environ.get("SGLANG_ADMIN_API_KEY") or secrets.token_urlsafe(32)
     return kwargs

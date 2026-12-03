@@ -179,9 +179,11 @@ def init_http_client(args):
 
     _client_concurrency = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
     if _http_client is None:
+        api_key = getattr(args, "sglang_api_key", None)
         _http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=_client_concurrency),
             timeout=httpx.Timeout(None),
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
         )
 
     # Optionally initialize distributed POST via Ray without changing interfaces
@@ -208,14 +210,17 @@ def _init_ray_distributed_post(args):
     if not nodes:
         raise RuntimeError("No alive Ray nodes to place HTTP POST actors.")
 
+    api_key = getattr(args, "sglang_api_key", None)
+
     # Define the async actor
     @ray.remote
     class _HttpPosterActor:
-        def __init__(self, concurrency: int):
+        def __init__(self, concurrency: int, api_key: str | None = None):
             # Lazy creation to this actor's event loop
             self._client = httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=max(1, concurrency)),
                 timeout=httpx.Timeout(None),
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
             )
 
         async def do_post(self, url, payload, max_retries=60, raw=False):
@@ -226,6 +231,7 @@ def _init_ray_distributed_post(args):
     # Distribute client concurrency across actors (at least 1 per actor)
     per_actor_conc = (_client_concurrency + len(nodes)) // len(nodes)
 
+    poster_args = (per_actor_conc, api_key) if api_key else (per_actor_conc,)
     for node in nodes:
         node_id = node["NodeID"]
         scheduling = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
@@ -237,7 +243,7 @@ def _init_ray_distributed_post(args):
                 max_concurrency=per_actor_conc,
                 # Use tiny CPU to schedule
                 num_cpus=0.001,
-            ).remote(per_actor_conc)
+            ).remote(*poster_args)
             created.append(actor)
 
     _post_actors = created
