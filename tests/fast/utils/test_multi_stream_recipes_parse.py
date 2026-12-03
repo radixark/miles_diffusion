@@ -5,7 +5,8 @@ the launch node. Each recipe runs here with its launcher stubbed out, and the tr
 and validated as train_diffusion.py does.
 
     MiniMax H3 Flow-GRPO              video trained; audio rolled out as ode and fed
-    MiniMax H3 DMD2 and its --reference renders   the same streams; DMD2 trains the video alone
+    MiniMax H3 DMD2 and its --reference renders   the same streams; DMD2 distills the video and noises its critic's
+                                      audio at the shift that pairs the two clocks as the rollout does
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
