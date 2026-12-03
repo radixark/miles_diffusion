@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 
+from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
 from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
@@ -29,7 +30,7 @@ def expand_samples_to_train_pairs(
         )
         stream_steps = {
             stream_name: _build_stream_steps(sample, stream_rollout)
-            for stream_name, stream_rollout in _stream_rollouts(args, sample).items()
+            for stream_name, stream_rollout in stream_rollouts(args, sample).items()
         }
         # The engine rolls every stream out over the same SDE steps, so the streams' step lists line up.
         for step_by_stream in zip(*stream_steps.values(), strict=True):
@@ -47,37 +48,6 @@ def expand_samples_to_train_pairs(
 
 def _to_cpu(value):
     return value.detach().cpu() if isinstance(value, torch.Tensor) else value
-
-
-def _own_row(row):
-    # A view would pickle the whole trajectory into every pair of the shard
-    return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
-
-
-def _stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
-    """The rollout data of every stream the forward reads; the primary stream's is the sample's top-level fields."""
-    missing = [stream_name for stream_name in args.forward_extra_streams if stream_name not in sample.extra_streams]
-    if missing:
-        raise ValueError(
-            f"the rollout response carries no rollout data for the extra streams {missing} "
-            f"(sample_index={sample.index}); the response has no rolled-out stream of that name"
-        )
-    # The engine rolls out the streams it is asked for, so these come from a replayed dump or a custom generate
-    # function: samples of a model with another forward.
-    unread = [stream_name for stream_name in sample.extra_streams if stream_name not in args.forward_extra_streams]
-    if unread:
-        raise ValueError(
-            f"the rollout response carries rolled-out streams {unread} that the model's forward does not read "
-            f"(sample_index={sample.index})"
-        )
-    return {
-        args.primary_stream: RolloutStreamData(
-            rollout_log_probs=sample.rollout_log_probs,
-            rollout_debug_tensors=sample.rollout_debug_tensors,
-            dit_trajectory=sample.dit_trajectory,
-        ),
-        **{stream_name: sample.extra_streams[stream_name] for stream_name in args.forward_extra_streams},
-    }
 
 
 def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> list[dict[str, Any]]:
@@ -139,7 +109,7 @@ def _build_per_timestep_features(
     """
     sde_idx = (sample.train_metadata or {}).get("sde_step_indices")
     assert sde_idx is not None, "SDE step indices are required for training"
-    # Keep producer dtype: the train actor casts on consumption (loss_hub _stack_pair_field).
+    # Keep producer dtype: the train actor casts on consumption (stack_train_pair_field).
     all_latents = traj.latents
     timesteps = traj.timesteps
     sigmas = traj.sigmas
@@ -159,8 +129,8 @@ def _build_per_timestep_features(
 
     idx = torch.as_tensor(sde_idx, dtype=torch.long)
     return {
-        "latent": [_own_row(all_latents[position[int(s)]]) for s in sde_idx],
-        "next_latent": [_own_row(all_latents[position[int(s) + 1]]) for s in sde_idx],
+        "latent": [own_row(all_latents[position[int(s)]]) for s in sde_idx],
+        "next_latent": [own_row(all_latents[position[int(s) + 1]]) for s in sde_idx],
         "timestep": timesteps[idx],
         "sigma": sigmas[idx],
         "next_sigma": sigmas[idx + 1],
@@ -189,7 +159,7 @@ def _slice_rollout_debug_for_train_pairs(
             continue
         tensor = _to_cpu(tensor)
         if sde_idx is not None:
-            tensor = [_own_row(tensor[int(s)]) for s in sde_idx]
+            tensor = [own_row(tensor[int(s)]) for s in sde_idx]
         indexed[train_pair_key] = tensor
 
     if not indexed:

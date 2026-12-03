@@ -18,8 +18,9 @@ Flow-GRPO trains exactly the streams rolled out with sde or cps, so a stream tha
 out as ode.
 
 A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
-sends no rollout request. NFT and DMD2 still train the primary stream alone.
-MiniMax H3 is such a model: its recipes train the video and write the audio stream out as ode.
+sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it names.
+MiniMax H3 is such a model: its Flow-GRPO recipe trains the video and writes the audio stream out as ode; its DMD2
+recipe distills both streams.
 
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
@@ -59,6 +60,8 @@ COMMON_ARGV = (
 ECHO_MODEL = " --diffusion-model-family echo_model"
 # With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
 SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
+# DMD2's critic noises every stream the forward reads, each through its own shift.
+ECHO_FLOW_SHIFT = " --fsdp-flow-shift main=3.0,echo=1.5"
 ARGV_BY_LOSS_TYPE = {
     "policy_loss": COMMON_ARGV + "--loss-type policy_loss --diffusion-sde-type sde",
     "nft": COMMON_ARGV
@@ -73,7 +76,7 @@ ARGV_BY_LOSS_TYPE = {
     ),
     "dmd2": COMMON_ARGV
     + "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 --dmd2-critic-steps-per-rollout 2 "
-    "--fsdp-flow-shift visual=3.0 --diffusion-sde-type ode --diffusion-guidance-scale 1.0 --rm-type none "
+    "--fsdp-flow-shift main=3.0 --diffusion-sde-type ode --diffusion-guidance-scale 1.0 --rm-type none "
     "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step",
 }
 
@@ -182,7 +185,10 @@ def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypat
     with pytest.raises(ValueError, match="name the ones the main objective trains"):
         parse(h3("policy_loss"))
 
-    args = parse(h3("dmd2") + " --fsdp-supervised-streams visual")
+    args = parse(
+        h3("dmd2")
+        + " --fsdp-supervised-streams visual --fsdp-flow-shift visual=3.0,audio=0.75 --diffusion-flow-shift 12.0"
+    )
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["audio"]
     assert args.rollout_extra_stream_sde_args == {}
 
@@ -436,20 +442,28 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
         assert parse(ARGV_BY_LOSS_TYPE[loss_type]).forward_extra_streams == ["echo"]
         return
     args = parse(
-        ARGV_BY_LOSS_TYPE[loss_type] + " --fsdp-supervised-streams main --diffusion-sde-type " + SDE_TYPES[loss_type]
+        ARGV_BY_LOSS_TYPE[loss_type]
+        + " --fsdp-supervised-streams main --diffusion-sde-type "
+        + SDE_TYPES[loss_type]
+        + (ECHO_FLOW_SHIFT if loss_type == "dmd2" else "")
     )
     # The fake config cannot be imported by path, and a config adds nothing to these fields.
     args.train_pipeline_config_path = None
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
 
 
-@pytest.mark.parametrize("loss_type", ["nft", "dmd2"])
-def test_nft_and_dmd2_train_the_primary_stream_alone(parse, loss_type):
-    """Their converters and forwards read the primary stream; a second supervised stream would be named, not trained."""
+def test_nft_trains_the_primary_stream_alone(parse):
+    """Its converter and forward read the primary stream; a second supervised stream would be named, not trained."""
     with pytest.raises(ValueError, match="trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
     with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
+        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL)
+
+
+@pytest.mark.parametrize("supervised", ["main", "main,echo"])
+def test_dmd2_distills_the_named_streams(parse, supervised):
+    argv = ARGV_BY_LOSS_TYPE["dmd2"] + ECHO_MODEL + ECHO_FLOW_SHIFT + f" --fsdp-supervised-streams {supervised}"
+    assert parse(argv).fsdp_supervised_streams == supervised.split(",")
 
 
 @pytest.mark.parametrize(
@@ -523,6 +537,11 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "--fsdp-supervised-streams main,echo",
             "closes one stream's Gaussian integral",
             id="the score-centering rules",
+        ),
+        pytest.param(
+            "--diffusion-sde-type sde --fsdp-flow-shift main=0",
+            "must be finite and positive",
+            id="the flow-shift rules",
         ),
     ],
 )
