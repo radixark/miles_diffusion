@@ -5,7 +5,7 @@
     critic group  ──► scores with --teacher-load (no adapters), noises every stream the forward reads on its own
                       --fsdp-flow-shift grid, scores in a 0 <= MIN < MAX <= 1 --dmd2-score-sigma-range,
                       takes --dmd2-critic-steps-per-rollout steps over each DP shard
-    other losses  ──► --critic-load / --critic-lr have no consumer and are rejected
+    other losses  ──► --critic-load / --critic-lr / --dmd2-pdmd have no consumer and are rejected
     teacher score ──► CFG --dmd2-teacher-guidance-scale >= 1
     actor         ──► unguided rollouts, one step per rollout, no old-log-prob recompute (no ratio)
 """
@@ -72,11 +72,19 @@ def test_dmd2_critic_defaults_to_the_teacher_and_the_actor_lr(user, expected):
     assert (args.critic_load, args.critic_lr) == expected
 
 
-@pytest.mark.parametrize("flag", ["critic_load", "critic_lr"])
-def test_critic_flags_without_dmd2_are_rejected(flag):
-    with pytest.raises(ValueError, match="configure the critic group of --loss-type dmd2"):
-        validate_dmd2_args(Namespace(**{"loss_type": "nft", "critic_load": None, "critic_lr": None, flag: "set"}))
-    validate_dmd2_args(Namespace(loss_type="nft", critic_load=None, critic_lr=None))
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("critic_load", "critic-init", "configure the critic group of --loss-type dmd2"),
+        ("critic_lr", 8e-6, "configure the critic group of --loss-type dmd2"),
+        ("dmd2_pdmd", True, "projects the student update of --loss-type dmd2"),
+    ],
+)
+def test_dmd2_flags_without_dmd2_are_rejected(flag, value, message):
+    unset = {"loss_type": "nft", "critic_load": None, "critic_lr": None, "dmd2_pdmd": False}
+    with pytest.raises(ValueError, match=message):
+        validate_dmd2_args(Namespace(**{**unset, flag: value}))
+    validate_dmd2_args(Namespace(**unset))
 
 
 def test_dmd2_fills_the_expand_path_and_touches_no_hook_path():

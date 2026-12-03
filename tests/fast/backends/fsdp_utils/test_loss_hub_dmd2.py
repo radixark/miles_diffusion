@@ -22,7 +22,7 @@
     select_scored_pairs ──► the actor's train-input hook keeps only the scored pairs, i.e. the critic's last step
     prepare_generator_batch ──► the student's unguided step i on the rollout input x_i
     dmd2_loss_formula:
-      x0 = x_i - sigma_i v_student                       (with grad; the rollout's x0_i only feeds a metric)
+      x0 = x_i - sigma_i v_student                       (with grad; the rollout's x0_i feeds a metric and --dmd2-pdmd)
       g  = nan_to_num((x0_fake - x0_real) / mean|x0 - x0_real|)  per pair
       loss = 0.5 mean((x0 - sg(x0 - g))^2)  ──► d/dx0 = g / numel, the reference implementation's gradient
 
@@ -56,6 +56,11 @@ A model whose forward reads several streams: every stream is fed, --fsdp-supervi
                                                          that stream alone; a fed stream gets no gradient
   test_the_loss_sums_the_health_keys_average_and_the_parity_weights_the_streams   how each key reduces over the
                                                          streams; the replay of a fed stream is compared too
+
+--dmd2-pdmd: each stream's g loses its component along x0_fake minus the rollout's x0:
+  test_pdmd_drops_the_update_along_the_critic_residual_of_each_stream   the gradient of every pair and stream, and
+                                                         the share of the norm that is kept, which is logged
+  test_pdmd_leaves_a_zero_update_or_a_zero_residual_alone               0 / 0 is no projection and a full share
 
 --dmd2-critic-scoring original: the critic's last step is plain SFT and carries the scoring batch, a fresh draw in the
 scoring range, as the teacher's and the critic's actor-forward input; the formula keeps the x0 of those forwards:
@@ -150,6 +155,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_score_sigma_range=[0.02, 0.98],
             dmd2_critic_loss_space="velocity",
             dmd2_critic_scoring="reuse-critic-step",
+            dmd2_pdmd=False,
         ),
         forward_dtype=torch.float32,
         device=torch.device("cpu"),
@@ -836,6 +842,89 @@ def test_the_loss_sums_the_health_keys_average_and_the_parity_weights_the_stream
         assert reduced[f"x0_mean_abs_diff_step{step}"] == pytest.approx(
             float(sum(x0[name][0].numel() / num_elements * parity[name][step] for name in x0)), rel=1e-5
         )
+
+
+@pytest.mark.parametrize("distilled", [["visual"], ["visual", "audio"]])
+def test_pdmd_drops_the_update_along_the_critic_residual_of_each_stream(distilled):
+    """Per pair and stream, the update loses its component along x0_fake minus the rollout's x0, and nothing else:
+    a projection along another vector, or over the streams together, would leave a component along this one."""
+    ctx = _two_stream_ctx(distilled)
+    pairs = _two_stream_generator_pairs(2)
+    generator = torch.Generator().manual_seed(0)
+    shapes = {"visual": (2, *LATENT_SHAPE), "audio": (2, *AUDIO_SHAPE)}
+    for pair in pairs:
+        pair["x0"] = {name: torch.randn(shape[1:], generator=generator) for name, shape in shapes.items()}
+    x0 = {name: torch.randn(shape, generator=generator).requires_grad_() for name, shape in shapes.items()}
+    x0_real = {name: torch.randn(shape, generator=generator) for name, shape in shapes.items()}
+    x0_fake = {name: torch.randn(shape, generator=generator) for name, shape in shapes.items()}
+    scores = {
+        pair["sample_index"]: {
+            "x0_real": {name: x0_real[name][n] for name in distilled},
+            "x0_fake": {name: x0_fake[name][n] for name in distilled},
+        }
+        for n, pair in enumerate(pairs)
+    }
+    ctx = dataclasses.replace(ctx, external_data={"critic": scores})
+
+    def student_grads(pdmd):
+        ctx.args.dmd2_pdmd = pdmd
+        prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
+        new_pred = {
+            name: (prepared.latents[name] - x0[name])
+            / prepared.extras["sigmas"][name].view(-1, *([1] * (x0[name].ndim - 1)))
+            for name in shapes
+        }
+        metrics = _metrics(streams=("visual", "audio"))
+        loss = dmd2.dmd2_loss_formula(
+            ctx,
+            pairs,
+            prepared,
+            new_pred=new_pred,
+            old_pred=None,
+            ref_pred=None,
+            metrics=metrics,
+            optim_step_idx=0,
+            train_output_inputs=[],
+        )
+        grads = torch.autograd.grad(loss, [x0[name] for name in distilled])
+        return dict(zip(distilled, grads, strict=True)), metrics.reduce()
+
+    plain, plain_metrics = student_grads(pdmd=False)
+    projected, metrics = student_grads(pdmd=True)
+    assert "dmd2_grad_kept_norm_ratio" not in plain_metrics
+    kept = []
+    for name in distilled:
+        residual = x0_fake[name] - torch.stack([pair["x0"][name] for pair in pairs])
+        dims = tuple(range(1, residual.ndim))
+        coefficient = (plain[name] * residual).sum(dim=dims, keepdim=True) / residual.square().sum(
+            dim=dims, keepdim=True
+        )
+        torch.testing.assert_close(projected[name], plain[name] - coefficient * residual, atol=1e-7, rtol=1e-4)
+        torch.testing.assert_close((projected[name] * residual).sum(dim=dims), torch.zeros(2), atol=1e-6, rtol=0)
+        kept.append(projected[name].flatten(1).norm(dim=1) / plain[name].flatten(1).norm(dim=1))
+        assert (kept[-1] < 1).all()
+    assert metrics["dmd2_grad_kept_norm_ratio"] == pytest.approx(float(torch.stack(kept).mean()), rel=1e-4)
+
+
+@pytest.mark.parametrize("zero", ["update", "residual"])
+def test_pdmd_leaves_a_zero_update_or_a_zero_residual_alone(zero):
+    """A critic that matches the teacher leaves no update to project, and one that returns the sample no residual to
+    project along: read as 0 / 0, the first logs a NaN share and the second trains on a NaN update."""
+    ctx = _ctx()
+    pairs = _generator_pairs(2)
+    rollout_x0 = torch.stack([pair["x0"]["visual"] for pair in pairs])
+    x0 = (rollout_x0 + 0.5).requires_grad_()
+    x0_real = torch.randn(2, *LATENT_SHAPE, generator=torch.Generator().manual_seed(0))
+    x0_fake = x0_real if zero == "update" else rollout_x0
+    ctx = dataclasses.replace(ctx, external_data={"critic": _scores(pairs, x0_real, x0_fake)})
+
+    (plain,) = torch.autograd.grad(_loss(ctx, pairs, x0)[0], x0)
+    ctx.args.dmd2_pdmd = True
+    loss, metrics = _loss(ctx, pairs, x0)
+    (projected,) = torch.autograd.grad(loss, x0)
+
+    assert torch.equal(projected, plain)
+    assert metrics.reduce()["dmd2_grad_kept_norm_ratio"] == 1.0
 
 
 def _original_ctx(teacher_guidance_scale=3.0):
