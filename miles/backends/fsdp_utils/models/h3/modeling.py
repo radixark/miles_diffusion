@@ -2,7 +2,8 @@
 
 One packed attention sequence of video, audio and text rows; no cross-attention. Parameter names, their order and
 shapes are those of diffusers' ``MiniMaxH3Transformer3DModel``, whose checkpoint it loads; the forward takes the same
-tensors and runs the same operations in the same order.
+tensors and computes the same values in the same order. One operation differs: the modulation tables are gathered
+through float32 (``_select_rows``), which changes their bfloat16 gradients on CUDA.
 """
 
 from __future__ import annotations

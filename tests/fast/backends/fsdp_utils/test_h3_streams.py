@@ -45,7 +45,7 @@ What each test pins:
   ref2va validation   micro-batch-size 1 and an audio --fsdp-flow-shift (every H3 SFT) are required; the rollout
                       side is in tests/fast/rollout/test_h3_ref2va_rollout.py
   tiny native H3      real forward/backward through prepare + loss, fp32 and bf16
-  mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
+  mixed precision     each backend's FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -63,6 +63,7 @@ from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
+from miles.backends.fsdp_utils.models.diffusers.h3 import parallel_plan as diffusers_parallel_plan
 from miles.backends.fsdp_utils.models.h3.modeling import H3Transformer
 from miles.backends.fsdp_utils.models.h3.parallel_plan import FSDP_PARALLEL_PLAN
 from miles.utils.types import CondKwargs
@@ -539,9 +540,13 @@ def test_real_tiny_h3_joint_sft_forward_and_backward(forward_dtype):
         assert layer.weight.grad.abs().sum() > 0
 
 
-def test_fsdp_plan_and_autocast_keep_the_checkpoint_mixed_precision():
+# The Diffusers class has the same parameter names, so its plan is held to the same parameters.
+@pytest.mark.parametrize(
+    "plan", [FSDP_PARALLEL_PLAN, diffusers_parallel_plan.FSDP_PARALLEL_PLAN], ids=["native", "diffusers-class"]
+)
+def test_fsdp_plan_and_autocast_keep_the_checkpoint_mixed_precision(plan):
     model = _tiny_h3(torch.bfloat16)
     fp32_params = {name for name, param in model.named_parameters() if param.dtype == torch.float32}
-    pinned = compile_param_dtype_maps(model, [], FSDP_PARALLEL_PLAN.param_dtype_patterns, torch.bfloat16).root_map
+    pinned = compile_param_dtype_maps(model, [], plan.param_dtype_patterns, torch.bfloat16).root_map
     assert set(pinned) == fp32_params and set(pinned.values()) == {torch.float32}
     assert not H3TrainPipelineConfig.enable_autocast
