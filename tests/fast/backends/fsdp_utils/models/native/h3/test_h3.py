@@ -7,7 +7,7 @@
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
     the package    ──► FSDP plan over its own block classes, the native attention backend, an SP plan whose
-                       boundaries are modules of the model (its numerics: tests/fast-gpu/.../models/h3)
+                       boundaries are modules of the model (its numerics: tests/fast-gpu/.../native/h3)
 """
 
 from tests.ci.ci_register import register_cpu_ci

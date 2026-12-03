@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
-from miles.backends.fsdp_utils.models.h3 import modeling, parallel_plan
+from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
 from miles.backends.fsdp_utils.parallel import build_sp_groups
 from miles.backends.fsdp_utils.sequence_parallel.plan import apply_sequence_parallel
 
