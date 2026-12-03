@@ -2267,6 +2267,12 @@ def validate_dmd2_args(args) -> None:
         )
     if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
         raise ValueError("--loss-type dmd2 requires a visual --fsdp-flow-shift for the critic's sigma grid")
+    noised = [stream_name for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type == "sde"]
+    if noised:
+        raise ValueError(
+            "--loss-type dmd2 reads the stop step's output as the student's x0, and an sde step adds noise to it: "
+            f"roll {noised} out with --diffusion-sde-type ode or cps"
+        )
     min_sigma, max_sigma = args.dmd2_score_sigma_range
     if not 0 <= min_sigma < max_sigma <= 1:
         raise ValueError(f"--dmd2-score-sigma-range needs 0 <= MIN < MAX <= 1, got {min_sigma} {max_sigma}")
