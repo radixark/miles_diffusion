@@ -9,6 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from miles.dashboard.events import PhaseEvent, TrajectoryEvent
+from miles.utils.logging_utils import redact_args_snapshot
 
 
 RUN_DIR_PREFIX = "run_"
@@ -59,7 +60,12 @@ class DashboardStore:
         self.workspace.mkdir(parents=True, exist_ok=True)
         path = self.workspace / "meta.json"
         path.write_text(
-            json.dumps({"run_name": run_name, "start_ts": start_ts, "args": args}, indent=2, default=str) + "\n"
+            json.dumps(
+                {"run_name": run_name, "start_ts": start_ts, "args": redact_args_snapshot(args)},
+                indent=2,
+                default=str,
+            )
+            + "\n"
         )
 
     def append(self, record: Record) -> None:

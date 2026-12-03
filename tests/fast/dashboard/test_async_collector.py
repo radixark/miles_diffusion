@@ -2,13 +2,16 @@ from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 
+import json
 import logging
 import sys
 import types
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
+from ray import cloudpickle
 
 from miles.dashboard import backend, hooks
 from miles.dashboard.collector import CollectorConfig, DashboardCollector
@@ -178,3 +181,87 @@ def test_collector_shutdown_flushes_tail(tmp_path):
     collector.shutdown()
     phases, _, _ = load_streams(str(workspace))
     assert [phase["name"] for phase in phases] == ["actor_train"]
+
+
+def test_dashboard_metadata_redacts_secrets_and_preserves_extensions(monkeypatch, tmp_path):
+    created_collectors = []
+
+    class RemoteCollector:
+        def options(self, **_kwargs):
+            return self
+
+        def remote(self, config):
+            wire_cfg = cloudpickle.loads(cloudpickle.dumps(config))
+            created_collectors.append(DashboardCollector(wire_cfg))
+            return SimpleNamespace(
+                ping=SimpleNamespace(remote=lambda: True),
+                start=SimpleNamespace(remote=lambda: None),
+            )
+
+    ray_module = types.ModuleType("ray")
+    ray_module.remote = lambda _cls: RemoteCollector()
+    ray_module.get_runtime_context = lambda: SimpleNamespace(get_node_id=lambda: "driver-node")
+    ray_module.get = lambda ref: ref
+    strategies_module = types.ModuleType("ray.util.scheduling_strategies")
+    strategies_module.NodeAffinitySchedulingStrategy = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "ray", ray_module)
+    monkeypatch.setitem(sys.modules, "ray.util.scheduling_strategies", strategies_module)
+
+    input_path = tmp_path / "input.txt"
+    input_path.write_text("sample\n")
+    preset = MappingProxyType({"workers": 2})
+    with input_path.open("r") as input_handle:
+        for configured_key, expected in (("user-api-key", "[REDACTED]"), (None, None)):
+            train_env = MappingProxyType(
+                {"WANDB_API_KEY": configured_key, "HF_TOKEN": configured_key, "OMP_NUM_THREADS": "1"}
+            )
+            nested_env = MappingProxyType(
+                {"SGLANG_ADMIN_API_KEY": configured_key, "SGLANG_API_KEY": configured_key, "NCCL_DEBUG": "INFO"}
+            )
+            server_env = {"OPENAI_API_KEY": configured_key}
+            args = SimpleNamespace(
+                use_miles_dashboard=True,
+                miles_dashboard_workspace=str(tmp_path / f"init-{bool(configured_key)}"),
+                sglang_admin_api_key=configured_key,
+                sglang_api_key=configured_key,
+                wandb_key=configured_key,
+                train_env_vars=train_env,
+                runtime_env={"env_vars": nested_env},
+                sglang_server_env=server_env,
+                preset=preset,
+                input_handle=input_handle,
+            )
+            created_collectors.clear()
+            monkeypatch.setattr(backend, "_handle", None)
+            assert backend.init_dashboard(args) is True
+            collector = created_collectors[0]
+            init_meta = json.loads((Path(collector.workspace()) / "meta.json").read_text())["args"]
+
+            direct_dir = tmp_path / f"direct-{bool(configured_key)}"
+            DashboardStore(str(direct_dir)).write_meta(run_name="direct", start_ts=1.0, args=vars(args))
+            direct_meta = json.loads((direct_dir / "meta.json").read_text())["args"]
+
+            for snapshot in (collector.config.args_snapshot, init_meta, direct_meta):
+                for secret_field in ("sglang_admin_api_key", "sglang_api_key", "wandb_key"):
+                    assert snapshot[secret_field] == expected
+                assert snapshot["train_env_vars"] == {
+                    "WANDB_API_KEY": expected,
+                    "HF_TOKEN": expected,
+                    "OMP_NUM_THREADS": "1",
+                }
+                assert snapshot["runtime_env"] == {
+                    "env_vars": {
+                        "SGLANG_ADMIN_API_KEY": expected,
+                        "SGLANG_API_KEY": expected,
+                        "NCCL_DEBUG": "INFO",
+                    }
+                }
+                assert snapshot["sglang_server_env"] == {"OPENAI_API_KEY": expected}
+
+            assert collector.config.args_snapshot["preset"] == {"workers": 2}
+            assert init_meta["preset"] == str(preset)
+            assert direct_meta["preset"] == str(preset)
+            assert isinstance(init_meta["input_handle"], str) and bool(init_meta["input_handle"])
+            assert "input.txt" in direct_meta["input_handle"]
+            assert args.sglang_api_key == configured_key
+            assert args.sglang_server_env["OPENAI_API_KEY"] == configured_key

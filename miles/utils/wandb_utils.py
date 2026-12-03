@@ -1,11 +1,24 @@
+import contextlib
 import logging
 import os
-from copy import deepcopy
+import sys
 
 import wandb
 
+from miles.utils.logging_utils import redact_args_snapshot, redact_cli_argv
+
 
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _redacted_sys_argv(args=None):
+    original = list(sys.argv)
+    sys.argv[:] = redact_cli_argv(original, args=args)
+    try:
+        yield
+    finally:
+        sys.argv[:] = original
 
 
 def _is_offline_mode(args) -> bool:
@@ -59,12 +72,6 @@ def init_wandb_primary(args):
         "config": _compute_config_for_logging(args),
     }
 
-    # Configure settings based on offline/online mode
-    if offline:
-        init_kwargs["settings"] = wandb.Settings(mode="offline")
-    else:
-        init_kwargs["settings"] = wandb.Settings(mode="shared", x_primary=True)
-
     # Add custom directory if specified
     if args.wandb_dir:
         # Ensure directory exists to avoid backend crashes
@@ -72,7 +79,13 @@ def init_wandb_primary(args):
         init_kwargs["dir"] = args.wandb_dir
         logger.info(f"W&B logs will be stored in: {args.wandb_dir}")
 
-    wandb.init(**init_kwargs)
+    with _redacted_sys_argv(args):
+        # Configure settings based on offline/online mode
+        if offline:
+            init_kwargs["settings"] = wandb.Settings(mode="offline")
+        else:
+            init_kwargs["settings"] = wandb.Settings(mode="shared", x_primary=True)
+        wandb.init(**init_kwargs)
 
     _init_wandb_common()
 
@@ -81,7 +94,7 @@ def init_wandb_primary(args):
 
 
 def _compute_config_for_logging(args):
-    output = deepcopy(args.__dict__)
+    output = redact_args_snapshot(args)
 
     whitelist_env_vars = [
         "SLURM_JOB_ID",
@@ -122,10 +135,9 @@ def init_wandb_secondary(args, router_addr=None):
         "id": wandb_run_id,
         "entity": args.wandb_team,
         "project": args.wandb_project,
-        "config": args.__dict__,
+        "config": _compute_config_for_logging(args),
         "resume": "allow",
         "reinit": True,
-        "settings": wandb.Settings(**settings_kwargs),
     }
 
     # Add custom directory if specified
@@ -133,7 +145,9 @@ def init_wandb_secondary(args, router_addr=None):
         os.makedirs(args.wandb_dir, exist_ok=True)
         init_kwargs["dir"] = args.wandb_dir
 
-    wandb.init(**init_kwargs)
+    with _redacted_sys_argv(args):
+        init_kwargs["settings"] = wandb.Settings(**settings_kwargs)
+        wandb.init(**init_kwargs)
 
     _init_wandb_common()
 

@@ -131,10 +131,12 @@ class GenerateState(metaclass=SingletonMeta):
         self.dp_counts = [0] * args.sglang_dp_size
         self.dp_rank = 0
         self.node_id = ray.get_runtime_context().get_node_id()
+        parser_api_key = getattr(args, "sglang_api_key", None)
+        parser_args = (parser_api_key,) if parser_api_key else ()
         self.response_parsers = [
             RolloutImageResponseParserActor.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=self.node_id, soft=False)
-            ).remote()
+            ).remote(*parser_args)
             for _ in range(args.rollout_parser_num_workers)
         ]
         self._parser_rr = 0

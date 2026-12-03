@@ -296,11 +296,12 @@ def apply_rollout_image_response(
 
 @ray.remote(num_cpus=1)
 class RolloutImageResponseParserActor:
-    def __init__(self) -> None:
+    def __init__(self, api_key: str | None = None) -> None:
         import httpx
 
         # Keep-alive off: a pooled connection reused as the server's 5s idle timeout fires dies mid-read
         self._client = httpx.Client(limits=httpx.Limits(max_keepalive_connections=0), timeout=httpx.Timeout(None))
+        self._worker_headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
 
     def apply_raw(self, samples: list[Sample], raw: bytes) -> list[Sample]:
         bodies = msgpack.unpackb(raw, raw=False)
@@ -326,7 +327,11 @@ class RolloutImageResponseParserActor:
                 picked.raise_for_status()
                 worker = picked.json()["url"]
                 try:
-                    response = self._client.post(f"{worker}/rollout/generate", json=payload)
+                    response = self._client.post(
+                        f"{worker}/rollout/generate",
+                        json=payload,
+                        headers=self._worker_headers,
+                    )
                     response.raise_for_status()
                 finally:
                     try:
