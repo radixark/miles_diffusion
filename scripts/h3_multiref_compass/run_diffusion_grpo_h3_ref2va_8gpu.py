@@ -13,7 +13,7 @@ CLAP 0.037), so both terms move the GRPO advantage by similar amounts. Both rewa
 tokens, about the first half of a MultiRef-Compass prompt, and neither sees the references.
 
 10 inference steps; a window of 2 contiguous SDE steps inside [0, 9): cps has no singularity at step 0. 5 s clips
-at 16:9 (H3 pins short edge 768); H3 drops fps from the request, so --diffusion-fps 24 only sets the playback rate of
+at 16:9 (the default short edge 768); H3 drops fps from the request, so --diffusion-fps 24 only sets the playback rate of
 the saved media. train.jsonl is ordered by board, hence --rollout-shuffle. LoRA 64/128, lr 3e-4, weight decay
 1e-4, no KL.
 
