@@ -69,8 +69,8 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
 from miles.backends.fsdp_utils.models.diffusers.h3 import parallel_plan as diffusers_parallel_plan
-from miles.backends.fsdp_utils.models.h3.modeling import H3Transformer
-from miles.backends.fsdp_utils.models.h3.parallel_plan import FSDP_PARALLEL_PLAN
+from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
+from miles.backends.fsdp_utils.models.native.h3.parallel_plan import FSDP_PARALLEL_PLAN
 from miles.utils.types import CondKwargs, DenoisingEnv
 
 

@@ -31,7 +31,7 @@ import pytest
 import torch
 
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXTrainPipelineConfig
-from miles.backends.fsdp_utils.models.ltx.positions import prepare_audio_positions, prepare_video_positions
+from miles.backends.fsdp_utils.models.native.ltx.positions import prepare_audio_positions, prepare_video_positions
 
 # The command line of an audio-video run: the family, and the streams the main objective trains.
 AUDIO_VIDEO = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio"

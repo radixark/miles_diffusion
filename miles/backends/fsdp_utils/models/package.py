@@ -1,6 +1,6 @@
 """Model package protocol consumed by ``MilesModelBackend``.
 
-Each native model family is a Python package under ``models/<family>/`` with:
+Each native model family is a Python package under ``models/native/<family>/`` with:
 
   - ``loading`` — checkpoint resolution and ``load_component(component,
     checkpoint_path=..., master_dtype=..., materialize_weights=...)``;

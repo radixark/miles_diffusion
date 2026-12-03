@@ -3,7 +3,7 @@
     same config    ──► the same state dict, name by name in the same order and shape by shape, at the release's size
     same weights   ──► the same output and the same gradients, bit for bit: fp32 and the checkpoint's mixed precision,
                        fp32 and bf16 inputs, with and without gradient checkpointing, plain and under the H3 LoRA
-                       (on CPU; on CUDA the bf16 modulation gradients differ on purpose: tests/fast-gpu/.../models/h3)
+                       (on CPU; on CUDA the bf16 modulation gradients differ on purpose: tests/fast-gpu/.../native/h3)
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
     the package    ──► FSDP plan over its own block classes, the native attention backend, an SP plan whose
@@ -24,7 +24,7 @@ from peft import LoraConfig, get_peft_model
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.model_backend import MilesModelBackend
 from miles.backends.fsdp_utils.model_loader import model_init_context
-from miles.backends.fsdp_utils.models.h3 import modeling, parallel_plan
+from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
 
 diffusers_h3 = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
 

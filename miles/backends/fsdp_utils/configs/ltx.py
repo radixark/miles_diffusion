@@ -17,7 +17,7 @@ class _LTXForwardConfig(TrainPipelineConfig):
     tasks = ("t2v",)
     supports_cfg_training = False
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
-    model_package = "miles.backends.fsdp_utils.models.ltx"
+    model_package = "miles.backends.fsdp_utils.models.native.ltx"
     # The audio branch gets no gradient from a run that does not train the audio, so it may have no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
     # forward_velocity anchors element-wise math on latents.dtype; rollout runs it bf16, so cast at the boundary.
@@ -110,7 +110,7 @@ class _LTXForwardConfig(TrainPipelineConfig):
         if "context" not in cond:
             raise ValueError("LTX train requires denoising_env.pos_cond_kwargs.encoder_hidden_states")
         if "positions" not in cond:
-            from miles.backends.fsdp_utils.models.ltx.positions import prepare_video_positions
+            from miles.backends.fsdp_utils.models.native.ltx.positions import prepare_video_positions
 
             batch_size, num_tokens, _ = latents.shape
             cond["positions"] = prepare_video_positions(
@@ -139,7 +139,7 @@ class _LTXForwardConfig(TrainPipelineConfig):
         )
         audio_modality = None
         if "audio" in latents_input:
-            from miles.backends.fsdp_utils.models.ltx.positions import prepare_audio_positions
+            from miles.backends.fsdp_utils.models.native.ltx.positions import prepare_audio_positions
 
             audio_latents = latents_input["audio"]
             audio_positions = prepare_audio_positions(
