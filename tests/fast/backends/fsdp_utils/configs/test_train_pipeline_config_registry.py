@@ -7,7 +7,7 @@
 
 What each test pins:
   family resolution   HF ids and local paths match case-insensitively, the longest pattern wins; unknown refs
-                      fail; the env var wins
+                      fail; the env var wins; an LTX name is the video-only family, never ltx_av
   compute_noise_pred  no CFG is one pos pass; joint-batch CFG equals two-pass CFG
   timestep input      each family reproduces the arithmetic its sglang-d DiT runs
   sigma input         sd3 / wan2_2 scale by num_train_timesteps = 1000; qwen_image / qwen_image21 / krea2 pass
@@ -43,10 +43,25 @@ class TestFamilyResolution:
             ("Wan-AI/Wan2.2-T2V-A14B", "wan2_2"),
             ("/data/ckpts/SD3.5-Medium-Finetune", "sd3"),
             ("krea/Krea-2-Raw", "krea2"),
+            ("Lightricks/LTX-2.3", "ltx"),
+            # ltx_av trains the same checkpoint and has no name pattern: a name never picks the joint model.
+            ("/data/ckpts/ltx_av-finetune", "ltx"),
         ],
     )
     def test_known_patterns(self, ref, family):
         assert resolve_diffusion_model_family(ref) == family
+
+    def test_the_two_ltx_families_are_registered_under_their_own_keys(self):
+        from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXTrainPipelineConfig
+        from miles.backends.fsdp_utils.configs.train_pipeline_config import get_train_pipeline_config_cls
+
+        assert get_train_pipeline_config_cls("ltx") is LTXTrainPipelineConfig
+        assert get_train_pipeline_config_cls("ltx_av") is LTXAVTrainPipelineConfig
+        assert (LTXTrainPipelineConfig.model_family, LTXAVTrainPipelineConfig.model_family) == ("ltx", "ltx_av")
+        assert (LTXTrainPipelineConfig.forward_extra_streams, LTXAVTrainPipelineConfig.forward_extra_streams) == (
+            (),
+            ("audio",),
+        )
 
     def test_unknown_ref_raises(self):
         with pytest.raises(ValueError, match="Cannot resolve"):

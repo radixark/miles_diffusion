@@ -3,6 +3,8 @@
     the index's files, or the single file                 --> every rank on meta --> dcp.load of its own shards
     a variant file beside them, a tensor the model lacks  --> not read
     listed file missing / LoRA                            --> rank 0 loads and broadcasts, decided before building
+    a module read from another checkpoint component       --> both backend calls take the component, on either path;
+                                                              the model is keyed by the module
     files only some ranks see, files that lack a tensor   --> ValueError on every rank (never a silent fallback)
     or hold another shape, a buffer outside the state
     dict left on meta
@@ -59,8 +61,8 @@ def saved_weight(component):
     return torch.arange(12, dtype=torch.bfloat16).reshape(4, 3) + (100 if component == "transformer_2" else 0)
 
 
-def save_checkpoint(path, *, name="block.proj.weight", shape=(4, 3), sharded=True, extra=()):
-    for component in make_model_loader_args().update_weight_target_modules:
+def save_checkpoint(path, *, name="block.proj.weight", shape=(4, 3), sharded=True, extra=(), components=None):
+    for component in components or make_model_loader_args().update_weight_target_modules:
         folder = path / component
         folder.mkdir(parents=True)
         tensors = {
@@ -77,7 +79,16 @@ def save_checkpoint(path, *, name="block.proj.weight", shape=(4, 3), sharded=Tru
         )
 
 
-def load(monkeypatch, path, *, holds=lambda condition, **_: condition, backend_cls=None, use_lora=False, **kwargs):
+def load(
+    monkeypatch,
+    path,
+    *,
+    holds=lambda condition, **_: condition,
+    backend_cls=None,
+    use_lora=False,
+    hf_checkpoint_components=None,
+    **kwargs,
+):
     broadcasts = []
     monkeypatch.setattr(model_loader.checkpoint, "holds_on_every_rank", holds)
     monkeypatch.setattr(model_loader.checkpoint, "sync_model_dtypes", lambda model: None)
@@ -91,6 +102,9 @@ def load(monkeypatch, path, *, holds=lambda condition, **_: condition, backend_c
         parallel = SimpleNamespace(get_mesh=lambda name: mesh, get_optional_mesh=lambda name: None)
         args, backend = make_model_loader_args(), (backend_cls or FileBackend)()
         args.use_lora = use_lora
+        if hf_checkpoint_components is not None:
+            args.update_weight_target_modules = list(hf_checkpoint_components)
+            args.hf_checkpoint_components = hf_checkpoint_components
         models = model_loader.load_fsdp_models(
             args, backend, TinyPipelineConfig(), parallel, checkpoint_path=str(path), **kwargs
         )
@@ -133,6 +147,30 @@ def test_every_rank_reads_its_shards_from_the_files(tmp_path, monkeypatch, save)
             model(torch.ones(2, 3)), (torch.ones(2, 3) @ saved_weight(component).float().T).tanh()
         )
         assert model.forward_count.item() == 1
+
+
+@pytest.mark.parametrize("lora_adapter_paths", [None, ["adapter"]], ids=["every rank reads", "rank 0 broadcasts"])
+def test_a_module_is_read_from_the_checkpoint_component_named_for_it(tmp_path, monkeypatch, lora_adapter_paths):
+    """A module name passed to either backend call reads another component, or none and falls back to rank 0."""
+    # The checkpoint has no transformer folder.
+    save_checkpoint(tmp_path, components=["transformer_ref"])
+    monkeypatch.setattr(model_loader, "load_lora_adapter", lambda model, path, *, trainable: model)
+    backend = FileBackend()
+    models, materialize_requests, broadcasts = load(
+        monkeypatch,
+        tmp_path,
+        backend_cls=lambda: backend,
+        hf_checkpoint_components={"transformer": "transformer_ref"},
+        lora_adapter_paths=lora_adapter_paths,
+    )
+    assert list(models) == ["transformer"]
+    assert backend.component_load_requests == [("transformer_ref", "actor")]
+    if lora_adapter_paths is None:
+        assert materialize_requests == [False] and broadcasts == []
+        weight = models["transformer"].block.proj.weight.to_local()
+        assert torch.equal(weight, saved_weight("transformer_ref").float())
+    else:
+        assert materialize_requests == [True] and len(broadcasts) == 1
 
 
 def remove_a_listed_file(path):

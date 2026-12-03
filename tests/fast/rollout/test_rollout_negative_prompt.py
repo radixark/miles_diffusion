@@ -33,7 +33,7 @@ def _args(**overrides):
         diffusion_log_prob_no_const={"visual": False},
         diffusion_debug_mode=False,
         rollout_video_dtype="keep",
-        rollout_extra_streams=[],
+        forward_extra_streams=[],
         rollout_extra_stream_sde_args={},
         train_pipeline_config_path=None,
         use_output_store=False,
@@ -44,10 +44,10 @@ def _args(**overrides):
     return Namespace(**values)
 
 
-def test_extra_streams_are_requested_only_for_training_rollouts_that_name_them():
+def test_the_forwards_extra_streams_are_requested_for_training_rollouts_only():
     """The engine rejects the field on an eval request, and an unasked-for key would change every existing request."""
     assert "rollout_extra_streams" not in build_rollout_sampling_params(_args())
-    asked = _args(rollout_extra_streams=["audio"])
+    asked = _args(forward_extra_streams=["audio"])
     assert build_rollout_sampling_params(asked)["rollout_extra_streams"] == ["audio"]
     assert "rollout_extra_streams" not in build_rollout_sampling_params(asked, evaluation=True)
 
@@ -59,7 +59,7 @@ def test_the_primary_streams_settings_are_the_top_level_and_others_are_overrides
     args = _args(
         diffusion_sde_type={"visual": "cps", "audio": "ode"},
         diffusion_log_prob_no_const={"visual": True, "audio": True},
-        rollout_extra_streams=["audio"],
+        forward_extra_streams=["audio"],
         rollout_extra_stream_sde_args=overrides,
     )
 
@@ -72,7 +72,7 @@ def test_the_primary_streams_settings_are_the_top_level_and_others_are_overrides
     )
     assert params["rollout_extra_stream_sde_args"] == overrides
     assert "rollout_extra_stream_sde_args" not in build_rollout_sampling_params(args, evaluation=True)
-    assert "rollout_extra_stream_sde_args" not in build_rollout_sampling_params(_args(rollout_extra_streams=["audio"]))
+    assert "rollout_extra_stream_sde_args" not in build_rollout_sampling_params(_args(forward_extra_streams=["audio"]))
 
 
 def test_unset_negative_prompt_is_omitted():

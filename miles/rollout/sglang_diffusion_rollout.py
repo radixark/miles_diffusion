@@ -68,8 +68,8 @@ def build_rollout_sampling_params(
                 "rollout_return_dit_trajectory": True,
             }
         )
-        if args.rollout_extra_streams:
-            sampling_params["rollout_extra_streams"] = args.rollout_extra_streams
+        if args.forward_extra_streams:
+            sampling_params["rollout_extra_streams"] = args.forward_extra_streams
         if args.rollout_extra_stream_sde_args:
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
         if args.use_output_store:
@@ -124,6 +124,9 @@ class GenerateState(metaclass=SingletonMeta):
         self.sampling_params = build_rollout_sampling_params(args)
         self.step_strategy_fn = (
             load_function(args.diffusion_step_strategy_path) if args.diffusion_step_strategy_path else None
+        )
+        self.train_pipeline_config_cls = (
+            load_function(args.train_pipeline_config_path) if args.train_pipeline_config_path else None
         )
         self.dp_counts = [0] * args.sglang_dp_size
         self.dp_rank = 0
@@ -184,11 +187,12 @@ def check_extra_stream_sde_args(args: Namespace, samples: list[Sample]) -> None:
     """Reject a response whose extra stream was not rolled out with the settings the request gave it.
 
     An engine without per-stream settings ignores the request field and echoes nothing; Flow-GRPO would score the
-    stream with settings the engine never used.
+    stream with settings the engine never used. Only this module's generate function runs the check: a custom one,
+    like a replayed dump, does not.
     """
     for sample in samples:
         for stream_name, sde_args in args.rollout_extra_stream_sde_args.items():
-            # A stream the engine did not roll out at all is the converter's error to report.
+            # A stream the engine did not roll out at all is the Flow-GRPO converter's error to report.
             if stream_name not in sample.extra_streams:
                 continue
             echoed = sample.extra_streams[stream_name].rollout_sde_kernel
@@ -228,6 +232,15 @@ async def generate_microgroup(
         sampling_params["rollout_stop_step_index"] = stop_index
     else:
         sde_indices = None
+
+    if state.train_pipeline_config_cls is not None:
+        sample_params = state.train_pipeline_config_cls.rollout_sample_params(args, microgroup[0])
+        if sample_params:
+            # A new dict: every concurrent request shares the static one.
+            sampling_params["extra_sampling_params"] = {
+                **sampling_params.get("extra_sampling_params", {}),
+                **sample_params,
+            }
 
     payload = build_rollout_generate_payload(
         sampling_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup)
