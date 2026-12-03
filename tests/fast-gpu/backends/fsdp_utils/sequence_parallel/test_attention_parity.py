@@ -53,11 +53,23 @@ def test_usp_forward_backward_matches_full_sequence_sdpa(ulysses_degree, ring_ba
     _run_worker(ulysses_degree, ring_backend=ring_backend)
 
 
-@pytest.mark.parametrize("ulysses_degree", [4, 2, 1], ids=["sp4-u4r1", "sp4-u2r2", "sp4-u1r4"])
 @pytest.mark.parametrize(
-    "extra",
-    [["--sequence-length", "131"], ["--gather-key-value"]],
-    ids=["length-131", "gathered-key-value"],
+    ("ulysses_degree", "extra"),
+    [
+        (4, ["--sequence-length", "131"]),
+        (2, ["--sequence-length", "131"]),
+        (1, ["--sequence-length", "131"]),
+        # only a ring stage has keys and values to gather
+        (2, ["--gather-key-value"]),
+        (1, ["--gather-key-value"]),
+    ],
+    ids=[
+        "length-131-sp4-u4r1",
+        "length-131-sp4-u2r2",
+        "length-131-sp4-u1r4",
+        "gathered-key-value-sp4-u2r2",
+        "gathered-key-value-sp4-u1r4",
+    ],
 )
 def test_usp_matches_full_sequence_sdpa_on_uneven_shards_and_gathered_keys(ulysses_degree, extra):
     """131 rows over four ranks are shards of 33, 33, 33 and 32; the ring stage then gathers keys and values."""
