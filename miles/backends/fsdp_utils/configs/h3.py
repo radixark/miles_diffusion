@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 
 import torch
@@ -82,6 +83,22 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                 f"--sglang-model-variant {variant} and no --sglang-model-subfolder, got "
                 f"{args.sglang_model_variant} and {args.sglang_model_subfolder}"
             )
+        # A render has no critic.
+        if args.loss_type == "dmd2" and not args.debug_rollout_only:
+            if args.diffusion_flow_shift is None:
+                raise ValueError(
+                    "H3 DMD2 needs --diffusion-flow-shift: the critic's two shifts are checked against the rollout's"
+                )
+            # The teacher is scored where the rollout pairs the two clocks: one step index through both shifts.
+            if not math.isclose(
+                args.fsdp_flow_shift["visual"] * args.diffusion_audio_flow_shift,
+                args.fsdp_flow_shift["audio"] * args.diffusion_flow_shift,
+            ):
+                raise ValueError(
+                    f"H3 DMD2 needs --fsdp-flow-shift visual : audio = {args.fsdp_flow_shift['visual']} : "
+                    f"{args.fsdp_flow_shift['audio']} to equal --diffusion-flow-shift : "
+                    f"--diffusion-audio-flow-shift = {args.diffusion_flow_shift} : {args.diffusion_audio_flow_shift}"
+                )
 
     @classmethod
     def apply_rollout_sampling_params(

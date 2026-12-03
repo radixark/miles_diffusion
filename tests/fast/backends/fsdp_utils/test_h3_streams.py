@@ -46,6 +46,8 @@ What each test pins:
                       time them against that batch's own two clocks
   ref2va validation   micro-batch-size 1 and an audio --fsdp-flow-shift (every H3 SFT) are required; the rollout
                       side is in tests/fast/rollout/test_h3_ref2va_rollout.py
+  DMD2 critic shifts  the two --fsdp-flow-shift values pair the clocks as the rollout's two shifts do; a missing
+                      --diffusion-flow-shift is an error of its own
   tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
   mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
@@ -511,6 +513,37 @@ def _sft_args(**overrides):
 def test_ref2va_validation_rejects_incompatible_training_settings(overrides, message):
     with pytest.raises(ValueError, match=message):
         H3TrainPipelineConfig.validate_args(_sft_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("critic_shifts", "rollout_shift", "message"),
+    [
+        ({"visual": 5.0, "audio": 1.25}, 12.0, None),
+        ({"visual": 5.0, "audio": 3.0}, 12.0, "to equal --diffusion-flow-shift : --diffusion-audio-flow-shift"),
+        # The trainer does not know the engine's own video shift.
+        ({"visual": 5.0, "audio": 1.25}, None, "H3 DMD2 needs --diffusion-flow-shift:"),
+    ],
+)
+def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shifts, rollout_shift, message):
+    """The teacher is scored at one grid index read through both shifts; off the rollout's pairing it never ran."""
+    args = Namespace(
+        loss_type="dmd2",
+        diffusion_task="t2va",
+        hf_checkpoint_components={"transformer": "transformer"},
+        micro_batch_size=1,
+        fsdp_flow_shift=critic_shifts,
+        diffusion_flow_shift=rollout_shift,
+        diffusion_audio_flow_shift=3.0,
+        debug_rollout_only=False,
+        custom_generate_function_path=None,
+        sglang_model_variant=None,
+        sglang_model_subfolder=None,
+    )
+    if message is None:
+        H3TrainPipelineConfig.validate_args(args)
+    else:
+        with pytest.raises(ValueError, match=message):
+            H3TrainPipelineConfig.validate_args(args)
 
 
 def _tiny_diffusers_h3(forward_dtype):

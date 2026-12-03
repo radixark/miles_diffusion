@@ -5,8 +5,8 @@ the launch node. Each recipe runs here with its launcher stubbed out, and the tr
 and validated as train_diffusion.py does.
 
     MiniMax H3 Flow-GRPO              video trained; audio rolled out as ode and fed
-    MiniMax H3 DMD2 and its --reference renders   the same streams; DMD2 distills the video and noises its critic's
-                                      audio at the shift that pairs the two clocks as the rollout does
+    MiniMax H3 DMD2                   both streams distilled, the critic's two shifts paired as the rollout's are
+    its --reference renders           train nothing; the audio is rolled out as ode next to the video
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
@@ -57,7 +57,7 @@ def test_h3_flow_grpo_trains_the_video_and_rolls_audio_out_as_ode(monkeypatch):
 def test_h3_dmd2_and_its_reference_renders_parse(monkeypatch, reference):
     args = _trainer_args(monkeypatch, "run_diffusion_dmd2_h3_t2va_16gpu_multinode", reference=reference)
     assert args.forward_extra_streams == ["audio"]
-    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.fsdp_supervised_streams == (["visual"] if reference else ["visual", "audio"])
     assert args.diffusion_sde_type["audio"] == "ode"
 
 
