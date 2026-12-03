@@ -9,8 +9,8 @@ Onboarding a model family:
   attention backends on the flash-attn packages installed in the image.
 
 - **Native modeling** (the model's own code, the official library's or ours,
-  whatever layout its checkpoint has): add a package ``models/<family>/`` with
-  at least:
+  whatever layout its checkpoint has): add a package ``models/native/<family>/``
+  with at least:
 
   - ``loading.py`` — checkpoint resolution/materialization and ``load_component``
   - ``modeling.py`` — ``enable_gradient_checkpointing``,
@@ -23,11 +23,11 @@ Onboarding a model family:
   Point ``configs/<family>.py`` at::
 
       model_backend_path = "...model_backend.MilesModelBackend"
-      model_package = "...models.<family>"
+      model_package = "...models.native.<family>"
 
   Model-specific forward semantics live on the family config
   (``compute_noise_pred`` override), not in the trainer.
 
-  See ``models/ltx/`` (wraps the official library) and ``models/h3/`` (carries
-  the DiT itself).
+  See ``models/native/ltx/`` (wraps the official library) and
+  ``models/native/h3/`` (carries the DiT itself).
 """

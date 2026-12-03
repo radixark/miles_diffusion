@@ -11,7 +11,7 @@ SDE kernel, and, like MiniMax H3, it is trained **unguided**.
 
 **Key highlights for RL training:**
 
-- **Native model package, not diffusers.** `miles/backends/fsdp_utils/models/ltx/` supplies
+- **Native model package, not diffusers.** `miles/backends/fsdp_utils/models/native/ltx/` supplies
   loading, modeling, attention, and the FSDP plan directly against `ltx_core`; FSDP wraps
   `BasicAVTransformerBlock`. Requires `ltx-core` (pinned in `requirements.txt`, baked into the
   Docker image).

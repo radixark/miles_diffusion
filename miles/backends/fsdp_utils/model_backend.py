@@ -10,7 +10,7 @@ concrete modeling rather than of the training loop:
   - ``sequence_parallel_plan`` / ``install_sequence_parallel_attention``:
     the model's SP declaration and attention integration
 
-``MilesModelBackend`` loads native model packages (``models/<family>/``); set
+``MilesModelBackend`` loads native model packages (``models/native/<family>/``); set
 ``TrainPipelineConfig.model_package`` to the package import path.
 ``DiffusersModelBackend`` adapts the diffusers protocol for HF checkpoints.
 """
@@ -119,7 +119,7 @@ class BaseModelBackend(abc.ABC):
 
 
 class MilesModelBackend(BaseModelBackend):
-    """Load native model families via the standardized ``models/<family>/`` package."""
+    """Load native model families via the standardized ``models/native/<family>/`` package."""
 
     def __init__(self, train_pipeline_config):
         super().__init__(train_pipeline_config)
@@ -128,7 +128,7 @@ class MilesModelBackend(BaseModelBackend):
             raise ValueError(
                 f"{type(train_pipeline_config).__name__} uses MilesModelBackend but "
                 f"declares no model_package; set model_package to e.g. "
-                f"'miles.backends.fsdp_utils.models.<family>'"
+                f"'miles.backends.fsdp_utils.models.native.<family>'"
             )
         from .models.package import load_model_package
 
