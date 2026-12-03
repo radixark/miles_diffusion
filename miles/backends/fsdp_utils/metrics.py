@@ -39,6 +39,7 @@ SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "dmd2_x0_mean": MetricReduce.MEAN,
     "dmd2_x0_std": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
@@ -53,6 +54,7 @@ STEP_SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
 }
 
@@ -67,6 +69,7 @@ STREAM_SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "dmd2_x0_mean": MetricReduce.MEAN,
     "dmd2_x0_std": MetricReduce.MEAN,
 }

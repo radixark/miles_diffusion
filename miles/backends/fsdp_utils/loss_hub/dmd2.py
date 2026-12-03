@@ -317,11 +317,13 @@ def dmd2_loss_formula(
 ) -> torch.Tensor:
     """Distribution matching, per distilled stream: x0's gradient is ``g / numel``, ``g = (x0_fake - x0_real) /
     mean|x0 - x0_real|`` over that stream's own elements. A pair's loss sums its streams, so a stream's weight does
-    not depend on its size.
+    not depend on its size. Under --dmd2-pdmd each stream's ``g`` first loses its component along ``x0_fake`` minus
+    the rollout's x0, the sample the critic was scored on.
     """
     scores = ctx.external_data["critic"]
     supervised_streams = ctx.args.fsdp_supervised_streams
     x0_by_stream = _x0_from_velocity(prepared, new_pred)
+    rollout_x0_by_stream = stack_train_pair_field(batch, "x0", ctx.device)
     loss_sum = 0.0
     for stream_name in supervised_streams:
         x0 = x0_by_stream[stream_name]
@@ -330,6 +332,18 @@ def dmd2_loss_formula(
         reduce_dims = tuple(range(1, x0.ndim))
         with torch.no_grad():
             grad = torch.nan_to_num((x0_fake - x0_real) / (x0 - x0_real).abs().mean(dim=reduce_dims, keepdim=True))
+            kept_norm_ratio = None
+            if ctx.args.dmd2_pdmd:
+                # The critic's x0 minus the sample it was scored on estimates the critic's own error.
+                residual = x0_fake - rollout_x0_by_stream[stream_name]
+                coefficient = (grad * residual).sum(dim=reduce_dims, keepdim=True) / residual.square().sum(
+                    dim=reduce_dims, keepdim=True
+                )
+                # 0 / 0: a zero residual projects nothing out, and a zero update keeps all of itself.
+                projected = grad - torch.nan_to_num(coefficient) * residual
+                grad_norm = grad.flatten(1).norm(dim=1)
+                kept_norm_ratio = torch.where(grad_norm > 0, projected.flatten(1).norm(dim=1) / grad_norm, 1.0)
+                grad = projected
         stream_loss = 0.5 * (x0 - (x0 - grad).detach()).square().mean(dim=reduce_dims)
         loss_sum = loss_sum + stream_loss.sum()
         _record_distillation_health(
@@ -340,11 +354,12 @@ def dmd2_loss_formula(
             x0=x0,
             x0_real=x0_real,
             x0_fake=x0_fake,
+            kept_norm_ratio=kept_norm_ratio,
             stream=stream_name if len(supervised_streams) > 1 else None,
         )
     with torch.no_grad():
         metrics.emit_mean("loss", total=loss_sum, count=len(batch))
-    _record_rollout_parity(metrics, batch, x0_by_stream, stack_train_pair_field(batch, "x0", ctx.device))
+    _record_rollout_parity(metrics, batch, x0_by_stream, rollout_x0_by_stream)
     return loss_sum
 
 
@@ -358,6 +373,7 @@ def _record_distillation_health(
     x0: torch.Tensor,
     x0_real: torch.Tensor,
     x0_fake: torch.Tensor,
+    kept_norm_ratio: torch.Tensor | None,
     stream: str | None,
 ) -> None:
     """One distilled stream's health keys, overall and per stop step; ``stream`` also logs each as ``<key>_<stream>``.
@@ -376,6 +392,8 @@ def _record_distillation_health(
         "dmd2_x0_mean": x0.flatten(1).mean(dim=1),
         "dmd2_x0_std": x0.flatten(1).std(dim=1),
     }
+    if kept_norm_ratio is not None:
+        per_pair["dmd2_grad_kept_norm_ratio"] = kept_norm_ratio
     for key, values in per_pair.items():
         metrics.emit_mean(key, total=values.sum(), count=bsz)
         if stream is not None:

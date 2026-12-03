@@ -1189,6 +1189,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "before the critic trains on them, which costs a critic forward per scored sample.",
             )
             parser.add_argument(
+                "--dmd2-pdmd",
+                action="store_true",
+                help="PDMD (arXiv:2609.35768): per sample and distilled stream, the DMD2 student update loses its "
+                "component along the critic's x0 minus the student's sample, an estimate of the critic's own error. "
+                "Logs the share of the update norm that is kept as train/dmd2_grad_kept_norm_ratio.",
+            )
+            parser.add_argument(
                 "--critic-load",
                 type=str,
                 default=None,
@@ -2271,6 +2278,8 @@ def validate_dmd2_args(args) -> None:
     if args.loss_type != "dmd2":
         if args.critic_load is not None or args.critic_lr is not None:
             raise ValueError("--critic-load and --critic-lr configure the critic group of --loss-type dmd2")
+        if args.dmd2_pdmd:
+            raise ValueError("--dmd2-pdmd projects the student update of --loss-type dmd2")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
