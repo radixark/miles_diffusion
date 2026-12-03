@@ -30,7 +30,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2va", "ref2va")
     hf_ckpt_name_patterns = ("minimax-h3", "minimax_h3", "/h3")
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
-    model_package = "miles.backends.fsdp_utils.models.h3"
+    model_package = "miles.backends.fsdp_utils.models.native.h3"
     supports_cfg_training = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
