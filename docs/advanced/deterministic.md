@@ -46,28 +46,21 @@ classified explicitly:
 | `--fsdp-attention-backend`             | How determinism is obtained                                                                     |
 | -------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | unset, `*native*`, `*math*` (SDPA)     | torch's global flag covers it. `math` backends are deterministic by construction.               |
-| `*flash*` (flash-attn, FA3)            | torch's flag cannot reach it — miles patches `deterministic=True` onto the kernel entry points. |
-| `sage`, `xformers`, `flex`, `aiter`, … | No hook exists. **Rejected.**                                                                   |
+| `_flash_3`, `_flash_4` (installed)     | miles passes `deterministic=True` to the installed package's `flash_attn_func`.                 |
 
 
-The check runs **driver-side, before any actor launches** (`validate_attention_args`), so a
-misconfiguration fails in seconds instead of after a multi-node startup.
+Any other backend is **rejected**. The check runs **driver-side, before any actor launches**
+(`validate_attention_args`), so a misconfiguration fails in seconds instead of after a multi-node startup.
 
-A flash backend is also rejected when no diffusers flash entry point exposes a `deterministic` parameter (driver-side,
-same check). Native model packages (LTX) additionally check their own kernel at actor init and fail with a message
-listing which kernels were patched.
+`_flash_3` / `_flash_4` are also rejected when the installed package's `flash_attn_func` has no `deterministic`
+parameter (driver-side, same check). Native model packages (LTX) additionally check their own kernel at actor init
+and fail with a message listing which kernels were patched.
 
-### How the flash patch works
+### How the installed flash kernel gets the flag
 
-For diffusers-backed families, miles wraps the dispatch functions diffusers routes flash through:
-
-```
-flash_attn_func         flash_attn_varlen_func
-flash_attn_3_func       flash_attn_3_varlen_func
-```
-
-Each entry point with a `deterministic` parameter is replaced by
-`functools.partial(fn, deterministic=True)`; the rest are skipped.
+For diffusers-backed families, `_flash_3` / `_flash_4` run diffusers' `_flash_3_hub` / `flash_4_hub` backends on the
+flash-attn package installed in the image: the function miles puts in the backend's `kernel_fn` slot calls the
+package's `flash_attn_func` with `deterministic=True`.
 
 ## What it does not cover
 

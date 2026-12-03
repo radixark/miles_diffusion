@@ -145,7 +145,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). Ring degree > 1 needs torch ≥ 2.11 and a ring-capable attention backend. |
-| `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. |
+| `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. On diffusers models `_flash_3` / `_flash_4` run the flash-attn package installed in the image, with a backward; diffusers downloads nothing. |
 | `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
 | `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
 | `--gradient-checkpointing` | flag | off | |
