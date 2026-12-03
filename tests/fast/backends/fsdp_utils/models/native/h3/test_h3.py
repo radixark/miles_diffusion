@@ -3,7 +3,7 @@
     same config    ──► the same state dict, name by name in the same order and shape by shape, at the release's size
     same weights   ──► the same output and the same gradients, bit for bit: fp32 and the checkpoint's mixed precision,
                        fp32 and bf16 inputs, with and without gradient checkpointing, plain and under the H3 LoRA
-                       (on CPU; on CUDA the bf16 modulation gradients differ on purpose: tests/fast-gpu/.../models/h3)
+                       (on CPU; on CUDA the bf16 modulation gradients differ on purpose: tests/fast-gpu/.../native/h3)
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
     the package    ──► FSDP plan over its own block classes, the native attention backend, no SP plan yet

@@ -8,7 +8,7 @@ import sys
 import pytest
 import torch
 
-from miles.backends.fsdp_utils.models.h3 import modeling
+from miles.backends.fsdp_utils.models.native.h3 import modeling
 
 TINY = dict(
     num_attention_heads=2,
