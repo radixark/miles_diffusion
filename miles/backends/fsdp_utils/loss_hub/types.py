@@ -41,9 +41,10 @@ class FlowNoiseSchedule:
 
     @classmethod
     def shifted(cls, shift: float, num_train_timesteps: int) -> FlowNoiseSchedule:
-        """``num_train_timesteps`` evenly spaced sigmas in (0, 1], warped by ``shift * s / (1 + (shift - 1) * s)``."""
+        """``num_train_timesteps`` evenly spaced sigmas in (0, 1], warped by ``(shift * s) / ((1 - s) + shift * s)``."""
         sigmas = torch.linspace(1.0, 1.0 / num_train_timesteps, num_train_timesteps, dtype=torch.float64)
-        sigmas = shift * sigmas / (1.0 + (shift - 1.0) * sigmas)
+        num = shift * sigmas
+        sigmas = num.div_((1.0 - sigmas).add_(num))
         return cls(
             (sigmas * num_train_timesteps).to(torch.float32),
             torch.cat([sigmas, sigmas.new_zeros(1)]).to(torch.float32),

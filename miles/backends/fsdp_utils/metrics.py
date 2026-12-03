@@ -95,6 +95,7 @@ def new_metric_buffer(
     sigma_buckets: int = 0,
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
+    sft_streams: Collection[str] = (),
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
@@ -107,7 +108,8 @@ def new_metric_buffer(
             schema[step_metric_key(key, step_index)] = reduce
     # SFT loss by sigma bucket: velocity-MSE magnitude varies strongly with the
     # corruption level, so only bucketed curves are comparable across steps.
-    for stream_name in ("visual", "audio"):
+    for stream_name in dict.fromkeys(("visual", "audio", *sft_streams)):
+        schema.setdefault(f"loss_{stream_name}", MetricReduce.MEAN)
         for bucket in range(sigma_buckets):
             schema[sigma_bucket_key(stream_name, bucket, sigma_buckets)] = MetricReduce.MEAN
     if len(components) > 1:

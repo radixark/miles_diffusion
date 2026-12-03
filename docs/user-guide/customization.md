@@ -404,6 +404,12 @@ resolves to `qwen_image21`. `--diffusion-task` (e.g. `t2i`) must be one of the
 `tasks` that family's `TrainPipelineConfig` declares. For an unregistered family, pass
 `--train-pipeline-config-path` to a `TrainPipelineConfig` subclass instead.
 
+A custom `TrainPipelineConfig` subclass can also set `sft_beta_alpha_beta = (alpha, beta)`
+(default `None`, discrete uniform over the shifted training grid) to switch `sft_batch`
+timestep draws (including DMD2 critic scoring ranges) to a continuous Beta distribution
+clamped to `[0.001, 0.999]` over the served interval, with finite positive `alpha` and
+`beta` in `(0, 1e6]`.
+
 ### `--model-backend-path`
 
 **Class** for loading components / FSDP. Default comes from the
