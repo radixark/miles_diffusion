@@ -255,11 +255,12 @@ def usp_attention(
     """USP self-attention on [B, S_local, H, D] tensors; returns the same layout.
 
     Ulysses all-to-all temporarily gathers the sequence (sharding heads), ring
-    attention covers the remaining split. Without Ring, ``local_attention_fn`` may
-    route the gathered tensors through the model's configured attention backend;
-    the fallback is plain SDPA. With Ring, ``ring_backend`` picks the local
-    kernel per ``RING_KERNELS``; ``gather_key_value``, or ring members of unequal
-    lengths, replace the rotation by ``_gathered_key_value_attention``.
+    attention covers the remaining split. Without a ring stage, and in a ring
+    stage that gathers keys and values (``gather_key_value``, or ring members of
+    unequal lengths), the attention is one call to ``local_attention_fn``, the
+    model's configured attention backend; the fallback is plain SDPA. A rotating
+    ring stage uses the kernel ``ring_backend`` picks per ``RING_KERNELS``, so a
+    caller with a ring group passes both.
     """
     if ulysses_group is not None:
         local_length = query.shape[1]
