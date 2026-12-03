@@ -7,29 +7,37 @@ MultiRef-Compass, which the launcher downloads at a pinned revision into --data-
 convert_multiref_compass.py on every launch.
 
 Both streams roll out as cps at noise level 0.8 and both are trained: the reward has a video term (PickScore over 8
-frames) and an audio term (CLAP on the soundtrack), summed on raw scores by miles' weighted mixture. Each weight is
-approximately 1 / the mean within-group std of its term at zero LoRA (10 groups of 8 or 4 samples: PickScore 0.0063,
-CLAP 0.037), so both terms move the GRPO advantage by similar amounts. Both rewards read the prompt text cut at 77
-tokens, about the first half of a MultiRef-Compass prompt, and neither sees the references.
+frames) and an audio term (CLAP on the soundtrack), summed on raw scores by miles' weighted mixture. The weights
+keep the ratio of 1 / the mean within-group std of the two terms at zero LoRA, so both terms move the GRPO advantage
+by similar amounts (advantages are divided by the global reward std, so only the ratio matters): PickScore 0.0074,
+CLAP 0.044 at short edge 384 (19 groups of 8), PickScore 0.0063, CLAP 0.037 at short edge 768 (10 groups of 8 or 4
+samples), a ratio of about 5.9 at both. Both rewards read the prompt text cut at 77 tokens, about the first half of
+a MultiRef-Compass prompt, and neither sees the references.
 
-10 inference steps; a window of 2 contiguous SDE steps inside [0, 9): cps has no singularity at step 0. 5 s clips
-at 16:9 (the default short edge 768); H3 drops fps from the request, so --diffusion-fps 24 only sets the playback rate of
-the saved media. train.jsonl is ordered by board, hence --rollout-shuffle. LoRA 64/128, lr 3e-4, weight decay
-1e-4, no KL.
+10 inference steps; a window of 2 contiguous SDE steps inside [0, 9): cps has no singularity at step 0. 5 s clips at
+16:9 on a short edge of 384 (--diffusion-h3-short-edge), with reference images scaled to the canvas area
+(--diffusion-h3-reference-resize-mode match): a three-image sample is estimated at about 10k rows instead of about
+60k at 768 with references at a 2048 short edge, and a rollout of 8 x 8 samples on 8 H200 took 4.4 min (its rollout
+1) instead of 43-49 min at 768 (rollouts 1-8 of a 768 run). MiniMax verifies only 768; sglang-diffusion warns on
+384, and quality at 384 is not covered by any MiniMax measurement. Eval runs at the same canvas. H3 drops fps from
+the request, so --diffusion-fps 24 only sets the playback rate of the saved media. train.jsonl is ordered by board,
+hence --rollout-shuffle. LoRA 64/128, lr 3e-4, weight decay 1e-4, no KL.
 
-Trainer attention runs on the installed FlashAttention-4 (--fsdp-attention-backend _flash_4), deterministic.
-Samples are dealt to the DP ranks round-robin (--train-dp-split-mode stride): a reference-video row costs
-1.5-1.9x a three-image row, and the contiguous split would give whole groups to single ranks, so every optimizer
-step would wait for the ranks holding the expensive group. When the DP size divides n_samples_per_prompt, stride gives
-every rank the same groups in each step. It also changes what a step trains on: each optimizer step holds whole
-groups (here 4 prompts x 8 samples) instead of half of every group (8 prompts x 4 samples).
+Trainer attention runs on the installed FlashAttention-4 (--fsdp-attention-backend _flash_4), deterministic. Samples
+are dealt to the DP ranks round-robin (--train-dp-split-mode stride): a reference-video row costs more than a
+three-image row (1.5-1.9x measured at short edge 768; sglang sizes reference videos from 768 whatever the target, so
+at 384 the reference video is estimated at several times the target rows), and the contiguous split would give whole
+groups to single ranks, so every optimizer step would wait for the ranks holding the expensive group. When the DP
+size divides n_samples_per_prompt, stride gives every rank the same groups in each step. It also changes what a step
+trains on: each optimizer step holds whole groups (here 4 prompts x 8 samples) instead of half of every group (8
+prompts x 4 samples).
 
 --sglang-lora-merge-mode dynamic: merging the LoRA into bf16 engine weights rounds away about half of its update.
 
 --use-output-store: the engines put each training request's latents, conditions and generated output in Mooncake
-(over RDMA) and answer with a reference; the reward actors and the trainer read them there. --rollout-video-dtype uint8
-makes a clip 0.36 GiB instead of 1.43 GiB, so a rollout's 64 clips fit the default 72gb store; PickScore quantizes
-the same way, and CLAP reads the audio.
+(over RDMA) and answer with a reference; the reward actors and the trainer read them there. --rollout-video-dtype
+uint8 makes a clip a quarter of its float size (0.09 GiB at short edge 384; at 768, 64 float clips of 1.43 GiB would
+not fit the default 72gb store); PickScore quantizes the same way, and CLAP reads the audio.
 
 Batch math: rollout_batch_size prompts x n_samples_per_prompt samples per rollout, split into
 num_steps_per_rollout optimizer steps; the GRPO group is n_samples_per_prompt.
@@ -60,7 +68,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     n_samples_per_prompt: int = 8
     num_steps_per_rollout: int = 2
     eval_interval: int = 5
-    # The first eval_size rows of eval.jsonl, four per board: 16 rows at 20 steps take ~20 min on 8 GPUs.
+    # The first eval_size rows of eval.jsonl, four per board: 16 rows at 20 steps take ~7 min on 8 GPUs.
     eval_size: int = 16
     save_interval: int = 5
     data_dir: str = "/root/datasets"
@@ -122,6 +130,8 @@ def execute(args: ScriptArgs, rows_dir: str) -> None:
         "--diffusion-sde-window-range 0,9 "
         "--diffusion-h3-aspect-ratio 16:9 "
         "--diffusion-h3-duration-seconds 5 "
+        "--diffusion-h3-short-edge 384 "
+        "--diffusion-h3-reference-resize-mode match "
         "--diffusion-audio-flow-shift 3.0 "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-fps 24 "

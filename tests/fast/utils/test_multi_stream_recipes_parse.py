@@ -78,6 +78,8 @@ def test_h3_ref2va_flow_grpo_trains_both_streams_on_installed_fa4(monkeypatch):
     assert args.diffusion_sde_type == {"visual": "cps", "audio": "cps"}
     assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
     assert args.fsdp_attention_backend == "_flash_4"
+    assert args.diffusion_h3_short_edge == 384
+    assert args.diffusion_h3_reference_resize_mode == "match"
 
 
 @pytest.mark.parametrize(
