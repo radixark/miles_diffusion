@@ -5,7 +5,8 @@
                        fp32 and bf16 inputs, with and without gradient checkpointing, plain and under the H3 LoRA
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
-    the package    ──► FSDP plan over its own block classes, the native attention backend, no SP plan yet
+    the package    ──► FSDP plan over its own block classes, the native attention backend, an SP plan whose
+                       boundaries are modules of the model (its numerics: tests/fast-gpu/.../models/h3)
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -203,5 +204,9 @@ def test_package_plans_and_attention_backend():
     backend.set_attention_backend(native, "native")
     with pytest.raises(ValueError, match="not supported"):
         backend.set_attention_backend(native, "flash")
-    with pytest.raises(NotImplementedError, match="sequence parallelism"):
-        backend.sequence_parallel_plan(native)
+    # One boundary per block, none of them a wildcard, and every path a module of the model.
+    plan = backend.sequence_parallel_plan(native)
+    assert plan.num_attention_heads == TINY["num_attention_heads"]
+    assert sum(path.startswith("transformer_blocks.") for path in plan.boundaries) == TINY["num_layers"]
+    for path in plan.boundaries:
+        native.get_submodule(path)
