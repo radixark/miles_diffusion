@@ -7,6 +7,7 @@ from argparse import Namespace
 import pytest
 
 from miles.backends.fsdp_utils import arguments as fsdp_args
+from miles.backends.fsdp_utils.models.diffusers import installed_flash_attn
 
 
 def _args(deterministic_mode, fsdp_attention_backend):
@@ -23,20 +24,20 @@ class TestValidateAttentionArgs:
         # torch's global flag covers SDPA/native
         fsdp_args.validate_attention_args(_args(True, backend))
 
-    @pytest.mark.parametrize("backend", ["sage", "xformers", "flex", "aiter"])
+    @pytest.mark.parametrize("backend", ["sage", "xformers", "flex", "aiter", "flash", "_flash_3_hub"])
     def test_custom_kernels_rejected(self, backend):
         # opaque to torch's flag, no hook -> refuse rather than run nondeterministic
         with pytest.raises(ValueError):
             fsdp_args.validate_attention_args(_args(True, backend))
 
-    def test_flash_rejected_when_no_capable_fn(self, monkeypatch):
-        monkeypatch.setattr(fsdp_args, "deterministic_capable_flash_fns", lambda: [])
+    def test_installed_flash_rejected_when_its_flash_attn_func_lacks_deterministic(self, monkeypatch):
+        monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: False)
         with pytest.raises(RuntimeError):
-            fsdp_args.validate_attention_args(_args(True, "flash"))
+            fsdp_args.validate_attention_args(_args(True, "_flash_3"))
 
-    def test_flash_ok_when_capable(self, monkeypatch):
-        monkeypatch.setattr(fsdp_args, "deterministic_capable_flash_fns", lambda: ["flash_attn_func"])
-        fsdp_args.validate_attention_args(_args(True, "_flash_3"))  # no raise
+    def test_installed_flash_ok_when_its_flash_attn_func_takes_deterministic(self, monkeypatch):
+        monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: True)
+        fsdp_args.validate_attention_args(_args(True, "_flash_4"))  # no raise
 
 
 def test_fsdp_args_expose_new_flags():

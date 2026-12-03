@@ -109,10 +109,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    if args.loss_type in ("nft", "dmd2") and supervised is None and len(streams) > 1:
+    if args.loss_type == "nft" and supervised is None and len(streams) > 1:
         raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
-            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
+            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type nft trains the primary one "
+            f"alone: pass --fsdp-supervised-streams {args.primary_stream}"
         )
     if supervised is None:
         if len(streams) > 1:
@@ -127,10 +127,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
         )
-    if args.loss_type in ("nft", "dmd2") and supervised != [args.primary_stream]:
+    if args.loss_type == "nft" and supervised != [args.primary_stream]:
         raise ValueError(
-            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
-            f"{args.primary_stream}, got {supervised}"
+            f"--loss-type nft trains the primary stream alone: --fsdp-supervised-streams {args.primary_stream}, "
+            f"got {supervised}"
         )
     return supervised
 
@@ -263,8 +263,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Flow-matching shift of the SFT training sigma grid per latent stream, e.g. "
-                    '"visual=12,audio=3"; a bare number is the visual shift. RL pairs carry their '
-                    "rollout sigmas instead. "
+                    '"visual=12,audio=3"; a bare number is the visual shift. DMD2 noises its critic on this '
+                    "grid; other RL pairs carry their rollout sigmas instead. "
                     "Distinct from --diffusion-flow-shift, which configures the rollout engine."
                 ),
             )
@@ -274,9 +274,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them. A stream left out is still fed to the DiT, keeping its native joint "
-                    "input, but the main objective skips it. SFT defaults to visual,audio among the streams the pair "
-                    "carries; a rollout loss on a model whose forward reads several streams must name them."
+                    "them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, "
+                    "keeping its native joint input, but the main objective skips it. SFT defaults to visual,audio "
+                    "among the streams the pair carries; a rollout loss on a model whose forward reads several "
+                    "streams must name them."
                 ),
             )
             parser.add_argument(
@@ -1167,7 +1168,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 metavar=("MIN", "MAX"),
                 default=[0.02, 0.98],
                 help="Unshifted sigma range in which DMD2 scores the student's samples: the grid points between MIN "
-                "and MAX, read through the visual --fsdp-flow-shift. Defaults to the reference DMD2's range.",
+                "and MAX, read through each stream's --fsdp-flow-shift. Defaults to the reference DMD2's range.",
             )
             parser.add_argument(
                 "--dmd2-critic-loss-space",
@@ -1186,6 +1187,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "forward, drawn in --dmd2-score-sigma-range, is the critic's score, so only the teacher's forward "
                 "is added. original: tianweiy/DMD2's order, a separate draw and critic forward on those samples "
                 "before the critic trains on them, which costs a critic forward per scored sample.",
+            )
+            parser.add_argument(
+                "--dmd2-pdmd",
+                action="store_true",
+                help="PDMD (arXiv:2609.35768): per sample and distilled stream, the DMD2 student update loses its "
+                "component along the critic's x0 minus the student's sample, an estimate of the critic's own error. "
+                "Logs the share of the update norm that is kept as train/dmd2_grad_kept_norm_ratio.",
             )
             parser.add_argument(
                 "--critic-load",
@@ -2254,10 +2262,24 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
+def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
+    """--fsdp-flow-shift's values, and under DMD2, whose critic noises every stream, a shift for each of them."""
+    shifts = args.fsdp_flow_shift or {}
+    if not all(math.isfinite(shift) and shift > 0 for shift in shifts.values()):
+        raise ValueError(f"--fsdp-flow-shift values must be finite and positive, got {args.fsdp_flow_shift}")
+    if args.loss_type == "dmd2" and not set(streams) <= set(shifts):
+        raise ValueError(
+            f"--loss-type dmd2 noises every stream on the critic's sigma grid: --fsdp-flow-shift takes a shift for "
+            f"each of {list(streams)}, got {args.fsdp_flow_shift}"
+        )
+
+
 def validate_dmd2_args(args) -> None:
     if args.loss_type != "dmd2":
         if args.critic_load is not None or args.critic_lr is not None:
             raise ValueError("--critic-load and --critic-lr configure the critic group of --loss-type dmd2")
+        if args.dmd2_pdmd:
+            raise ValueError("--dmd2-pdmd projects the student update of --loss-type dmd2")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
@@ -2265,8 +2287,6 @@ def validate_dmd2_args(args) -> None:
         raise ValueError(
             f"--loss-type dmd2 requires --dmd2-teacher-guidance-scale >= 1, got {args.dmd2_teacher_guidance_scale}"
         )
-    if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
-        raise ValueError("--loss-type dmd2 requires a visual --fsdp-flow-shift for the critic's sigma grid")
     min_sigma, max_sigma = args.dmd2_score_sigma_range
     if not 0 <= min_sigma < max_sigma <= 1:
         raise ValueError(f"--dmd2-score-sigma-range needs 0 <= MIN < MAX <= 1, got {min_sigma} {max_sigma}")
@@ -2417,6 +2437,7 @@ def miles_validate_args(args):
     validate_kl_beta_forms(args)
     args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
     validate_score_centering_args(args)
+    validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
     if args.use_lora and args.lora_target_modules is None:
         args.lora_target_modules = list(cfg_cls.lora_target_modules)
@@ -2483,8 +2504,6 @@ def miles_validate_args(args):
         if "visual" not in args.fsdp_supervised_streams:
             # The visual sigma picks the DiT component and the sigma-bucket metrics.
             raise ValueError("--fsdp-supervised-streams must include visual")
-        if not all(math.isfinite(shift) and shift > 0 for shift in args.fsdp_flow_shift.values()):
-            raise ValueError(f"--fsdp-flow-shift values must be finite and positive, got {args.fsdp_flow_shift}")
         if args.n_samples_per_prompt != 1:
             raise ValueError("--loss-type sft_loss requires --n-samples-per-prompt 1")
         if args.eval_interval is not None:

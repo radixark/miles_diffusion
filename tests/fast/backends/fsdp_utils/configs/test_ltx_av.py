@@ -420,8 +420,8 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
-    # NFT and DMD2 feed the forward the video alone: the video-only model against an engine whose cross-attention is
-    # on. The other family takes every loss.
+    # NFT feeds the forward the video alone: the video-only model against an engine whose cross-attention is on.
+    # Audio-video DMD2 and SFT are not validated. The other family takes every loss.
     @pytest.mark.parametrize(
         ("loss_type", "accepted"),
         [("policy_loss", True), ("custom_loss", True), ("nft", False), ("dmd2", False), ("sft_loss", False)],
