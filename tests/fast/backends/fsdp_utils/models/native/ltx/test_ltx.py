@@ -13,11 +13,11 @@ import pytest
 import torch
 
 from miles.backends.fsdp_utils.model_backend import MilesModelBackend
-from miles.backends.fsdp_utils.models.ltx.positions import prepare_video_positions
+from miles.backends.fsdp_utils.models.native.ltx.positions import prepare_video_positions
 
 
 class _LTXConfig:
-    model_package = "miles.backends.fsdp_utils.models.ltx"
+    model_package = "miles.backends.fsdp_utils.models.native.ltx"
 
 
 class TestLTXPackage:
