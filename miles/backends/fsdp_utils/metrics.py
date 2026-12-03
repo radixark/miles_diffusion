@@ -39,6 +39,7 @@ SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "dmd2_x0_mean": MetricReduce.MEAN,
     "dmd2_x0_std": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
@@ -53,7 +54,24 @@ STEP_SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
+}
+
+
+# Also logged per latent stream, as <key>_<stream>, by a run over several streams.
+STREAM_SCHEMA = {
+    "loss": MetricReduce.MEAN,
+    "kl_loss": MetricReduce.MEAN,
+    "log_prob_mean_abs_diff": MetricReduce.MEAN,
+    "model_output_mean_abs_diff": MetricReduce.MEAN,
+    "x0_mean_abs_diff": MetricReduce.MEAN,
+    "dmd2_grad_abs_mean": MetricReduce.MEAN,
+    "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
+    "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
+    "dmd2_x0_mean": MetricReduce.MEAN,
+    "dmd2_x0_std": MetricReduce.MEAN,
 }
 
 
@@ -80,8 +98,8 @@ def new_metric_buffer(
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
-    A run with several DiT ``components``, or with several rollout ``streams``, also logs each one's own
-    train-vs-rollout diffs; several streams also log each one's own KL.
+    A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
+    rollout ``streams`` also logs each one's own STREAM_SCHEMA keys.
     """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
@@ -92,12 +110,14 @@ def new_metric_buffer(
     for stream_name in ("visual", "audio"):
         for bucket in range(sigma_buckets):
             schema[sigma_bucket_key(stream_name, bucket, sigma_buckets)] = MetricReduce.MEAN
-    for suffix in (*(components if len(components) > 1 else ()), *(streams if len(streams) > 1 else ())):
-        schema[f"log_prob_mean_abs_diff_{suffix}"] = MetricReduce.MEAN
-        schema[f"model_output_mean_abs_diff_{suffix}"] = MetricReduce.MEAN
+    if len(components) > 1:
+        for component in components:
+            schema[f"log_prob_mean_abs_diff_{component}"] = MetricReduce.MEAN
+            schema[f"model_output_mean_abs_diff_{component}"] = MetricReduce.MEAN
     if len(streams) > 1:
         for stream_name in streams:
-            schema[f"kl_loss_{stream_name}"] = MetricReduce.MEAN
+            for key, reduce in STREAM_SCHEMA.items():
+                schema[f"{key}_{stream_name}"] = reduce
     return MetricBuffer(group=group, device=device, schema=schema)
 
 

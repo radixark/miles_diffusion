@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 
 import torch
@@ -65,10 +66,10 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             )
         if args.loss_type == "sft_loss":
             return
-        # DMD2 and NFT feed the visual stream alone; a Ref2VA pair's reference audio rows take the audio time.
-        if ref2va and args.loss_type != "policy_loss" and not args.debug_rollout_only:
+        # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
+        if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
             raise ValueError(
-                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO), or render with "
+                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO) or dmd2, or render with "
                 "--debug-rollout-only"
             )
         if ref2va and args.custom_generate_function_path is not None:
@@ -84,6 +85,22 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                 f"--sglang-model-variant {variant} and no --sglang-model-subfolder, got "
                 f"{args.sglang_model_variant} and {args.sglang_model_subfolder}"
             )
+        # A render has no critic.
+        if args.loss_type == "dmd2" and not args.debug_rollout_only:
+            if args.diffusion_flow_shift is None:
+                raise ValueError(
+                    "H3 DMD2 needs --diffusion-flow-shift: the critic's two shifts are checked against the rollout's"
+                )
+            # The teacher is scored where the rollout pairs the two clocks: one step index through both shifts.
+            if not math.isclose(
+                args.fsdp_flow_shift["visual"] * args.diffusion_audio_flow_shift,
+                args.fsdp_flow_shift["audio"] * args.diffusion_flow_shift,
+            ):
+                raise ValueError(
+                    f"H3 DMD2 needs --fsdp-flow-shift visual : audio = {args.fsdp_flow_shift['visual']} : "
+                    f"{args.fsdp_flow_shift['audio']} to equal --diffusion-flow-shift : "
+                    f"--diffusion-audio-flow-shift = {args.diffusion_flow_shift} : {args.diffusion_audio_flow_shift}"
+                )
 
     @classmethod
     def apply_rollout_sampling_params(
@@ -197,8 +214,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        SFT and Flow-GRPO feed both streams. DMD2 and NFT feed the visual stream alone, so their audio rows stay
-        zero at the video time.
+        SFT, Flow-GRPO and DMD2 feed both streams. NFT feeds the visual stream alone, so its audio rows stay zero
+        at the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond
