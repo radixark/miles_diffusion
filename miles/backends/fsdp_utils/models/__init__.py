@@ -5,6 +5,8 @@ Onboarding a model family:
 - **Diffusers checkpoint** (has ``model_index.json``):
   ``DiffusersModelBackend`` loads it; add
   ``models/diffusers/<family>/parallel_plan.py`` for its FSDP precision plan.
+  ``models/diffusers/installed_flash_attn.py`` is not a family: it runs diffusers' hub flash
+  attention backends on the flash-attn packages installed in the image.
 
 - **Native modeling** (the model's own code, the official library's or ours,
   whatever layout its checkpoint has): add a package ``models/<family>/`` with
