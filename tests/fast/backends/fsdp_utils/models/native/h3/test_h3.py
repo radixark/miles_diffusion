@@ -22,7 +22,7 @@ from peft import LoraConfig, get_peft_model
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.model_backend import MilesModelBackend
 from miles.backends.fsdp_utils.model_loader import model_init_context
-from miles.backends.fsdp_utils.models.h3 import modeling, parallel_plan
+from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
 
 diffusers_h3 = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
 
@@ -50,7 +50,7 @@ TINY = dict(
 
 
 class _H3Config:
-    model_package = "miles.backends.fsdp_utils.models.h3"
+    model_package = "miles.backends.fsdp_utils.models.native.h3"
 
 
 def _is_fp32(name):

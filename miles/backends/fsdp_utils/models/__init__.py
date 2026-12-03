@@ -28,6 +28,6 @@ Onboarding a model family:
   Model-specific forward semantics live on the family config
   (``compute_noise_pred`` override), not in the trainer.
 
-  See ``models/native/ltx/`` (wraps the official library) and ``models/h3/``
-  (carries the DiT itself).
+  See ``models/native/ltx/`` (wraps the official library) and
+  ``models/native/h3/`` (carries the DiT itself).
 """
