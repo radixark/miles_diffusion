@@ -68,7 +68,7 @@ def _table_gradients(model, inputs):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA: its bfloat16 index_add_ is what rounds")
 def test_each_bf16_modulation_tables_gradient_is_the_float32_models():
-    """Thousands of sequence rows select each table row; summed in bfloat16, that table's gradient is off by half."""
+    """Thousands of rows select each table row; summed in bfloat16, that table's gradient is off by 0.2 or more."""
     torch.manual_seed(7)
     model = modeling.H3Transformer(**TINY)
     for name, parameter in model.named_parameters():
@@ -80,7 +80,7 @@ def test_each_bf16_modulation_tables_gradient_is_the_float32_models():
     gradients = _table_gradients(model, _inputs(torch.bfloat16))
     for name, expected in _table_gradients(reference, _inputs(torch.float32)).items():
         distance = (gradients[name] - expected).norm() / expected.norm()
-        # the forward's bfloat16 rounding moves a table by 6e-3; one lookup back on index_select moves its table by 0.4
+        # the forward's bfloat16 rounding moves a table by 6e-3; a lookup back on index_select moves its table by 0.23+
         assert distance < 0.1, f"{name}: {distance:.3f}"
 
 
