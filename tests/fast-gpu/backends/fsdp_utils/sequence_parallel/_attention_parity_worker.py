@@ -15,6 +15,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from miles.backends.fsdp_utils.parallel import build_sp_groups
+from miles.backends.fsdp_utils.sequence_parallel import attention
 from miles.backends.fsdp_utils.sequence_parallel.attention import shard_sequence, usp_attention
 
 
@@ -139,6 +140,10 @@ def _assert_close(name, actual, expected, *, rtol, atol):
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
+def _fail_on_gathering(*_):
+    raise AssertionError("an evenly divided ring stage gathered its keys and values")
+
+
 def _enable_deterministic_mode():
     assert os.environ.get("CUBLAS_WORKSPACE_CONFIG") == ":4096:8"
     torch.backends.cudnn.deterministic = True
@@ -155,6 +160,10 @@ def main():
     parser.add_argument("--sequence-length", type=int, default=SHAPE[1])
     parser.add_argument("--gather-key-value", action="store_true")
     args = parser.parse_args()
+    gathered = args.ulysses_degree < SP_SIZE and (args.gather_key_value or args.sequence_length % SP_SIZE != 0)
+    if not gathered:
+        # an even split keeps rotating: gathering would hold every member's keys and values
+        attention._gathered_key_value_attention = _fail_on_gathering
 
     if args.deterministic:
         _enable_deterministic_mode()
@@ -189,7 +198,6 @@ def main():
     reference_output, reference_grads = _run_reference(*full_inputs)
     usp_output, usp_grads = _run_usp(*full_inputs, *usp_args)
     local_reference_output = _local_shard(reference_output)
-    gathered = args.ulysses_degree < SP_SIZE and (args.gather_key_value or args.sequence_length % SP_SIZE != 0)
     if args.ulysses_degree == SP_SIZE or gathered:
         _assert_bitwise(f"{topology} forward", usp_output, local_reference_output)
     else:
