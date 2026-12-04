@@ -41,6 +41,8 @@ def test_a_fixed_resolution_run_writes_no_labels():
 
     from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
 
+    args = SimpleNamespace(primary_stream="visual", forward_extra_streams=[])
+
     def sample(height=None, width=None):
         traj = SimpleNamespace(
             latents=torch.zeros(4, 2), timesteps=torch.zeros(4), sigmas=torch.ones(4), latent_step_indices=None
@@ -55,10 +57,11 @@ def test_a_fixed_resolution_run_writes_no_labels():
             rollout_log_probs=torch.zeros(3),
             rollout_debug_tensors=None,
             train_metadata={"sde_step_indices": [0, 1]},
+            extra_streams={},
         )
 
-    fixed = expand_samples_to_train_pairs(None, [sample()], [1.0], [1.0])["train_data"][0]
+    fixed = expand_samples_to_train_pairs(args, [sample()], [1.0], [1.0])["train_data"][0]
     assert "resolution" not in fixed and "log_prob_rollout" not in fixed
 
-    drawn = expand_samples_to_train_pairs(None, [sample(672, 384)], [1.0], [1.0])["train_data"][0]
+    drawn = expand_samples_to_train_pairs(args, [sample(672, 384)], [1.0], [1.0])["train_data"][0]
     assert drawn["resolution"] == (672, 384) and "log_prob_rollout" in drawn

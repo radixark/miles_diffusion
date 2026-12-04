@@ -21,6 +21,7 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.sde_step_backend import SdeStepOutput
 
 OVERALL = "log_prob_mean_abs_diff"
+STREAM = "visual"
 
 
 class _FixedLogProbBackend:
@@ -48,30 +49,32 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
     ctx = SimpleNamespace(
         args=Namespace(
             diffusion_clip_range=1e-4,
-            diffusion_noise_level=1.0,
-            diffusion_kl_beta=0.0,
+            # main keys these by latent stream; a single-stream run has just the one
+            diffusion_noise_level={STREAM: 1.0},
+            sde_step_backend_path={STREAM: "a backend"},
+            diffusion_kl_beta={STREAM: 0.0},
             diffusion_score_centering=False,
             diffusion_resolution_bucket_list=tuple(declared),
         ),
-        sde_backend=_FixedLogProbBackend(),
+        sde_backends={STREAM: _FixedLogProbBackend()},
         models={"transformer": None},
         device=torch.device("cpu"),
     )
     prepared = SimpleNamespace(
-        latents={"visual": torch.zeros(bsz, 1)},
+        latents={STREAM: torch.zeros(bsz, 1)},
         advantage=torch.ones(bsz),
         component_name="transformer",
         extras={
-            "next_latents": torch.zeros(bsz, 1),
-            "log_prob_old": torch.tensor(log_prob_old),
+            "next_latents": {STREAM: torch.zeros(bsz, 1)},
+            "log_prob_old": {STREAM: torch.tensor(log_prob_old)},
             "log_prob_rollout": (
                 None
                 if log_prob_rollout == "absent"
-                else torch.tensor(log_prob_rollout if log_prob_rollout is not None else log_prob_old)
+                else {STREAM: torch.tensor(log_prob_rollout if log_prob_rollout is not None else log_prob_old)}
             ),
-            "sigmas": torch.zeros(bsz),
-            "next_sigmas": torch.zeros(bsz),
-            "sigma_max": torch.ones(bsz),
+            "sigmas": {STREAM: torch.zeros(bsz)},
+            "next_sigmas": {STREAM: torch.zeros(bsz)},
+            "sigma_max": {STREAM: torch.ones(bsz)},
         },
     )
     batch = [{"resolution": resolution} for _ in range(bsz)]
@@ -79,7 +82,7 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
         ctx,
         batch,
         prepared,
-        new_pred={"visual": torch.tensor(log_prob_new).reshape(bsz, 1)},
+        new_pred={STREAM: torch.tensor(log_prob_new).reshape(bsz, 1)},
         old_pred=None,
         ref_pred=None,
         metrics=metrics,
