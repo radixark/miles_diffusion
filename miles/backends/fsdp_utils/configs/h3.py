@@ -1,7 +1,8 @@
-"""MiniMax H3: video-only Flow-GRPO and joint audio/video Ref2VA SFT."""
+"""MiniMax H3: Flow-GRPO and SFT through one joint audio/video forward."""
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 
 import torch
@@ -24,13 +25,15 @@ def _without_padding_tail(layout: dict, token_tags: torch.Tensor) -> tuple[torch
 
 @register_train_pipeline_config("h3")
 class H3TrainPipelineConfig(TrainPipelineConfig):
-    """MiniMax H3: t2va video-only GRPO, and joint video/audio SFT of t2va or Ref2VA through one packed forward."""
+    """MiniMax H3: GRPO and SFT of t2va or Ref2VA, through one packed forward over video and audio."""
 
     tasks = ("t2va", "ref2va")
     hf_ckpt_name_patterns = ("minimax-h3", "minimax_h3", "/h3")
     supports_cfg_training = False
-    # No loss reaches the audio head when audio is unsupervised (GRPO, or SFT with --fsdp-supervised-streams visual),
-    # so its LoRA may hold no optimizer state.
+    # Video and audio rows share one attention sequence, so the forward reads both.
+    forward_extra_streams = ("audio",)
+    # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta
+    # regularizes it, so its LoRA may hold no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
     enable_autocast = False
 
@@ -50,11 +53,52 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
             raise ValueError("H3 SFT requires --fsdp-flow-shift visual=...,audio=...")
-        if args.diffusion_task == "ref2va":
-            if args.loss_type != "sft_loss":
-                raise ValueError("H3 rollout serves only the t2va task")
-            if args.update_weight_target_modules != ["transformer_ref"]:
-                raise ValueError("H3 Ref2VA SFT requires --update-weight-target-module transformer_ref")
+        # The checkpoint keeps the Ref2VA DiT in a component of its own; an engine serves either one as transformer.
+        ref2va = args.diffusion_task == "ref2va"
+        component = "transformer_ref" if ref2va else "transformer"
+        if args.hf_checkpoint_components != {"transformer": component}:
+            raise ValueError(
+                f"H3 trains its DiT as the module transformer, and --diffusion-task {args.diffusion_task} reads it "
+                f"from the checkpoint's {component} component: pass --update-weight-target-module transformer "
+                f"--hf-checkpoint-component transformer={component}, got {args.hf_checkpoint_components}"
+            )
+        if args.loss_type == "sft_loss":
+            return
+        # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
+        if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
+            raise ValueError(
+                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO) or dmd2, or render with "
+                "--debug-rollout-only"
+            )
+        if ref2va and args.custom_generate_function_path is not None:
+            raise ValueError(
+                "H3 Ref2VA requests take their conditions from the built-in generate path: drop "
+                "--custom-generate-function-path"
+            )
+        # An engine loads one weight partition when it starts and serves that partition's tasks alone.
+        variant = "ref2va" if ref2va else "fl2va"
+        if (args.sglang_model_variant or "fl2va").lower() != variant or args.sglang_model_subfolder is not None:
+            raise ValueError(
+                f"H3 --diffusion-task {args.diffusion_task} needs engines on the {variant} partition: "
+                f"--sglang-model-variant {variant} and no --sglang-model-subfolder, got "
+                f"{args.sglang_model_variant} and {args.sglang_model_subfolder}"
+            )
+        # A render has no critic.
+        if args.loss_type == "dmd2" and not args.debug_rollout_only:
+            if args.diffusion_flow_shift is None:
+                raise ValueError(
+                    "H3 DMD2 needs --diffusion-flow-shift: the critic's two shifts are checked against the rollout's"
+                )
+            # The teacher is scored where the rollout pairs the two clocks: one step index through both shifts.
+            if not math.isclose(
+                args.fsdp_flow_shift["visual"] * args.diffusion_audio_flow_shift,
+                args.fsdp_flow_shift["audio"] * args.diffusion_flow_shift,
+            ):
+                raise ValueError(
+                    f"H3 DMD2 needs --fsdp-flow-shift visual : audio = {args.fsdp_flow_shift['visual']} : "
+                    f"{args.fsdp_flow_shift['audio']} to equal --diffusion-flow-shift : "
+                    f"--diffusion-audio-flow-shift = {args.diffusion_flow_shift} : {args.diffusion_audio_flow_shift}"
+                )
 
     @classmethod
     def apply_rollout_sampling_params(
@@ -67,6 +111,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             {
                 # 768 is the only H3 short edge MiniMax verifies (sgl-d warns on others), so it is not exposed as an argument.
                 "task": args.diffusion_task,
+                # A Ref2VA request takes its sample's own conditions from rollout_sample_params.
                 "conditions": [],
                 "target": {
                     "short_edge": 768,
@@ -92,6 +137,23 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
         ):
             sampling_params.pop(key, None)
 
+    @classmethod
+    def rollout_sample_params(cls, args: Namespace, sample) -> dict:
+        if args.diffusion_task != "ref2va":
+            if sample.conditions:
+                raise ValueError(
+                    f"H3 --diffusion-task {args.diffusion_task} takes no reference media, and the dataset row "
+                    f"{sample.prompt[:60]!r} carries conditions"
+                )
+            return {}
+        # A keyframe pins target rows; its replay through a rollout is not validated.
+        if not sample.conditions or any(condition.get("role") != "reference" for condition in sample.conditions):
+            raise ValueError(
+                f"H3 Ref2VA rolls out on reference conditions: the dataset row {sample.prompt[:60]!r} has "
+                f"{sample.conditions}"
+            )
+        return {"conditions": sample.conditions}
+
     def prepare_cond_kwargs(self, cond: CondKwargs | None, device: torch.device) -> dict:
         if cond is None:
             return {}
@@ -107,6 +169,13 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             }
         if cond.h3_token_tags is not None:
             kwargs["h3_token_tags"] = cond.h3_token_tags.to(device)
+        if cond.h3_reference_visual is not None:
+            kwargs["h3_reference_visual"] = cond.h3_reference_visual.to(device)
+            kwargs["h3_reference_audio"] = cond.h3_reference_audio.to(device)
+            kwargs["h3_reference_visual_timestep"] = cond.h3_reference_visual_timestep
+            kwargs["h3_reference_audio_timestep"] = cond.h3_reference_audio_timestep
+        # A rollout always generates the soundtrack.
+        kwargs["h3_target_has_soundtrack"] = True
         return kwargs
 
     def collate_cond_for_sample_batch(
@@ -139,11 +208,12 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
             row group         rows                 time                             when
             target video      update_mask          visual                           always
-            target audio      audio_update_mask    audio                            latents_input has audio (SFT)
+            target audio      audio_update_mask    audio                            latents_input has audio
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        RL feeds the visual stream alone, so its audio rows stay zero at the video time.
+        SFT, Flow-GRPO and DMD2 feed both streams. NFT feeds the visual stream alone, so its audio rows stay zero
+        at the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond

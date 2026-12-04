@@ -1,0 +1,79 @@
+"""The in-tree recipes whose forward reads several streams pass argument validation.
+
+A run over several streams has to name the ones its main objective trains, so a recipe that forgot to would stop on
+the launch node. Each recipe runs here with its launcher stubbed out, and the trainer arguments it builds are parsed
+and validated as train_diffusion.py does.
+
+    MiniMax H3 Flow-GRPO              video trained; audio rolled out as ode and fed
+    MiniMax H3 DMD2                   both streams distilled, the critic's two shifts paired as the rollout's are
+    its --reference renders           train nothing; the audio is rolled out as ode next to the video
+    MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
+    LTX-2.3 --audio (family ltx_av)   both streams trained
+    LTX-2.3         (family ltx)      one stream, nothing to name
+"""
+
+from tests.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
+
+import importlib.util
+import shlex
+import sys
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from miles.backends.fsdp_utils.arguments import load_fsdp_args
+from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
+
+SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+
+
+def _trainer_args(
+    monkeypatch: pytest.MonkeyPatch, script_name: str, *, execute_args: tuple = ("/prompts",), **script_args
+) -> Namespace:
+    spec = importlib.util.spec_from_file_location(script_name, SCRIPTS / f"{script_name}.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    launched = {}
+    monkeypatch.setattr(script.U, "execute_train", lambda train_args, **kwargs: launched.update(train_args=train_args))
+    script.execute(script.ScriptArgs(**script_args), *execute_args)
+    monkeypatch.setattr(sys, "argv", ["train_diffusion.py", *shlex.split(launched["train_args"])])
+    args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+    set_default_diffusion_args(args)
+    miles_validate_args(args)
+    return args
+
+
+def test_h3_flow_grpo_trains_the_video_and_rolls_audio_out_as_ode(monkeypatch):
+    args = _trainer_args(monkeypatch, "run_diffusion_grpo_h3_t2va_2gpu", eval_interval=0)
+    assert args.forward_extra_streams == ["audio"]
+    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+
+
+@pytest.mark.parametrize("reference", ["", "teacher", "fasth3"])
+def test_h3_dmd2_and_its_reference_renders_parse(monkeypatch, reference):
+    args = _trainer_args(monkeypatch, "run_diffusion_dmd2_h3_t2va_16gpu_multinode", reference=reference)
+    assert args.forward_extra_streams == ["audio"]
+    assert args.fsdp_supervised_streams == (["visual"] if reference else ["visual", "audio"])
+    assert args.diffusion_sde_type["audio"] == "ode"
+
+
+def test_h3_ref2va_sft_reads_its_dit_from_the_ref2va_component(monkeypatch):
+    """H3 rejects any other spelling, and a recipe is first parsed on the launch node of an 8-GPU run."""
+    args = _trainer_args(monkeypatch, "run_diffusion_sft_h3_ref2va", execute_args=(), prompt_data="/data/ref2va.jsonl")
+    assert args.update_weight_target_modules == ["transformer"]
+    assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+
+
+@pytest.mark.parametrize(
+    ("audio", "streams", "supervised"),
+    [(True, ["audio"], ["visual", "audio"]), (False, [], ["visual"])],
+)
+def test_ltx_trains_every_stream_it_rolls_out(monkeypatch, audio, streams, supervised):
+    args = _trainer_args(monkeypatch, "run_diffusion_grpo_ltx23_sglang", audio=audio)
+    assert args.forward_extra_streams == streams
+    assert args.fsdp_supervised_streams == supervised
+    assert set(args.diffusion_sde_type.values()) == {"cps"}

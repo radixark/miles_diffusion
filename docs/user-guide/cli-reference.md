@@ -15,6 +15,9 @@ places:
 validation. A key that collides with an existing argument **overrides it** (with a logged warning) —
 the YAML wins over the command line, but the override skips every check and derived value computed
 before it (a YAML `global_batch_size`, for example, does not re-derive `num_steps_per_rollout`).
+By then `diffusion_sde_type`, `diffusion_noise_level`, `diffusion_log_prob_no_const`,
+`sde_step_backend_path` and `diffusion_kl_beta` are resolved into a mapping from latent stream to value,
+so the YAML gives them in that form (`diffusion_noise_level: {visual: 0.5}`).
 
 `--config <file.yaml>` is different: it only adds YAML keys that are not arguments at all, so it
 cannot change any flag.
@@ -105,7 +108,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--advantage-estimator` | `grpo` | Only `grpo` today. |
 | `--diffusion-clip-range` | `1e-4` | PPO ratio clip. |
 | `--diffusion-adv-clip-max` | `5.0` | Advantage clamp. |
-| `--diffusion-kl-beta` | `0.0` | Reference-KL coefficient; `> 0` turns on a reference forward. |
+| `--diffusion-kl-beta` | `0.0` | Reference-KL coefficient, one value or one per stream; any `> 0` turns on a reference forward. |
 | `--globalize-reward-std` | off | Batch-wide std instead of per-group. |
 | `--globalize-reward-mean` | off | Batch-wide mean instead of per-prompt. |
 
@@ -143,9 +146,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). Ring degree > 1 needs torch ≥ 2.11 and a ring-capable attention backend. |
-| `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. |
-| `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
-| `--fsdp-supervised-streams` | str | `visual,audio` | Comma-separated latent streams the SFT loss supervises, among those the pair carries; must include `visual`. A stream left out is still noised and fed to the DiT but adds no loss. RL trajectories carry only the visual stream. |
+| `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. On diffusers models `_flash_3` / `_flash_4` run the flash-attn package installed in the image, with a backward; diffusers downloads nothing. |
+| `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
+| `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
 | `--gradient-checkpointing` | flag | off | |
 | `--deterministic-mode` | flag | off | See [Deterministic Training](../advanced/deterministic.md). |
 | `--train-env-vars` | JSON | `{}` | Extra env for the training processes. |
@@ -175,8 +178,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | Flag | Type | Default | Notes |
 |---|---|---|---|
 | `--hf-checkpoint` | str | – | **Required.** Pipeline to train and to serve; also the family source. |
-| `--diffusion-model-family` | str | – | Registered family key: `sd3`, `wan2_2`, `ltx`, `qwen_image`, `qwen_image21`, `cosmos3`, `krea2`, `h3`. Overrides name matching. The longest pattern wins, so `Qwen-Image-2.1` resolves to `qwen_image21`. |
-| `--diffusion-task` | str | – | **Required** unless the config declares no `tasks`. The task to train, one of the family config's `tasks`: `t2i` (sd3, krea2, qwen_image, qwen_image21, cosmos3), `t2v` (wan2_2, ltx), `t2va` (h3, the only H3 rollout task) or `ref2va` (h3 joint video/audio SFT with ordered references on `transformer_ref`). |
+| `--diffusion-model-family` | str | – | Registered family key: `sd3`, `wan2_2`, `ltx`, `ltx_av`, `qwen_image`, `qwen_image21`, `cosmos3`, `krea2`, `h3`. Overrides name matching. The longest pattern wins, so `Qwen-Image-2.1` resolves to `qwen_image21`. An LTX-2.3 name resolves to `ltx` (video alone); `ltx_av` (video with audio) trains the same checkpoint and is only ever named here. |
+| `--diffusion-task` | str | – | **Required** unless the config declares no `tasks`. The task to train, one of the family config's `tasks`: `t2i` (sd3, krea2, qwen_image, qwen_image21, cosmos3), `t2v` (wan2_2, ltx, ltx_av), `t2va` (h3) or `ref2va` (h3, ordered references; trains the checkpoint's `transformer_ref` DiT). |
 | `--rollout-function-path` | str | `miles.rollout.sglang_rollout.generate_rollout` | Inherited Miles default; that module is not shipped in miles-diffusion, so set it — diffusion recipes pass `miles.rollout.sglang_diffusion_rollout.generate_rollout`. |
 | `--train-pipeline-config-path` | str | – | Your own `TrainPipelineConfig` for an unregistered family. Mutually exclusive with `--diffusion-model-family`. |
 | `--model-backend-path` | str | – | Override the family's model loader. |
@@ -190,13 +193,13 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-guidance-scale-2` | float | – | Wan2.2 low-noise expert; **required** when training it. |
 | `--diffusion-true-cfg-scale` | float | – | |
 | `--diffusion-negative-prompt` | str | – | Unset sends none, so the engine's per-model default applies; flow_grpo recipes pass `" "`. |
-| `--diffusion-noise-level` | float | `0.7` | |
+| `--diffusion-noise-level` | str | `0.7` | One value, or one per latent stream (`visual=0.7,audio=0.3`); must be positive for an `sde` or `cps` stream, and an `ode` stream ignores it. |
 | `--diffusion-quality` | enum | `exact` | `exact` / `lossless` / `high`: sglang-diffusion request quality level. `exact` is the bit-identical reference path; the looser levels mount rounding-changing fusions. |
 | `--diffusion-height` / `--diffusion-width` | int | `512` | Rollout output size; SFT target media must already be this size. |
 | `--diffusion-h3-aspect-ratio` | str | `16:9` | MiniMax H3 only: `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`. |
 | `--diffusion-h3-duration-seconds` | float | `5.0` | MiniMax H3 only: rollout duration, 4.0–15.0 s. |
 | `--diffusion-audio-flow-shift` | float | `3.0` | MiniMax H3 only: audio flow shift for rollout. |
-| `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. |
+| `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. One value for every stream, or one per stream (`visual=cps,audio=ode`); Flow-GRPO scores the non-`ode` streams, which must be the `--fsdp-supervised-streams` ([SDE Step Backends](../advanced/sde-backend.md)). |
 | `--sde-step-backend-path` | str | – | Custom dynamics. See [SDE backends](#sde-step-backends). |
 | `--diffusion-num-sde-steps` | int | `0` | Read by the step strategy. |
 | `--diffusion-sde-window-range` | `"lo,hi"` | – | For `sde_window`. Defaults to `[0, num_inference_steps)`. |
@@ -208,8 +211,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--rollout-return-full-trajectory` | flag | off | Ask the engine for the whole denoising trajectory instead of only the steps the step strategy requests. The train tensors are identical; kept for debugging and A/B runs. |
 | `--diffusion-log-prob-no-const` | flag | off | Drop log-prob constants on the engine (pairs with the CPS backend). Forced on for `cps` / `ode`. |
 | `--diffusion-generator-device` | str | `cuda` | |
-| `--rollout-patch-group` | str | – | Comma-separated numeric-parity patch groups: `qwen_image`, `wan`, `ltx`. |
+| `--rollout-patch-group` | str | – | Comma-separated numeric-parity patch groups: `qwen_image`, `wan`, `ltx` (the video-only `ltx` family needs it; `ltx_av` must not have it). |
 | `--update-weight-target-module` | str | `transformer` | Modules to train and sync. Wan2.2: `transformer,transformer_2`. |
+| `--hf-checkpoint-component` | str | – | `<module>=<component>[,...]`: the checkpoint component a trained module is read from, in every HF checkpoint the run loads. Default: the component of the module's own name. MiniMax H3 Ref2VA: `transformer=transformer_ref`. |
 | `--update-weight-buffer-size` | int | 512 MiB | Weight-sync chunk size in bytes. |
 | `--rollout-seed` | int | `42` | |
 | `--rollout-shuffle` | flag | off | Shuffle the prompt order once per epoch (seeded by `--rollout-seed`). Off reads the jsonl in file order; the SFT rollout (`miles.rollout.sft_rollout`) shuffles every epoch regardless. |
@@ -273,12 +277,12 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-adv-clip-max` | float | `5.0` | Under `nft` this also sets the advantage-to-`r` slope. |
 | `--diffusion-recompute-old-log-prob` | flag | off | Recompute old log-probs with the trainer forward instead of trusting the rollout's. `policy_loss` only. |
 | `--diffusion-score-centering` | flag | off | Experimental: cancels the train/rollout drift in the PPO gradient with a closed-form centering term ([SDE Step Backend §5](../advanced/sde-backend.md#5-score-centering-experimental)); needs `--diffusion-sde-type sde` and `--diffusion-debug-mode`, not with `--diffusion-recompute-old-log-prob`. |
-| `--diffusion-kl-beta` | float | `0.0` | KL to the `--ref-mode` model; under `nft` adds `kl_beta * mean((v_θ − v_ref)²)` per pair. |
-| `--ref-mode` | enum | – | KL reference: `none` / `lora_base` (actor with adapters disabled) / `ref` (the model from `--ref-load`). Auto: `lora_base` when KL > 0. |
+| `--diffusion-kl-beta` | str | `0.0` | Weight of the pull toward the `--ref-mode` model, one value or one per stream (`visual=0,audio=0.0001`). A scored Flow-GRPO stream adds the squared gap of its step means over `2·std²` ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)); an `ode` stream, and every pair under `nft`, adds the velocity MSE `mean((v_θ − v_ref)²)`, which DiffusionNFT's code weights by `1e-4`. |
+| `--ref-mode` | enum | – | KL reference: `none` / `lora_base` (actor with adapters disabled) / `ref` (the model from `--ref-load`). Auto: `lora_base` when any stream's KL > 0. |
 | `--ref-load` | str | – | HF pipeline checkpoint of an independent frozen reference model. Requires `--ref-mode ref`. |
 | `--ref-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--ref-load`, one per `--update-weight-target-module` entry, in order. |
 | `--ref-cpu-offload` | flag | off | Keep the reference shards in pinned CPU memory between forwards (FSDP `CPUOffloadPolicy`). |
-| `--teacher-load` | str | – | HF pipeline checkpoint of a frozen teacher model; the actor runs it without grad on the micro-batches whose prepare hook sets `PreparedBatch.teacher_guidance_scale`, and `--loss-type dmd2` scores the student's samples with it. |
+| `--teacher-load` | str | – | HF pipeline checkpoint of a frozen teacher model; the actor runs it without grad on the micro-batches whose prepare hook returns a `PreparedBatches.teacher` stage, and `--loss-type dmd2` scores the student's samples with it. |
 | `--teacher-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--teacher-load`, one per `--update-weight-target-module` entry, in order. |
 | `--teacher-cpu-offload` | flag | off | Keep the teacher shards in pinned CPU memory between forwards. |
 | `--custom-prepare-train-batch-path` | str | – | `custom_loss` only: builds DiT inputs. |
@@ -291,8 +295,10 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--no-diffusion-nft-adaptive-weight` | flag | off | |
 | `--dmd2-critic-steps-per-rollout` | int | `5` | Critic optimizer steps per rollout under `dmd2`, before the actor's single step. Each DP shard must split into this many steps. The last step's samples are scored by the critic before that step's update, and the actor trains on them only. |
 | `--dmd2-teacher-guidance-scale` | float | – | Required by `dmd2`: the teacher's CFG scale when scoring the student's samples; `1` runs it unguided. |
-| `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through the visual `--fsdp-flow-shift`. The default is the reference DMD2 range. |
+| `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through each stream's `--fsdp-flow-shift`. The default is the reference DMD2 range. |
 | `--dmd2-critic-loss-space` | str | `velocity` | `velocity` or `x0`: the space of the critic's flow-matching loss. `x0` regresses x0 = x_σ − σ·v, which weights the velocity MSE by σ². |
+| `--dmd2-critic-scoring` | str | `reuse-critic-step` | How the critic scores its last step's samples. `reuse-critic-step`: that step's training forward, drawn in `--dmd2-score-sigma-range`, is the score. `original`: the reference's separate draw and critic forward before the critic trains on them (one more critic forward per scored sample). |
+| `--dmd2-pdmd` | flag | off | PDMD (arXiv:2609.35768): per sample and distilled stream, the student update loses its component along the critic's x0 minus the student's sample, an estimate of the critic's own error. Logs the share of the update norm that is kept as `train/dmd2_grad_kept_norm_ratio` (also `_step{i}` and, with several distilled streams, `_<stream>`). |
 | `--critic-load` | str | `--teacher-load` | `dmd2` only: HF pipeline checkpoint the critic starts from. Its checkpoints go to the sibling `<--save>_critic` dir. |
 | `--critic-lr` | float | `--lr` | `dmd2` only: the critic's learning rate. |
 
@@ -300,7 +306,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -327,6 +333,11 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--hpsv3-reward-colocate` | flag | off | Seats `--hpsv3-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--hpsv3-batch-size` | int | `8` | |
 | `--hpsv3-checkpoint-path` | str | – | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3`. |
+| `--clap-num-workers` | int | `1` | |
+| `--clap-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--clap-reward-colocate` | flag | off | Seats `--clap-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
+| `--clap-batch-size` | int | `8` | |
+| `--clap-model-path` | str | `laion/larger_clap_general` | CLAP checkpoint (transformers `ClapModel`) for `--rm-type clap`, which scores the rollout's waveform against its prompt. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |
 | `--rollout-fetch-in-parser` | flag | off | Parser actors pick the least-loaded engine through the miles router, then fetch and parse its response in place, skipping the router's data plane and the manager's event loop. Requires `--use-miles-router` and at least as many parser workers as concurrency slots. |
@@ -436,7 +447,7 @@ not meant for manual runs.
 | `--diffusion-sde-type` | Backend | Dynamics |
 |---|---|---|
 | `sde` | `FlowSdeStepBackend` | Flow-matching SDE over the rollout's recorded sigmas. |
-| `ode` | `FlowSdeStepBackend` | Same class; deterministic rollout (used by NFT). |
+| `ode` | none | Deterministic rollout (NFT, DMD2); Flow-GRPO does not score an `ode` stream. |
 | `cps` | `CpsSdeStepBackend` | CPS kernel over the rollout's recorded sigmas, log-prob without constants. |
 
 `--sde-step-backend-path` overrides the mapping with your own `SdeStepBackend` subclass.

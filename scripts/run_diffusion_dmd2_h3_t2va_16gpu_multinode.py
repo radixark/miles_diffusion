@@ -16,8 +16,10 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes); only the video stream is distilled (the rollout
-records no audio trajectory), so audio follows whatever the shared layers learn -- listen to the media.
+Deviations: 768p 16:9 only (FastH3 mixes shapes). Both streams are distilled: the critic and the
+teacher score the audio on its own grid, shift 1.25, which pairs the two clocks as the rollout does
+(12 : 3 = 5 : 1.25), and the two streams' losses add with equal weight. The audio side has no
+reference recipe to follow and is not validated -- listen to the media.
 
 Prompts: the 248,219 unique VidProM prompts (248,221 lines) of vidprom_filtered_extended.txt (the list Self-Forcing, NVlabs/rcm
 and FastVideo's Wan data-free DMD train on), downloaded at a pinned revision and split here
@@ -34,6 +36,18 @@ teacher = MiniMax-H3 at its default 50 steps; fasth3 = the FastH3 Dense / Data-F
 
 Usage (after the multi-node bring-up, on the head node):
     MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/run_diffusion_dmd2_h3_t2va_16gpu_multinode.py
+
+Single node, for smoke runs and the e2e CI: the script starts its own ray cluster. Two GPUs hold the
+rollout engine (tp2) and FSDP DP=2 over the student, the critic and the teacher in one of two ways:
+  --lora               the student and the critic train LoRA adapters (rank 64, lr 1e-4) over frozen
+                       bf16 bases, with no CPU offload; what the e2e CI runs, not a tuned recipe;
+  --fsdp-cpu-offload   the full-parameter recipe with its parameters, gradients and optimizer states
+                       in host memory (about 1.6 TB with the engine). The master stays fp32: H3 keeps
+                       proj_in / time_embedder / proj_out in fp32, and FSDP2 wants one original dtype
+                       across a group's trainable parameters.
+    python3 scripts/run_diffusion_dmd2_h3_t2va_16gpu_multinode.py --num-nodes 1 --num-gpus-per-node 2 \
+        --rollout-batch-size 4 --critic-steps-per-rollout 2 --num-rollout 2 --eval-interval 0 \
+        --save-interval 0 --lora
 """
 
 import hashlib
@@ -80,10 +94,20 @@ SPLIT_SHA256 = {
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     num_rollout: int = 200
-    # 5 critic steps x 64 samples; the student steps on the last 64.
+    # critic_steps_per_rollout critic steps x 64 samples; the student steps on the last 64.
     rollout_batch_size: int = 320
+    critic_steps_per_rollout: int = 5
+    # 0 disables eval / checkpoints.
     eval_interval: int = 5
     save_interval: int = 50
+    # Colocated train + rollout GPUs; one node starts its own ray cluster.
+    num_nodes: int = 2
+    num_gpus_per_node: int = 8
+    # Below 16 GPUs the two 31B optimizers do not fit: keep params, grads and optimizer states in
+    # host memory (the optimizer steps on the CPU).
+    fsdp_cpu_offload: bool = False
+    # Or train LoRA adapters of the student and the critic over frozen bf16 bases.
+    lora: bool = False
     duration_seconds: float = 5.0
     data_dir: str = "/root/datasets"
     # "teacher" or "fasth3": render the eval prompts with that model instead of training.
@@ -169,6 +193,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--n-samples-per-eval-prompt 1 "
         f"--save-eval-media-dir {run_dir}/eval_media "
     )
+    if not args.reference and args.eval_interval <= 0:
+        eval_args = ""
 
     # Every eval video; training rollouts carry no media, since --rm-type none skips their decode.
     wandb_args = U.get_default_wandb_args(
@@ -189,13 +215,14 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--update-weight-buffer-size 4294967296 "
     )
 
+    num_gpus = args.num_nodes * args.num_gpus_per_node
     topology_args = (
-        "--actor-num-nodes 2 "
-        "--actor-num-gpus-per-node 8 "
-        "--num-gpus-per-node 8 "
-        "--rollout-num-gpus 16 "
+        f"--actor-num-nodes {args.num_nodes} "
+        f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
+        f"--num-gpus-per-node {args.num_gpus_per_node} "
+        f"--rollout-num-gpus {num_gpus} "
         "--rollout-num-gpus-per-engine 2 "
-        "--rollout-parser-num-workers 16 "
+        f"--rollout-parser-num-workers {num_gpus} "
         "--colocate "
         # H3 denoising blocks the engine's event loop for tens of seconds per sample.
         "--rollout-health-check-interval 60 "
@@ -209,39 +236,53 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             checkpoint, eval_steps = FASTH3_MODEL, 4
         else:
             raise ValueError(f"--reference must be teacher or fasth3, got {args.reference!r}")
+        # A render trains nothing; its default loss still wants the unsupervised audio rolled out as ode.
+        render_sde_args = "--diffusion-sde-type visual=sde,audio=ode "
         mode_args = (
             f"--hf-checkpoint {checkpoint} "
             # Every engine fetches the checkpoint by its Hub id; the FastH3 name matches no H3 pattern.
             "--diffusion-model-family h3 "
             "--debug-rollout-only "
+            f"{render_sde_args}"
+            "--fsdp-supervised-streams visual "
             "--num-rollout 0 "
             "--eval-interval 1 "
             f"--diffusion-eval-num-steps {eval_steps} "
         )
     else:
+        save_args = f"--save {run_dir}/ckpt --save-interval {args.save_interval} " if args.save_interval > 0 else ""
+        offload_args = "--fsdp-cpu-offload --teacher-cpu-offload " if args.fsdp_cpu_offload else ""
+        if args.lora:
+            # The adapters leave H3's fp32-pinned modules frozen, so the master can be bf16.
+            params_args = (
+                "--use-lora --lora-ipc-weight-sync --lora-rank 64 --lora-alpha 128 "
+                "--sglang-lora-merge-mode merge "
+                "--lr 1e-4 --critic-lr 1e-4 "
+                "--fsdp-master-dtype bf16 --fsdp-reduce-dtype bf16 "
+            )
+        else:
+            params_args = "--lr 2e-6 --critic-lr 2e-6 --fsdp-master-dtype fp32 --fsdp-reduce-dtype fp32 "
         mode_args = (
             f"--hf-checkpoint {MODEL} "
-            f"--save {run_dir}/ckpt "
-            f"--save-interval {args.save_interval} "
+            f"{save_args}"
             f"--num-rollout {args.num_rollout} "
-            f"--eval-interval {args.eval_interval} "
+            f"{f'--eval-interval {args.eval_interval} ' if args.eval_interval > 0 else ''}"
             "--loss-type dmd2 "
             f"--teacher-load {MODEL} "
             "--dmd2-teacher-guidance-scale 1.0 "
-            "--dmd2-critic-steps-per-rollout 5 "
+            f"--dmd2-critic-steps-per-rollout {args.critic_steps_per_rollout} "
             "--dmd2-score-sigma-range 0.001 0.999 "
             "--dmd2-critic-loss-space x0 "
-            "--fsdp-flow-shift visual=5.0 "
+            "--fsdp-flow-shift visual=5.0,audio=1.25 "
+            "--fsdp-supervised-streams visual,audio "
             "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
             "--diffusion-sde-type ode "
-            "--lr 2e-6 "
-            "--critic-lr 2e-6 "
+            f"{params_args}"
             "--weight-decay 0.01 "
             "--train-backend fsdp "
-            "--fsdp-master-dtype fp32 "
-            "--fsdp-reduce-dtype fp32 "
             "--diffusion-forward-dtype bf16 "
             "--gradient-checkpointing "
+            f"{offload_args}"
         )
 
     U.execute_train(
@@ -249,7 +290,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             f"{mode_args} {rollout_args} {diffusion_args} {eval_args} {wandb_args} {sglang_args} "
             f"{topology_args} {args.extra_args}"
         ),
-        num_gpus_per_node=8,
+        num_gpus_per_node=args.num_gpus_per_node,
         config=args,
         extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
     )

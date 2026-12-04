@@ -38,8 +38,8 @@ access `ctx.reference_models` by component name.
 A third source, the teacher (`--teacher-load`, with `--teacher-lora-adapter-path` for its
 adapters), is loaded by `--loss-type dmd2`, without adapters, into its critic group, which
 scores the student's samples with it. The actor runs it like the reference: on a micro-batch whose
-prepare hook sets `PreparedBatch.teacher_guidance_scale`, the teacher's no-grad forward at that CFG
-scale runs before the training forward, and the loss formula receives it as `teacher_pred`.
+prepare hook returns a `PreparedBatches.teacher` stage, the teacher's no-grad forward on that input, at its
+own CFG, runs before the training forward, and the loss formula receives it as `teacher_pred`.
 
 Each source may load pretrained PEFT LoRA adapters, one plain PEFT directory (what
 `save_pretrained` writes) per `--update-weight-target-module` entry, in the same order:
@@ -76,7 +76,7 @@ the shards rather than on gathered copies.
 `--use-ema` creates the EMA optimizer. Under `--loss-type nft` it is π_old: the rollout
 samples with it (`--rollout-weights ema`) and the loss trains against its prediction.
 `--ref-mode` only selects the KL reference (`none`, `lora_base`, or `ref`; it defaults to
-`lora_base` when `--diffusion-kl-beta > 0`, else `none`), so NFT can use EMA and a reference together.
+`lora_base` when any stream's `--diffusion-kl-beta` is `> 0`, else `none`), so NFT can use EMA and a reference together.
 EMA updates once after a rollout's training completes, and its decay follows the actor's
 optimizer step count, as in DiffusionNFT. Publishing or retrying a weight update never advances
 EMA. EMA evaluation and publication swap the EMA values into the actor's shards and

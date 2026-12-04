@@ -57,6 +57,88 @@ def parse_stream_flow_shifts(value: str) -> dict[str, float]:
     return stream_flow_shifts
 
 
+def _parse_per_stream(value: str, cast) -> dict[str | None, Any]:
+    """``"x"`` -> {None: x}, one value for every stream; ``"visual=x,audio=y"`` -> a value per named stream."""
+    if "=" not in value:
+        return {None: cast(value)}
+    terms = [(name.strip(), item.strip()) for name, _, item in (term.partition("=") for term in value.split(","))]
+    names = [name for name, _ in terms]
+    # A dict would keep the last of two values and hide the repeat from the check against the run's streams.
+    if len(set(names)) != len(names):
+        raise argparse.ArgumentTypeError(f"a stream is named twice in {value!r}")
+    return {name: cast(item) for name, item in terms}
+
+
+def parse_stream_sde_types(value: str) -> dict[str | None, str]:
+    return _parse_per_stream(value, str)
+
+
+def parse_stream_noise_levels(value: str) -> dict[str | None, float]:
+    return _parse_per_stream(value, float)
+
+
+def parse_stream_kl_betas(value: str) -> dict[str | None, float]:
+    return _parse_per_stream(value, float)
+
+
+def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple[str, ...]) -> dict[str, Any]:
+    if set(values) == {None}:
+        return dict.fromkeys(streams, values[None])
+    if set(values) != set(streams):
+        raise ValueError(
+            f"{flag} names the streams {sorted(values)}; give one value, or one for each of {list(streams)}"
+        )
+    return {stream_name: values[stream_name] for stream_name in streams}
+
+
+def parse_hf_checkpoint_components(value: str) -> dict[str, str]:
+    """``"transformer=transformer_ref"`` -> {"transformer": "transformer_ref"}: a checkpoint component per module."""
+    terms = [tuple(name.strip() for name in term.split("=")) for term in value.split(",")]
+    if any(len(term) != 2 or not all(term) for term in terms):
+        raise argparse.ArgumentTypeError(f"expected <module>=<component>[,<module>=<component>...], got {value!r}")
+    module_names = [module_name for module_name, _ in terms]
+    # A dict would keep the last of two components and train weights the command does not show.
+    if len(set(module_names)) != len(module_names):
+        raise argparse.ArgumentTypeError(f"a module is named twice in {value!r}")
+    return dict(terms)
+
+
+def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str) -> list[str]:
+    """The streams the main objective trains. A rollout loss on a forward that reads several has to name them."""
+    supervised = args.fsdp_supervised_streams
+    if args.loss_type == "sft_loss":
+        # An SFT pair comes from a dataset: these are supervised among the streams it carries.
+        return ["visual", "audio"] if supervised is None else supervised
+    if args.loss_type == "nft" and supervised is None and len(streams) > 1:
+        raise ValueError(
+            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type nft trains the primary one "
+            f"alone: pass --fsdp-supervised-streams {args.primary_stream}"
+        )
+    if supervised is None:
+        if len(streams) > 1:
+            raise ValueError(
+                f"{config_name}'s forward reads the streams {list(streams)}: name the ones the main objective trains "
+                f'with --fsdp-supervised-streams, "{",".join(streams)}" for every stream or "{args.primary_stream}" '
+                "for that stream alone"
+            )
+        return [args.primary_stream]
+    if len(set(supervised)) != len(supervised) or not set(supervised) <= set(streams):
+        raise ValueError(
+            f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
+            f"got {supervised}"
+        )
+    if args.loss_type == "nft" and supervised != [args.primary_stream]:
+        raise ValueError(
+            f"--loss-type nft trains the primary stream alone: --fsdp-supervised-streams {args.primary_stream}, "
+            f"got {supervised}"
+        )
+    return supervised
+
+
+# The removed --rollout-extra-streams and the value resolved from the model config: neither is a key a config file sets.
+_STREAM_LIST_KEYS = ("rollout_extra_streams", "forward_extra_streams")
+
+
 def parse_stream_names(value: str) -> list[str]:
     """``"visual,audio"`` -> ["visual", "audio"]."""
     return [stream_name.strip() for stream_name in value.split(",")]
@@ -181,19 +263,21 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Flow-matching shift of the SFT training sigma grid per latent stream, e.g. "
-                    '"visual=12,audio=3"; a bare number is the visual shift. RL pairs carry their '
-                    "rollout sigmas instead. "
+                    '"visual=12,audio=3"; a bare number is the visual shift. DMD2 noises its critic on this '
+                    "grid; other RL pairs carry their rollout sigmas instead. "
                     "Distinct from --diffusion-flow-shift, which configures the rollout engine."
                 ),
             )
             parser.add_argument(
                 "--fsdp-supervised-streams",
                 type=parse_stream_names,
-                default=["visual", "audio"],
+                default=None,
                 help=(
-                    'Comma-separated latent streams the SFT loss supervises, e.g. "visual,audio", among those the '
-                    "pair carries. A stream left out is still noised and fed to the DiT, keeping its native joint "
-                    "input, but adds no loss. RL trajectories carry only the visual stream."
+                    'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
+                    "them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, "
+                    "keeping its native joint input, but the main objective skips it. SFT defaults to visual,audio "
+                    "among the streams the pair carries; a rollout loss on a model whose forward reads several "
+                    "streams must name them."
                 ),
             )
             parser.add_argument(
@@ -254,7 +338,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "Registered family key, e.g. sd3, wan2_2, ltx, qwen_image, qwen_image21. Default: the longest "
                     "name pattern in --hf-checkpoint, so Qwen-Image-2.1 resolves to qwen_image21. Pass it when "
                     "the checkpoint does not carry the family name, which your own local weights usually do "
-                    "not. Use --train-pipeline-config-path instead for a family that is not registered."
+                    "not, or when two families train one checkpoint: an LTX-2.3 name resolves to ltx (video "
+                    "alone), and ltx_av (video with audio) is only ever named here. Use "
+                    "--train-pipeline-config-path instead for a family that is not registered."
                 ),
             )
             parser.add_argument(
@@ -342,9 +428,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--diffusion-noise-level",
-                type=float,
-                default=0.7,
-                help="SDE noise level for diffusion rollout (matches flow_grpo sample.noise_level; sent as rollout_noise_level on POST /rollout/generate).",
+                type=parse_stream_noise_levels,
+                default="0.7",
+                help=(
+                    "SDE noise level for diffusion rollout (matches flow_grpo sample.noise_level). One value for every "
+                    'latent stream, or one per stream, e.g. "visual=0.7,audio=0.3"; positive for an sde or cps stream, '
+                    "ignored by an ode stream."
+                ),
             )
             parser.add_argument(
                 "--diffusion-height",
@@ -403,9 +493,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--diffusion-sde-type",
-                type=str,
+                type=parse_stream_sde_types,
                 default="sde",
-                help="rollout_sde_type for POST /rollout/generate.",
+                help=(
+                    "Rollout dynamics: sde, cps or ode. One value for every latent stream, or one per stream, "
+                    'e.g. "visual=cps,audio=ode"; Flow-GRPO scores only the non-ode streams, which have to be '
+                    "the --fsdp-supervised-streams."
+                ),
             )
             parser.add_argument(
                 "--sde-step-backend-path",
@@ -490,9 +584,20 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default="transformer",
                 help=(
                     "Comma-separated names of the sglang-d pipeline modules to train and push "
-                    "updated weights to. Defaults to 'transformer', the DiT component for "
+                    "updated weights to. Defaults to 'transformer', the DiT of "
                     "diffusers-based pipelines. For dual-expert models (Wan2.2) pass "
                     "'transformer,transformer_2' to train both the high- and low-noise DiT."
+                ),
+            )
+            parser.add_argument(
+                "--hf-checkpoint-component",
+                type=parse_hf_checkpoint_components,
+                default={},
+                help=(
+                    "Comma-separated <module>=<component> terms: read the trained module <module> from the "
+                    "component <component> of every HF checkpoint this run loads (--hf-checkpoint, --critic-load, "
+                    "--teacher-load, --ref-load). A module of --update-weight-target-module that is not listed "
+                    "reads the component of its own name."
                 ),
             )
             parser.add_argument(
@@ -998,8 +1103,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Dotted path to prepare hook "
-                    "`fn(ctx, batch, *, microbatch_id, optim_step_idx, pad_to_len=None) -> PreparedBatch`. "
-                    "Builds DiT inputs; --loss-type custom_loss only, default is Flow-GRPO SDE-pair stacking."
+                    "`fn(ctx, batch, *, microbatch_id, optim_step_idx, pad_to_len=None) -> PreparedBatches`. "
+                    "Builds the micro-batch's stages (the training forward's input, plus the teacher's and the actor's "
+                    "extra no-grad forward's when the loss wants them); --loss-type custom_loss only, default is "
+                    "Flow-GRPO SDE-pair stacking."
                 ),
             )
             parser.add_argument(
@@ -1008,7 +1115,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Dotted path to a loss *formula* only: "
-                    "`fn(ctx, batch, prepared, *, new_pred, ref_pred, metrics, ...) -> Tensor`. "
+                    "`fn(ctx, batch, prepared, *, new_pred, old_pred, ref_pred, teacher_pred, teacher_batch, "
+                    "actor_forward_pred, actor_forward_batch, metrics, ...) -> Tensor`. "
                     "--loss-type custom_loss only, default is Flow-GRPO's. "
                     "DiT forward is owned by the actor; this hook only computes the objective."
                 ),
@@ -1084,7 +1192,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 metavar=("MIN", "MAX"),
                 default=[0.02, 0.98],
                 help="Unshifted sigma range in which DMD2 scores the student's samples: the grid points between MIN "
-                "and MAX, read through the visual --fsdp-flow-shift. Defaults to the reference DMD2's range.",
+                "and MAX, read through each stream's --fsdp-flow-shift. Defaults to the reference DMD2's range.",
             )
             parser.add_argument(
                 "--dmd2-critic-loss-space",
@@ -1093,6 +1201,23 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default="velocity",
                 help="Space of the DMD2 critic's flow-matching loss: velocity, or x0 = x_sigma - sigma * v, "
                 "which weights the velocity MSE by sigma^2.",
+            )
+            parser.add_argument(
+                "--dmd2-critic-scoring",
+                type=str,
+                choices=["reuse-critic-step", "original"],
+                default="reuse-critic-step",
+                help="How the DMD2 critic scores its last step's samples. reuse-critic-step: that step's training "
+                "forward, drawn in --dmd2-score-sigma-range, is the critic's score, so only the teacher's forward "
+                "is added. original: tianweiy/DMD2's order, a separate draw and critic forward on those samples "
+                "before the critic trains on them, which costs a critic forward per scored sample.",
+            )
+            parser.add_argument(
+                "--dmd2-pdmd",
+                action="store_true",
+                help="PDMD (arXiv:2609.35768): per sample and distilled stream, the DMD2 student update loses its "
+                "component along the critic's x0 minus the student's sample, an estimate of the critic's own error. "
+                "Logs the share of the update norm that is kept as train/dmd2_grad_kept_norm_ratio.",
             )
             parser.add_argument(
                 "--critic-load",
@@ -1176,11 +1301,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--diffusion-kl-beta",
-                type=float,
-                default=0.0,
+                type=parse_stream_kl_betas,
+                default="0.0",
                 help=(
-                    "Reference KL coefficient for diffusion GRPO. When > 0, enables a "
-                    "reference DiT forward (see --ref-mode; default lora_base)."
+                    "Reference KL coefficient for diffusion GRPO. When any stream's beta is > 0, enables a "
+                    "reference DiT forward (see --ref-mode; default lora_base). One value for every latent "
+                    'stream, or one per stream, e.g. "visual=0,audio=0.0001". A scored stream adds the squared gap of '
+                    "its step means over 2 std^2; an ode stream, and --loss-type nft, add the velocity MSE. NFT "
+                    "regularizes the primary stream alone: one value is that stream's beta, and a beta named "
+                    "for another stream is rejected."
                 ),
             )
             parser.add_argument(
@@ -1190,7 +1319,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Reference model of the KL term: lora_base runs the actor with its adapters disabled, "
-                    "ref runs the frozen model from --ref-load. Auto: lora_base when --diffusion-kl-beta > 0."
+                    "ref runs the frozen model from --ref-load. Auto: lora_base when any stream's --diffusion-kl-beta > 0."
                 ),
             )
             parser.add_argument(
@@ -1512,7 +1641,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1688,6 +1817,37 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Optional local HPSv3.safetensors; otherwise download it from MizzenAI/HPSv3.",
+            )
+            parser.add_argument(
+                "--clap-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray CLAP actors used when --rm-type clap.",
+            )
+            parser.add_argument(
+                "--clap-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per CLAP actor when reward is not colocated. "
+                "Use a fractional value below 1.0 to share a GPU with other reward models.",
+            )
+            parser.add_argument(
+                "--clap-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat CLAP actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--clap-batch-size",
+                type=int,
+                default=8,
+                help="Batch size per CLAP actor call.",
+            )
+            parser.add_argument(
+                "--clap-model-path",
+                type=str,
+                default="laion/larger_clap_general",
+                help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
             )
 
             parser.add_argument(
@@ -1875,7 +2035,7 @@ def set_default_diffusion_args(args) -> None:
             args.critic_lr = args.lr
 
     if args.ref_mode is None:
-        args.ref_mode = "lora_base" if args.diffusion_kl_beta > 0 else "none"
+        args.ref_mode = "lora_base" if any(beta > 0 for beta in args.diffusion_kl_beta.values()) else "none"
 
 
 def validate_output_store_args(args) -> None:
@@ -1943,9 +2103,12 @@ def validate_score_centering_args(args) -> None:
         return
     if args.loss_type != "policy_loss":
         raise ValueError("--diffusion-score-centering is only supported for policy_loss / Flow-GRPO")
-    if args.diffusion_sde_type != "sde" or args.sde_step_backend_path is not None:
+    scored_sde_types = [sde_type for sde_type in args.diffusion_sde_type.values() if sde_type != "ode"]
+    if scored_sde_types != ["sde"] or args.sde_step_backend_path is not None:
         raise ValueError(
-            "--diffusion-score-centering requires --diffusion-sde-type sde with the default SDE step backend"
+            "--diffusion-score-centering closes one stream's Gaussian integral: it requires one stream on "
+            "--diffusion-sde-type sde with the default SDE step backend and any other stream on ode, got "
+            f"{args.diffusion_sde_type}"
         )
     if not args.diffusion_debug_mode:
         raise ValueError(
@@ -2019,23 +2182,92 @@ def validate_lora_weight_sync_args(args) -> None:
 
 
 def validate_train_sde_backend(args) -> None:
-    """Reject rollouts the train-side SDE backend cannot score like the engine does."""
+    """Reject rollouts the train-side SDE backends cannot score like the engine does."""
+    sde_types, no_const = args.diffusion_sde_type, args.diffusion_log_prob_no_const
+    noise_levels = args.diffusion_noise_level
+    # An ode stream carries zero log-probs and no noise: it conditions the joint forward and is not scored.
+    scored = [stream_name for stream_name, sde_type in sde_types.items() if sde_type != "ode"]
     # The engine drops the Gaussian constants under this flag while FlowSdeStepBackend keeps them,
     # so every old/new log-prob ratio would be off.
-    if args.diffusion_log_prob_no_const and args.diffusion_sde_type == "sde" and args.sde_step_backend_path is None:
+    if args.sde_step_backend_path is None and any(
+        no_const[stream_name] and sde_types[stream_name] == "sde" for stream_name in scored
+    ):
         raise ValueError(
             "--diffusion-log-prob-no-const with --diffusion-sde-type sde needs a --sde-step-backend-path "
             "whose log_prob also drops the constants"
         )
-    # ODE rollouts carry zero log-probs and no noise, which the Flow-GRPO formula would score as SDE steps.
-    if args.diffusion_sde_type == "ode":
-        from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+    if not scored and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DMD2 or a custom loss formula; "
+            "the Flow-GRPO loss needs an sde or cps rollout of at least one stream"
+        )
+    supervised = args.fsdp_supervised_streams
+    unscored = [stream_name for stream_name in supervised if stream_name not in scored]
+    if unscored and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            "the Flow-GRPO loss trains a stream through the log-probs of its sde or cps steps: "
+            f"--fsdp-supervised-streams {unscored} roll out as ode (--diffusion-sde-type {sde_types})"
+        )
+    # A scored stream left out of the ratio would be sampled without being accounted for.
+    unsupervised = [stream_name for stream_name in scored if stream_name not in supervised]
+    if unsupervised and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-sde-type {sde_types} rolls {unsupervised} out as sde or cps, and "
+            f"--fsdp-supervised-streams {supervised} leaves them out: a stream that is fed and not trained "
+            "rolls out as ode"
+        )
+    # At a zero noise level a stream samples its own mean: a log-density has no noise to normalize by, and a
+    # constant-free term only measures how far the new mean moved from the old one, which carries no reward signal.
+    if any(noise_levels[stream_name] <= 0 for stream_name in scored):
+        raise ValueError(
+            f"--diffusion-noise-level must be positive for an sde or cps stream, got {noise_levels}; "
+            "a stream rolled out without noise is --diffusion-sde-type ode"
+        )
+    # A step's log-prob adds the scored streams': a log-density and a squared distance without the constants
+    # do not add.
+    if len({no_const[stream_name] for stream_name in scored}) > 1:
+        raise ValueError(
+            f"the scored streams mix log-probs with and without the Gaussian constants: "
+            f"--diffusion-sde-type {sde_types}"
+        )
+    if args.sde_step_backend_path is not None and len({sde_types[stream_name] for stream_name in scored}) > 1:
+        raise ValueError(f"--sde-step-backend-path implements one dynamics; --diffusion-sde-type is {sde_types}")
 
-        if get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("policy_loss", "actor")].formula:
-            raise ValueError(
-                "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DMD2 or a custom loss formula; "
-                "the Flow-GRPO loss needs an sde or cps rollout"
-            )
+
+def _uses_flow_grpo_formula(args) -> bool:
+    from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+
+    return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("policy_loss", "actor")].formula
+
+
+def _uses_nft_formula(args) -> bool:
+    from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
+
+    return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("nft", "actor")].formula
+
+
+def validate_kl_beta_forms(args) -> None:
+    """Reject a --diffusion-kl-beta the loss would not apply to the streams it is typed for."""
+    # NFT regularizes the primary stream alone: a beta named for another stream would be dropped, its reference
+    # forward still paid for.
+    unapplied = {
+        stream_name: beta
+        for stream_name, beta in args.diffusion_kl_beta.items()
+        if stream_name not in (None, args.primary_stream) and beta > 0
+    }
+    if unapplied and _uses_nft_formula(args):
+        raise ValueError(f"the NFT loss regularizes the primary stream alone: got --diffusion-kl-beta {unapplied}")
+    # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
+    sde_types = set(args.diffusion_sde_type.values())
+    if set(args.diffusion_kl_beta) != {None} or args.diffusion_kl_beta[None] <= 0:
+        return
+    # A scored stream's term divides the squared gap of its step means by 2 std^2 and an ode stream's is the plain
+    # velocity MSE; their ratio changes by orders of magnitude from step to step, so no single beta suits both.
+    if "ode" in sde_types and sde_types != {"ode"} and _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-kl-beta {args.diffusion_kl_beta[None]} covers ode and scored streams, whose KL terms "
+            'differ in scale; give one per stream, e.g. "<scored stream>=0.04,<ode stream>=0.0001"'
+        )
 
 
 def validate_loss_hook_paths(args) -> None:
@@ -2054,10 +2286,24 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
+def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
+    """--fsdp-flow-shift's values, and under DMD2, whose critic noises every stream, a shift for each of them."""
+    shifts = args.fsdp_flow_shift or {}
+    if not all(math.isfinite(shift) and shift > 0 for shift in shifts.values()):
+        raise ValueError(f"--fsdp-flow-shift values must be finite and positive, got {args.fsdp_flow_shift}")
+    if args.loss_type == "dmd2" and not set(streams) <= set(shifts):
+        raise ValueError(
+            f"--loss-type dmd2 noises every stream on the critic's sigma grid: --fsdp-flow-shift takes a shift for "
+            f"each of {list(streams)}, got {args.fsdp_flow_shift}"
+        )
+
+
 def validate_dmd2_args(args) -> None:
     if args.loss_type != "dmd2":
         if args.critic_load is not None or args.critic_lr is not None:
             raise ValueError("--critic-load and --critic-lr configure the critic group of --loss-type dmd2")
+        if args.dmd2_pdmd:
+            raise ValueError("--dmd2-pdmd projects the student update of --loss-type dmd2")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
@@ -2065,8 +2311,6 @@ def validate_dmd2_args(args) -> None:
         raise ValueError(
             f"--loss-type dmd2 requires --dmd2-teacher-guidance-scale >= 1, got {args.dmd2_teacher_guidance_scale}"
         )
-    if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
-        raise ValueError("--loss-type dmd2 requires a visual --fsdp-flow-shift for the critic's sigma grid")
     min_sigma, max_sigma = args.dmd2_score_sigma_range
     if not 0 <= min_sigma < max_sigma <= 1:
         raise ValueError(f"--dmd2-score-sigma-range needs 0 <= MIN < MAX <= 1, got {min_sigma} {max_sigma}")
@@ -2075,9 +2319,9 @@ def validate_dmd2_args(args) -> None:
             "--loss-type dmd2 samples the student unguided; set --diffusion-guidance-scale 1.0 "
             "and drop --diffusion-true-cfg-scale"
         )
-    if args.use_lora or args.teacher_lora_adapter_paths is not None:
+    if args.teacher_lora_adapter_paths is not None:
         raise ValueError(
-            "--loss-type dmd2 trains the full student and critic; drop --use-lora and --teacher-lora-adapter-path"
+            "--loss-type dmd2 takes its teacher from --teacher-load alone; drop --teacher-lora-adapter-path"
         )
     if args.ref_mode != "none":
         raise ValueError("--loss-type dmd2 uses no reference model; drop --ref-mode and --diffusion-kl-beta")
@@ -2205,10 +2449,19 @@ def miles_validate_args(args):
         )
     if len(set(args.update_weight_target_modules)) != len(args.update_weight_target_modules):
         raise ValueError(f"--update-weight-target-module has duplicates: {args.update_weight_target_module!r}")
+    untrained_modules = sorted(set(args.hf_checkpoint_component) - set(args.update_weight_target_modules))
+    if untrained_modules:
+        raise ValueError(
+            f"--hf-checkpoint-component names {untrained_modules}, which --update-weight-target-module "
+            f"{args.update_weight_target_module!r} does not train"
+        )
+    args.hf_checkpoint_components = {
+        module_name: args.hf_checkpoint_component.get(module_name, module_name)
+        for module_name in args.update_weight_target_modules
+    }
     validate_loss_hook_paths(args)
     validate_reference_model_args(args)
     validate_actor_lora_adapter(args)
-    validate_score_centering_args(args)
 
     if args.wandb_log_image_interval < 1:
         raise ValueError(f"wandb_log_image_interval must be >= 1, got {args.wandb_log_image_interval}")
@@ -2242,6 +2495,7 @@ def miles_validate_args(args):
         args.train_pipeline_config_path = f"{cfg_cls.__module__}.{cfg_cls.__qualname__}"
     if args.model_backend_path is None:
         args.model_backend_path = cfg_cls.model_backend_path
+    args.primary_stream = cfg_cls.primary_stream
     if not cfg_cls.supports_cfg_training and (
         args.diffusion_guidance_scale != 1.0 or args.diffusion_negative_prompt is not None
     ):
@@ -2254,6 +2508,27 @@ def miles_validate_args(args):
         raise ValueError(
             f"{cfg_cls.__name__} trains --diffusion-task {list(cfg_cls.tasks)}, got {args.diffusion_task!r}"
         )
+    # --config sets every key the parser does not define; a stream list typed there would be overwritten below.
+    already_set = [name for name in _STREAM_LIST_KEYS if name in vars(args)]
+    if already_set:
+        raise ValueError(
+            f"{already_set} is already set: a run's extra streams come from the model family "
+            f"({cfg_cls.__name__}.forward_extra_streams), and --rollout-extra-streams is gone"
+        )
+    if hasattr(cfg_cls, "trainable_extra_streams"):
+        raise ValueError(
+            f"{cfg_cls.__name__}.trainable_extra_streams is now forward_extra_streams: the streams the config's "
+            "forward reads besides the primary one"
+        )
+    args.forward_extra_streams = list(cfg_cls.forward_extra_streams)
+    streams = (args.primary_stream, *args.forward_extra_streams)
+    args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls.__name__)
+    args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)
+    args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
+    validate_kl_beta_forms(args)
+    args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
+    validate_score_centering_args(args)
+    validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
     if args.use_lora and args.lora_target_modules is None:
         args.lora_target_modules = list(cfg_cls.lora_target_modules)
@@ -2320,13 +2595,11 @@ def miles_validate_args(args):
         if "visual" not in args.fsdp_supervised_streams:
             # The visual sigma picks the DiT component and the sigma-bucket metrics.
             raise ValueError("--fsdp-supervised-streams must include visual")
-        if not all(math.isfinite(shift) and shift > 0 for shift in args.fsdp_flow_shift.values()):
-            raise ValueError(f"--fsdp-flow-shift values must be finite and positive, got {args.fsdp_flow_shift}")
         if args.n_samples_per_prompt != 1:
             raise ValueError("--loss-type sft_loss requires --n-samples-per-prompt 1")
         if args.eval_interval is not None:
             raise ValueError("--loss-type sft_loss does not support --eval-interval (no rollout engines)")
-        if args.diffusion_kl_beta > 0:
+        if any(beta > 0 for beta in args.diffusion_kl_beta.values()):
             raise ValueError("--loss-type sft_loss does not support --diffusion-kl-beta")
         if args.diffusion_recompute_old_log_prob:
             raise ValueError("--loss-type sft_loss does not support --diffusion-recompute-old-log-prob")
@@ -2337,7 +2610,10 @@ def miles_validate_args(args):
 
     is_nft = args.loss_type == "nft"
     if is_nft:
-        if args.diffusion_noise_level == 0 and args.diffusion_sde_type != "ode":
+        if any(
+            args.diffusion_noise_level[stream_name] == 0 and sde_type != "ode"
+            for stream_name, sde_type in args.diffusion_sde_type.items()
+        ):
             raise ValueError("--loss-type nft with --diffusion-noise-level 0 requires --diffusion-sde-type ode")
         if args.diffusion_nft_beta <= 0:
             raise ValueError(f"--diffusion-nft-beta must be > 0, got {args.diffusion_nft_beta}")
@@ -2355,7 +2631,7 @@ def miles_validate_args(args):
 
     if is_nft and not (args.use_ema and args.rollout_weights == "ema"):
         raise ValueError("--loss-type nft samples and trains against pi_old; set --use-ema --rollout-weights ema")
-    if args.diffusion_kl_beta > 0 and args.ref_mode == "none":
+    if any(beta > 0 for beta in args.diffusion_kl_beta.values()) and args.ref_mode == "none":
         raise ValueError("--diffusion-kl-beta > 0 requires a reference model; set --ref-mode lora_base or ref")
 
     if args.dump_details is not None:
@@ -2424,6 +2700,12 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-batch-size must be positive, got {args.hpsv3_batch_size}")
     if args.hpsv3_num_gpus_per_worker < 0:
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
+    if args.clap_num_workers <= 0:
+        raise ValueError(f"--clap-num-workers must be positive, got {args.clap_num_workers}")
+    if args.clap_batch_size <= 0:
+        raise ValueError(f"--clap-batch-size must be positive, got {args.clap_batch_size}")
+    if args.clap_num_gpus_per_worker < 0:
+        raise ValueError(f"--clap-num-gpus-per-worker must be non-negative, got {args.clap_num_gpus_per_worker}")
 
     colocated_reward_workers = {
         name: num_workers
@@ -2431,6 +2713,7 @@ def miles_validate_args(args):
             ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
+            ("clap", args.clap_reward_colocate, args.clap_num_workers),
         )
         if colocate
     }
@@ -2458,24 +2741,46 @@ def miles_validate_args(args):
         args.eval_function_path = args.rollout_function_path
 
     # cps/ode log_probs drop Gaussian constants on both the engine and trainer sides.
-    if args.diffusion_sde_type in ("cps", "ode"):
-        args.diffusion_log_prob_no_const = True
+    args.diffusion_log_prob_no_const = {
+        stream_name: args.diffusion_log_prob_no_const or sde_type in ("cps", "ode")
+        for stream_name, sde_type in args.diffusion_sde_type.items()
+    }
     validate_train_sde_backend(args)
 
     # The train-side scorer must replicate the rollout dynamics; derive it from the same knob.
+    scored_sde_types = {
+        stream_name: sde_type for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode"
+    }
     if args.sde_step_backend_path is None:
         sde_step_backends = {
             "sde": "miles.backends.fsdp_utils.sde_step_backend.FlowSdeStepBackend",
             "cps": "miles.backends.fsdp_utils.sde_step_backend.CpsSdeStepBackend",
-            # NFT does not use the placeholder backend.
-            "ode": "miles.backends.fsdp_utils.sde_step_backend.FlowSdeStepBackend",
         }
-        if args.diffusion_sde_type not in sde_step_backends:
+        if not set(scored_sde_types.values()) <= set(sde_step_backends):
             raise ValueError(
-                f"no train-side sde step backend for --diffusion-sde-type {args.diffusion_sde_type!r}; "
+                f"no train-side sde step backend for --diffusion-sde-type {args.diffusion_sde_type}; "
                 f"implemented: {sorted(sde_step_backends)}; pass --sde-step-backend-path for a custom one"
             )
-        args.sde_step_backend_path = sde_step_backends[args.diffusion_sde_type]
+        args.sde_step_backend_path = {
+            stream_name: sde_step_backends[sde_type] for stream_name, sde_type in scored_sde_types.items()
+        }
+    else:
+        args.sde_step_backend_path = dict.fromkeys(scored_sde_types, args.sde_step_backend_path)
+
+    def rollout_sde_kernel(stream_name: str) -> dict[str, Any]:
+        return {
+            "rollout_sde_type": args.diffusion_sde_type[stream_name],
+            "rollout_noise_level": args.diffusion_noise_level[stream_name],
+            "rollout_log_prob_no_const": args.diffusion_log_prob_no_const[stream_name],
+        }
+
+    # The request's top-level fields carry the primary stream's settings, which every extra stream inherits; only a
+    # stream with other settings is sent its own, and the engine echoes the settings it applied to it.
+    args.rollout_extra_stream_sde_args = {
+        stream_name: rollout_sde_kernel(stream_name)
+        for stream_name in args.forward_extra_streams
+        if rollout_sde_kernel(stream_name) != rollout_sde_kernel(args.primary_stream)
+    }
 
     if args.num_steps_per_rollout is not None:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
@@ -2534,6 +2839,8 @@ def miles_validate_args(args):
         with open(args.custom_config_path) as f:
             data = yaml.safe_load(f) or {}
         for k, v in data.items():
+            if k in _STREAM_LIST_KEYS:
+                raise ValueError(f"--custom-config-path sets {k}: a run's extra streams come from the model family")
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from safetensors.torch import load
+
+if TYPE_CHECKING:
+    from miles.utils.output_store import StoredTensor
 
 
 def decode_tensor(data: bytes) -> torch.Tensor:
@@ -36,6 +39,11 @@ class CondKwargs:
     # MiniMax H3 packed-sequence replay metadata (from rollout denoising_env).
     h3_packed_layout: dict | None = None
     h3_token_tags: torch.Tensor | None = None
+    # MiniMax H3 Ref2VA: the request's reference rows as the rollout fed them, and their times (1 is clean).
+    h3_reference_visual: torch.Tensor | None = None
+    h3_reference_audio: torch.Tensor | None = None
+    h3_reference_visual_timestep: float | None = None
+    h3_reference_audio_timestep: float | None = None
     # Krea2: joint text+image 3-axis RoPE coordinates (seq_len, 3).
     pos: torch.Tensor | None = None
     # Cosmos3: token-level conditioning (no separate text encoder).
@@ -59,6 +67,33 @@ class DiTTrajectory:
     sigmas: torch.Tensor | None = None
     # [K] original step index of each latent; None means the full 0..T trajectory.
     latent_step_indices: torch.Tensor | None = None
+
+
+@dataclass
+class RolloutStreamData:
+    """One latent stream's rollout data; the primary stream's is the same three fields at a response's top level."""
+
+    rollout_log_probs: torch.Tensor | None = None
+    rollout_debug_tensors: RolloutDebugTensors | None = None
+    dit_trajectory: DiTTrajectory | None = None
+    # An extra stream's rollout settings as the engine applied them, echoed in its response.
+    rollout_sde_kernel: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class GeneratedMedia:
+    """What one sample generated, by stream name; the record every reward scores.
+
+    ``visual`` is ``Sample.generated_output`` and ``audio`` is ``Sample.generated_audio``, renamed only in
+    `Sample.generated_media`. With ``--use-output-store`` a tensor field is a ``StoredTensor`` until a reward actor
+    reads it.
+    """
+
+    # [C, F, H, W]; F == 1 for an image.
+    visual: torch.Tensor | StoredTensor | None = None
+    # [C, L] waveform at audio_sample_rate.
+    audio: torch.Tensor | StoredTensor | None = None
+    audio_sample_rate: int | None = None
 
 
 @dataclass
@@ -92,12 +127,16 @@ class Sample:
     # With --use-output-store, a StoredTensor from generation until its reward, then None (or a tensor kept for media).
     generated_output: torch.Tensor | None = None
     # [C, L] waveform at audio_sample_rate, for engines that also return audio (e.g. H3 t2va).
+    # With --use-output-store it is stored and released with generated_output.
     generated_audio: torch.Tensor | None = None
     audio_sample_rate: int | None = None
     rollout_log_probs: torch.Tensor | None = None
     rollout_debug_tensors: RolloutDebugTensors | None = None
     denoising_env: DenoisingEnv | None = None
     dit_trajectory: DiTTrajectory | None = None
+    # The other latent streams the engine rolled out, by name; rollout_log_probs, rollout_debug_tensors and
+    # dit_trajectory above are the primary stream's.
+    extra_streams: dict[str, RolloutStreamData] = field(default_factory=dict)
     # The output store object holding this sample's stored tensors (a radix_transfer_plugins StoreRef).
     rollout_store_ref: Any | None = None
 
@@ -150,3 +189,12 @@ class Sample:
 
     def get_reward_value(self, args) -> float:
         return self.reward if not args.reward_key else self.reward[args.reward_key]
+
+    @property
+    def generated_media(self) -> GeneratedMedia:
+        """What this sample generated, as rewards score it."""
+        return GeneratedMedia(
+            visual=self.generated_output,
+            audio=self.generated_audio,
+            audio_sample_rate=self.audio_sample_rate,
+        )

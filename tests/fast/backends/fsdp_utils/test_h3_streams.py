@@ -1,9 +1,9 @@
-"""H3 packed forward on the SFT training path, without pretrained weights or encoders.
+"""H3 packed forward on the SFT and rollout training paths, without pretrained weights or encoders.
 
 One H3TrainPipelineConfig trains both tasks through one compute_noise_pred; a ref2va pair adds an audio target and
 references.
 
-    visual-only t2va input (an RL trajectory) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
+    visual-only t2va input (an NFT pair) {"visual": [1, rows, 96]}, timesteps {"visual": [sigma * 1000]}
          │ scatter into the packed video buffer at update_mask; audio rows stay zero at the video time
          ▼
     H3 DiT(hidden_states, audio_hidden_states, timestep = 1 - sigma, ...) over packed rows [0, cu_seqlens[1]);
@@ -11,7 +11,7 @@ references.
          ▼
     {"visual": -pred[:, update_mask]}   same [1, rows, 96] as the SFT target ──► sft_loss_formula
 
-    t2va SFT pair: every row of both streams is a target row
+    t2va SFT or Flow-GRPO pair: every row of both streams is a target row
     latents_input {"visual": [1, rows_v, 96], "audio": [1, rows_a, 32]}, each stream at its own sigma
          ▼
     H3 DiT timestep = (visual t, audio t); text rows follow visual t
@@ -34,13 +34,20 @@ references.
 What each test pins:
   t2va prediction     keeps the batch dim, so the SFT loss accepts it; the DiT sees no padding rows
   t2va joint pair     audio rows reach the DiT unchanged at the audio time; silence returns only "visual"
+  Flow-GRPO pair      the cond built from a rollout env runs the joint forward an SFT pair runs
+  rollout, no audio   an NFT pair keeps its audio rows zero at the video time and predicts only "visual"
   ref2va scatter      target and reference rows land in each stream's buffer, per-row timestep routing,
                       velocity sign, padding trim; for diffusers tuple and Transformer2DModelOutput returns
   audio time          moving the audio timestep leaves every other row's time alone
   silent target       audio rows still reach the DiT at the audio time; only the visual prediction returns
   reference times     taken from conditioning, and clamped to max(target t, reference t) as native H3 does
-  ref2va validation   SFT only (rollout serves t2va); transformer_ref, micro-batch-size 1 and an audio
-                      --fsdp-flow-shift (every H3 SFT) are required
+  ref2va rollout      the rollout cond's reference rows run the forward an SFT pair runs
+  ref2va DMD2 pair    the student's and the critic's batch each scatter the rollout cond's reference rows and
+                      time them against that batch's own two clocks
+  ref2va validation   micro-batch-size 1 and an audio --fsdp-flow-shift (every H3 SFT) are required; the rollout
+                      side is in tests/fast/rollout/test_h3_ref2va_rollout.py
+  DMD2 critic shifts  the two --fsdp-flow-shift values pair the clocks as the rollout's two shifts do; a missing
+                      --diffusion-flow-shift is an error of its own
   tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
   mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
@@ -55,12 +62,14 @@ import pytest
 import torch
 from torch import nn
 
+import miles.backends.fsdp_utils.loss_hub.dmd2 as dmd2
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
-from miles.backends.fsdp_utils.loss_hub.sft import prepare_sft_batch, sft_loss_formula
+from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
 from miles.backends.fsdp_utils.models.diffusers.h3.parallel_plan import FSDP_PARALLEL_PLAN
+from miles.utils.types import CondKwargs, DenoisingEnv
 
 
 class _VisualHead(nn.Module):
@@ -93,7 +102,7 @@ def test_t2va_prediction_matches_the_sft_target_and_skips_padding_rows():
     context = DiffusionLossContext(
         models={"transformer": _VisualHead()},
         train_pipeline_config=config,
-        sde_backend=None,
+        sde_backends={},
         args=Namespace(
             seed=42,
             fsdp_flow_shift={"visual": 3.0},
@@ -104,7 +113,7 @@ def test_t2va_prediction_matches_the_sft_target_and_skips_padding_rows():
         device=torch.device("cpu"),
     )
     batch = [{"latent": {"visual": torch.ones(3, 96)}, "cond_kwargs": cond}]
-    prepared = prepare_sft_batch(context, batch, microbatch_id=0, optim_step_idx=0)
+    prepared = sft_batch(context, batch, microbatch_id=0, optim_step_idx=0)
     prediction = config.compute_noise_pred(
         model=context.models["transformer"],
         latents_input=prepared.latents,
@@ -249,6 +258,149 @@ def test_t2va_joint_pair_feeds_audio_at_its_own_time(has_soundtrack):
         assert output.keys() == {"visual"}
 
 
+def _t2va_layout():
+    # Packed rows: [text 0-1 | video 2-4 | audio 5-6 | pad 7]; t2va has no reference rows.
+    return {
+        "img_pos": torch.tensor([2, 3, 4]),
+        "audio_pos": torch.tensor([5, 6]),
+        "text_pos": torch.tensor([0, 1]),
+        "update_mask": torch.tensor([True, True, True]),
+        "img_position_ids": torch.arange(24.0).view(8, 3),
+        "cu_seqlens": torch.tensor([0, 7, 8]),
+    }
+
+
+def _rollout_cond():
+    """A t2va rollout pair's cond, as the Flow-GRPO, DMD2 and NFT prepare hooks build it from the denoising env."""
+    config, device = H3TrainPipelineConfig(), torch.device("cpu")
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=_t2va_layout(),
+        h3_token_tags=torch.tensor([1, 1, 0, 0, 0, 2, 2, -1]),
+    )
+    return config.collate_cond_for_sample_batch([config.prepare_cond_kwargs(env, device)], device)
+
+
+def test_flow_grpo_pair_runs_the_joint_forward_of_an_sft_pair():
+    """A rollout env carries no soundtrack flag, and the forward reads it once the pair has an audio stream."""
+    sft_cond = {
+        "encoder_hidden_states": torch.ones(1, 2, 8),
+        "h3_packed_layout": _t2va_layout(),
+        "h3_token_tags": torch.tensor([1, 1, 0, 0, 0, 2, 2, -1]),
+        "h3_target_has_soundtrack": True,
+    }
+    latents = {"visual": torch.full((1, 3, 96), 2.0), "audio": torch.full((1, 2, 32), 3.0)}
+    timesteps = {"visual": _timestep(0.25), "audio": _timestep(0.75)}
+    rollout_model, sft_model = _TwoHeads(), _TwoHeads()
+    output = _forward(rollout_model, latents, timesteps, _rollout_cond())
+    sft_output = _forward(sft_model, latents, timesteps, sft_cond)
+    assert output.keys() == sft_output.keys() == {"visual", "audio"}
+    for stream_name, prediction in sft_output.items():
+        assert torch.equal(output[stream_name], prediction)
+    for name, value in sft_model.inputs.items():
+        assert torch.equal(rollout_model.inputs[name], value), name
+
+
+def test_rollout_pair_without_audio_keeps_its_audio_rows_zero_at_the_video_time():
+    """NFT feeds the visual stream alone; the rollout cond's soundtrack flag must not reach its forward."""
+    model = _TwoHeads()
+    output = _forward(model, {"visual": torch.full((1, 3, 96), 2.0)}, {"visual": _timestep(0.25)}, _rollout_cond())
+    assert output.keys() == {"visual"}
+    assert not model.inputs["audio_hidden_states"].any()
+    assert torch.allclose(_row_timesteps(model), torch.full((7,), 0.75))
+
+
+def test_ref2va_rollout_pair_runs_the_forward_of_an_sft_pair():
+    """The engine returns the reference rows it fed; the trained forward must scatter them as SFT's does."""
+    latents, timesteps, sft_cond = _case()
+    config, device = H3TrainPipelineConfig(), torch.device("cpu")
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=sft_cond["h3_packed_layout"],
+        h3_token_tags=sft_cond["h3_token_tags"],
+        h3_reference_visual=sft_cond["h3_reference_visual"],
+        h3_reference_audio=sft_cond["h3_reference_audio"],
+        h3_reference_visual_timestep=sft_cond["h3_reference_visual_timestep"],
+        h3_reference_audio_timestep=sft_cond["h3_reference_audio_timestep"],
+    )
+    rollout_cond = config.collate_cond_for_sample_batch([config.prepare_cond_kwargs(env, device)], device)
+    rollout_model, sft_model = _TwoHeads(), _TwoHeads()
+    output = _forward(rollout_model, latents, timesteps, rollout_cond)
+    sft_output = _forward(sft_model, latents, timesteps, sft_cond)
+    assert output.keys() == sft_output.keys() == {"visual", "audio"}
+    for name in output:
+        assert torch.equal(output[name], sft_output[name])
+    for name, value in sft_model.inputs.items():
+        assert torch.equal(rollout_model.inputs[name], value), name
+    # A t2va rollout cond pins no rows, so its forward takes the reference-free path.
+    assert "h3_reference_visual" not in _rollout_cond()
+
+
+def test_ref2va_dmd2_pair_feeds_the_student_and_the_critic_the_reference_rows():
+    """Both DMD2 prepare hooks build their cond from the rollout env, so each forward scatters the references and
+    times them against its own two clocks: the student's rollout times, the critic's draw on its sigma grid."""
+    latents, timesteps, sft_cond = _case()
+    config, layout = H3TrainPipelineConfig(), sft_cond["h3_packed_layout"]
+    env = CondKwargs(
+        encoder_hidden_states=[torch.ones(2, 8)],
+        h3_packed_layout=layout,
+        h3_token_tags=sft_cond["h3_token_tags"],
+        h3_reference_visual=sft_cond["h3_reference_visual"],
+        h3_reference_audio=sft_cond["h3_reference_audio"],
+        # Below every time the two batches use, so the reference rows show the clamp.
+        h3_reference_visual_timestep=0.0,
+        h3_reference_audio_timestep=0.0,
+    )
+    pair = {
+        "latent": {name: latent[0] for name, latent in latents.items()},
+        "x0": {name: torch.zeros_like(latent[0]) for name, latent in latents.items()},
+        "timestep": {name: timestep[0] for name, timestep in timesteps.items()},
+        "sigma": {name: timestep[0] / 1000.0 for name, timestep in timesteps.items()},
+        "denoising_env": DenoisingEnv(pos_cond_kwargs=env, neg_cond_kwargs=None),
+        "sample_index": 0,
+        "step_index": 0,
+    }
+    ctx = DiffusionLossContext(
+        models={"transformer": _TwoHeads()},
+        train_pipeline_config=config,
+        sde_backends={},
+        args=Namespace(
+            seed=7,
+            micro_batch_size=1,
+            num_steps_per_rollout=2,
+            fsdp_flow_shift={"visual": 5.0, "audio": 1.25},
+            fsdp_supervised_streams=["visual", "audio"],
+            log_loss_sigma_bucket=0,
+            dmd2_teacher_guidance_scale=1.0,
+            dmd2_score_sigma_range=[0.02, 0.98],
+            dmd2_critic_loss_space="x0",
+            dmd2_critic_scoring="reuse-critic-step",
+        ),
+        forward_dtype=torch.float32,
+        device=torch.device("cpu"),
+        rollout_id=0,
+        dp_rank=0,
+    )
+    student = dmd2.generator_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0)
+    critic = dmd2.prepare_critic_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0).actor
+    assert critic.timesteps["visual"] != student.timesteps["visual"]
+
+    for prepared in (student, critic):
+        model = _TwoHeads()
+        output = _forward(model, prepared.latents, prepared.timesteps_for_model, prepared.pos_cond)
+        assert output.keys() == {"visual", "audio"}
+        row_times = _row_timesteps(model)
+        for name, input_key, mask_key, positions_key in (
+            ("visual", "hidden_states", "update_mask", "img_pos"),
+            ("audio", "audio_hidden_states", "audio_update_mask", "audio_pos"),
+        ):
+            mask = layout[mask_key]
+            assert torch.equal(model.inputs[input_key][:, mask], prepared.latents[name])
+            assert torch.equal(model.inputs[input_key][:, ~mask], sft_cond[f"h3_reference_{name}"][None])
+            stream_time = 1.0 - prepared.timesteps[name] / 1000.0
+            assert torch.allclose(row_times[layout[positions_key]], stream_time.expand(len(mask)))
+
+
 @pytest.mark.parametrize("as_tuple", [False, True])
 def test_ref2va_scatter_independent_timesteps_and_velocity_direction(as_tuple):
     latents, timesteps, cond = _case()
@@ -338,7 +490,7 @@ def _sft_args(**overrides):
                 "diffusion_task": "ref2va",
                 "loss_type": "sft_loss",
                 "train_only": True,
-                "update_weight_target_modules": ["transformer_ref"],
+                "hf_checkpoint_components": {"transformer": "transformer_ref"},
                 "micro_batch_size": 1,
                 "fsdp_flow_shift": {"visual": 8.0, "audio": 3.0},
                 "seed": 42,
@@ -353,8 +505,6 @@ def _sft_args(**overrides):
 @pytest.mark.parametrize(
     "overrides,message",
     [
-        ({"loss_type": "policy_loss", "train_only": False, "use_lora": True, "lora_ipc_weight_sync": True}, "t2va"),
-        ({"update_weight_target_modules": ["transformer"]}, "transformer_ref"),
         ({"micro_batch_size": 2}, "micro-batch-size 1"),
         ({"fsdp_flow_shift": {"visual": 8.0}}, "audio"),
         ({"fsdp_flow_shift": None}, "audio"),
@@ -363,6 +513,37 @@ def _sft_args(**overrides):
 def test_ref2va_validation_rejects_incompatible_training_settings(overrides, message):
     with pytest.raises(ValueError, match=message):
         H3TrainPipelineConfig.validate_args(_sft_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("critic_shifts", "rollout_shift", "message"),
+    [
+        ({"visual": 5.0, "audio": 1.25}, 12.0, None),
+        ({"visual": 5.0, "audio": 3.0}, 12.0, "to equal --diffusion-flow-shift : --diffusion-audio-flow-shift"),
+        # The trainer does not know the engine's own video shift.
+        ({"visual": 5.0, "audio": 1.25}, None, "H3 DMD2 needs --diffusion-flow-shift:"),
+    ],
+)
+def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shifts, rollout_shift, message):
+    """The teacher is scored at one grid index read through both shifts; off the rollout's pairing it never ran."""
+    args = Namespace(
+        loss_type="dmd2",
+        diffusion_task="t2va",
+        hf_checkpoint_components={"transformer": "transformer"},
+        micro_batch_size=1,
+        fsdp_flow_shift=critic_shifts,
+        diffusion_flow_shift=rollout_shift,
+        diffusion_audio_flow_shift=3.0,
+        debug_rollout_only=False,
+        custom_generate_function_path=None,
+        sglang_model_variant=None,
+        sglang_model_subfolder=None,
+    )
+    if message is None:
+        H3TrainPipelineConfig.validate_args(args)
+    else:
+        with pytest.raises(ValueError, match=message):
+            H3TrainPipelineConfig.validate_args(args)
 
 
 def _tiny_diffusers_h3(forward_dtype):
@@ -406,14 +587,14 @@ def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
     latents, _, cond = _case()
     batch = [{"latent": {name: latent[0] for name, latent in latents.items()}, "cond_kwargs": cond}]
     context = DiffusionLossContext(
-        models={"transformer_ref": model},
+        models={"transformer": model},
         train_pipeline_config=config,
-        sde_backend=None,
+        sde_backends={},
         args=args,
         forward_dtype=forward_dtype,
         device=torch.device("cpu"),
     )
-    prepared = prepare_sft_batch(context, batch, microbatch_id=0, optim_step_idx=0)
+    prepared = sft_batch(context, batch, microbatch_id=0, optim_step_idx=0)
     autocast_enabled = forward_dtype != torch.float32 and config.enable_autocast
     with torch.autocast("cpu", dtype=forward_dtype, enabled=autocast_enabled):
         prediction = config.compute_noise_pred(
@@ -432,7 +613,7 @@ def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
         "visual": torch.Size((1, 2, 96)),
         "audio": torch.Size((1, 3, 32)),
     }
-    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer_ref"], sigma_buckets=5)
+    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer"], sigma_buckets=5)
     loss = sft_loss_formula(
         context,
         batch,

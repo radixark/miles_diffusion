@@ -39,6 +39,7 @@ SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "dmd2_x0_mean": MetricReduce.MEAN,
     "dmd2_x0_std": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
@@ -53,7 +54,24 @@ STEP_SCHEMA = {
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
+}
+
+
+# Also logged per latent stream, as <key>_<stream>, by a run over several streams.
+STREAM_SCHEMA = {
+    "loss": MetricReduce.MEAN,
+    "kl_loss": MetricReduce.MEAN,
+    "log_prob_mean_abs_diff": MetricReduce.MEAN,
+    "model_output_mean_abs_diff": MetricReduce.MEAN,
+    "x0_mean_abs_diff": MetricReduce.MEAN,
+    "dmd2_grad_abs_mean": MetricReduce.MEAN,
+    "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
+    "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
+    "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
+    "dmd2_x0_mean": MetricReduce.MEAN,
+    "dmd2_x0_std": MetricReduce.MEAN,
 }
 
 
@@ -81,9 +99,14 @@ def new_metric_buffer(
     components: Collection[str],
     sigma_buckets: int = 0,
     num_rollout_steps: int = 0,
+    streams: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
 ) -> MetricBuffer:
-    """Buffer for one optimizer step, reducing over the DP group."""
+    """Buffer for one optimizer step, reducing over the DP group.
+
+    A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
+    rollout ``streams`` also logs each one's own STREAM_SCHEMA keys.
+    """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
         for step_index in range(num_rollout_steps):
@@ -93,9 +116,14 @@ def new_metric_buffer(
     for stream_name in ("visual", "audio"):
         for bucket in range(sigma_buckets):
             schema[sigma_bucket_key(stream_name, bucket, sigma_buckets)] = MetricReduce.MEAN
-    for component in components if len(components) > 1 else ():
-        schema[f"log_prob_mean_abs_diff_{component}"] = MetricReduce.MEAN
-        schema[f"model_output_mean_abs_diff_{component}"] = MetricReduce.MEAN
+    if len(components) > 1:
+        for component in components:
+            schema[f"log_prob_mean_abs_diff_{component}"] = MetricReduce.MEAN
+            schema[f"model_output_mean_abs_diff_{component}"] = MetricReduce.MEAN
+    if len(streams) > 1:
+        for stream_name in streams:
+            for key, reduce in STREAM_SCHEMA.items():
+                schema[f"{key}_{stream_name}"] = reduce
     # Mixed-resolution rollouts: the train-vs-rollout log-prob drift per resolution, so a
     # RoPE / img_shapes mismatch at one bucket cannot hide in the average. Declared up front
     # because the reduction packs a layout every rank agrees on; a rank that saw no pair of
@@ -129,8 +157,9 @@ def record_rollout_train_abs_diff(
     train: torch.Tensor,
     rollout: torch.Tensor,
     component: str | None = None,
+    stream: str | None = None,
 ) -> None:
-    """Record the train-vs-rollout deviation, also split by `component` when given."""
+    """Record the train-vs-rollout deviation, also split by `component` and by `stream` when given."""
     bsz = train.shape[0]
     reference = rollout.reshape(bsz, -1).float()
     diff = (train.reshape(bsz, -1).float() - reference).abs()
@@ -138,5 +167,6 @@ def record_rollout_train_abs_diff(
     metrics.emit_max(f"{prefix}_max_abs_diff", worst)
     metrics.emit_mean(f"{prefix}_mean_abs_diff", total=total, count=count)
     metrics.emit_max(f"{prefix}_rel_max", worst / (reference.abs().max() + 1e-30))
-    if component is not None:
-        metrics.emit_mean(f"{prefix}_mean_abs_diff_{component}", total=total, count=count)
+    for suffix in (component, stream):
+        if suffix is not None:
+            metrics.emit_mean(f"{prefix}_mean_abs_diff_{suffix}", total=total, count=count)

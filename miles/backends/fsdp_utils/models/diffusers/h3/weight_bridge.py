@@ -1,5 +1,5 @@
-"""H3 train->rollout weight transform: the Diffusers weights the trainer holds -> the FL2VA native layout
-GRPO rollouts load."""
+"""H3 train->rollout weight transform: the Diffusers weights the trainer holds -> the native layout rollouts
+load. The FL2VA and Ref2VA partitions share it."""
 
 import re
 from collections import defaultdict
@@ -61,7 +61,8 @@ def _diffusers_h3_checkpoint(
 
 
 def _to_fl2va(name: str, full: torch.Tensor, model) -> list[tuple[str, torch.Tensor]]:
-    """Rewrite one Diffusers H3 weight into the FL2VA native checkpoint layout the rollout DiT loads.
+    """Rewrite one Diffusers H3 weight into the native checkpoint layout the rollout DiT loads (FL2VA's, which
+    Ref2VA shares).
 
     Each weight goes through sglang-d's own Diffusers converter (native names, SwiGLU [value, gate] ->
     [gate, value]). FL2VA fuses an attention's to_q / to_k / to_v into one qkv_proj, and each weight arrives
@@ -81,5 +82,5 @@ def _to_fl2va(name: str, full: torch.Tensor, model) -> list[tuple[str, torch.Ten
     return [(fused_name, torch.stack([q, k, v], dim=1).flatten(0, 2))]
 
 
-# every H3 weight: rollouts load the FL2VA native partition, not the Diffusers layout the trainer holds
+# every H3 weight: rollouts load a native partition (FL2VA or Ref2VA), not the Diffusers layout the trainer holds
 register_param_transform("h3", lambda name, param: True, _to_fl2va)

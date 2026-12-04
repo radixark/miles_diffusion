@@ -48,6 +48,18 @@ class TestRolloutPatchGroups:
         assert "ltx" in mp._ROLLOUT_PATCH_APPLIERS
 
 
+class TestLtxPatchGroups:
+    # The LTX group only turns AV cross-attention off, for the video-only training forward.
+    def test_group_applies_its_patches(self, monkeypatch):
+        from miles.backends.sglang_diffusion_utils.monkey_patches import patch_ltx2_disable_av_cross
+
+        calls = []
+        monkeypatch.setattr(patch_ltx2_disable_av_cross, "apply", lambda: calls.append("disable_av_cross"))
+        monkeypatch.setenv(mp.ROLLOUT_PATCH_GROUPS_ENV, "ltx")
+        mp.apply_env_selected_rollout_patches()
+        assert calls == ["disable_av_cross"]
+
+
 class TestValidateRolloutPatchGroups:
     # The arg-validation entry point behind --rollout-patch-group:
     #   --rollout-patch-group "qwen_image,ltx"  ──► registered appliers ──► pass

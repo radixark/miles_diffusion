@@ -1,8 +1,9 @@
 """Disable LTX A2V/V2A cross-attention in sglang rollout (video-only parity).
 
-Miles ltx_core train forward is video-only; the sglang LTX rollout otherwise
-runs audio-video cross-attention. This injects the disable flags into the DiT
-forward so the rollout video branch matches train.
+The ltx family trains the video-only ltx_core forward; the sglang LTX rollout
+otherwise runs audio-video cross-attention. This injects the disable flags into
+the DiT forward so the rollout video branch matches train. The ltx_av family
+trains the joint forward and runs without this patch.
 """
 
 from __future__ import annotations

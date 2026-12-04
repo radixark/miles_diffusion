@@ -5,7 +5,8 @@ from typing import Any
 import torch
 
 from miles.ray.data_conversion_hub import labels_rollout_resolution
-from miles.utils.types import RolloutDebugTensors, Sample
+from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
+from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
 @labels_rollout_resolution
@@ -15,38 +16,30 @@ def expand_samples_to_train_pairs(
     rewards: list[float],
     raw_rewards: list[float],
 ) -> dict[str, Any]:
-    """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...)."""
+    """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...).
+
+    A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
+    """
     train_data: list[dict[str, Any]] = []
     for sample, rew, raw_r in zip(samples, rewards, raw_rewards, strict=True):
-        traj, denoising_env, rollout_log_probs = _sample_required_inputs(sample)
+        if sample.denoising_env is None:
+            raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
             sample,
             reward=rew,
             raw_reward=raw_r,
-            denoising_env=denoising_env,
+            denoising_env=sample.denoising_env,
         )
-        per_timestep_features, idx = _build_per_timestep_features(
-            sample,
-            traj=traj,
-            rollout_log_probs=rollout_log_probs,
-        )
-        pair_debug_steps = None
-        if sample.rollout_debug_tensors is not None:
-            pair_debug_steps = _slice_rollout_debug_for_train_pairs(sample.rollout_debug_tensors, sde_idx=idx)
-        sample_t_steps = len(per_timestep_features["latent"])
-        if pair_debug_steps is not None and len(pair_debug_steps) != sample_t_steps:
-            raise ValueError(
-                f"rollout_debug_tensors step count {len(pair_debug_steps)} != train pairs {sample_t_steps} "
-                f"(sample_index={sample.index})"
-            )
-
-        for t in range(sample_t_steps):
-            pair: dict[str, Any] = {
-                **per_sample_features,
-                **{key: _to_cpu(tensor[t]) for key, tensor in per_timestep_features.items()},
-            }
-            if pair_debug_steps is not None:
-                pair["rollout_debug_tensors"] = pair_debug_steps[t]
+        stream_steps = {
+            stream_name: _build_stream_steps(sample, stream_rollout)
+            for stream_name, stream_rollout in stream_rollouts(args, sample).items()
+        }
+        # The engine rolls every stream out over the same SDE steps, so the streams' step lists line up.
+        for step_by_stream in zip(*stream_steps.values(), strict=True):
+            pair: dict[str, Any] = dict(per_sample_features)
+            for stream_name, per_step in zip(stream_steps, step_by_stream, strict=True):
+                for key, value in per_step.items():
+                    pair.setdefault(key, {})[stream_name] = value
             train_data.append(pair)
 
     if not train_data:
@@ -59,24 +52,30 @@ def _to_cpu(value):
     return value.detach().cpu() if isinstance(value, torch.Tensor) else value
 
 
-def _own_row(row):
-    # A view would pickle the whole trajectory into every pair of the shard
-    return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
-
-
-def _sample_required_inputs(sample: Sample):
-    traj = sample.dit_trajectory
-    denoising_env = sample.denoising_env
-    rollout_log_probs = sample.rollout_log_probs
-    if (
-        traj is None
-        or traj.timesteps is None
-        or traj.sigmas is None
-        or denoising_env is None
-        or rollout_log_probs is None
-    ):
-        raise ValueError("Sample missing dit_trajectory timesteps/sigmas, denoising_env, or rollout_log_probs")
-    return traj, denoising_env, rollout_log_probs
+def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> list[dict[str, Any]]:
+    """One stream's per-step pair fields, one dict per selected SDE step."""
+    traj = stream_rollout.dit_trajectory
+    rollout_log_probs = stream_rollout.rollout_log_probs
+    if traj is None or traj.timesteps is None or traj.sigmas is None or rollout_log_probs is None:
+        raise ValueError("Sample missing dit_trajectory timesteps/sigmas or rollout_log_probs")
+    per_timestep_features, idx = _build_per_timestep_features(
+        sample,
+        traj=traj,
+        rollout_log_probs=rollout_log_probs,
+    )
+    steps = [{key: _to_cpu(tensor[t]) for key, tensor in per_timestep_features.items()} for t in range(len(idx))]
+    pair_debug_steps = None
+    if stream_rollout.rollout_debug_tensors is not None:
+        pair_debug_steps = _slice_rollout_debug_for_train_pairs(stream_rollout.rollout_debug_tensors, sde_idx=idx)
+    if pair_debug_steps is not None:
+        if len(pair_debug_steps) != len(steps):
+            raise ValueError(
+                f"rollout_debug_tensors step count {len(pair_debug_steps)} != train pairs {len(steps)} "
+                f"(sample_index={sample.index})"
+            )
+        for per_step, debug_step in zip(steps, pair_debug_steps, strict=True):
+            per_step["rollout_debug_tensors"] = debug_step
+    return steps
 
 
 def _build_per_sample_features(
@@ -125,7 +124,7 @@ def _build_per_timestep_features(
     """
     sde_idx = (sample.train_metadata or {}).get("sde_step_indices")
     assert sde_idx is not None, "SDE step indices are required for training"
-    # Keep producer dtype: the train actor casts on consumption (loss_hub _stack_pair_field).
+    # Keep producer dtype: the train actor casts on consumption (stack_train_pair_field).
     all_latents = traj.latents
     timesteps = traj.timesteps
     sigmas = traj.sigmas
@@ -145,8 +144,8 @@ def _build_per_timestep_features(
 
     idx = torch.as_tensor(sde_idx, dtype=torch.long)
     features = {
-        "latent": [_own_row(all_latents[position[int(s)]]) for s in sde_idx],
-        "next_latent": [_own_row(all_latents[position[int(s) + 1]]) for s in sde_idx],
+        "latent": [own_row(all_latents[position[int(s)]]) for s in sde_idx],
+        "next_latent": [own_row(all_latents[position[int(s) + 1]]) for s in sde_idx],
         "timestep": timesteps[idx],
         "sigma": sigmas[idx],
         "next_sigma": sigmas[idx + 1],
@@ -179,7 +178,7 @@ def _slice_rollout_debug_for_train_pairs(
             continue
         tensor = _to_cpu(tensor)
         if sde_idx is not None:
-            tensor = [_own_row(tensor[int(s)]) for s in sde_idx]
+            tensor = [own_row(tensor[int(s)]) for s in sde_idx]
         indexed[train_pair_key] = tensor
 
     if not indexed:
