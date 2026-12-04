@@ -228,8 +228,8 @@ def _sdpa(query, key, value):
 def _gathered_key_value_attention(query, key, value, ring_group, lengths, local_attention_fn):
     """Each member attends its own queries over every member's keys and values, gathered whole.
 
-    The exact attention with no log-sum-exp merge, for any shard lengths. A member holds the full keys and values
-    while it attends, where rotating them holds one shard at a time.
+    The exact attention with no log-sum-exp merge, for any shard lengths. A member holds every member's keys and
+    values while it attends.
     """
     ring_rank = dist.get_group_rank(ring_group, dist.get_rank())
     real_rows = _locate_real_rows(lengths, query.device)

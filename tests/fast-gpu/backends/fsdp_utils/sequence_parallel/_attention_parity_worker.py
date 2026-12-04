@@ -162,7 +162,7 @@ def main():
     args = parser.parse_args()
     gathered = args.ulysses_degree < SP_SIZE and (args.gather_key_value or args.sequence_length % SP_SIZE != 0)
     if not gathered:
-        # an even split keeps rotating: gathering would hold every member's keys and values
+        # an even split keeps the rotating ring stage it had
         attention._gathered_key_value_attention = _fail_on_gathering
 
     if args.deterministic:
