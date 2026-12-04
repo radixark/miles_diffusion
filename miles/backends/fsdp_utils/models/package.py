@@ -1,10 +1,12 @@
 """Model package protocol consumed by ``MilesModelBackend``.
 
-Each native model family is a Python package under ``models/<family>/`` with:
+Each native model family is a Python package under ``models/native/<family>/`` with:
 
   - ``loading`` — checkpoint resolution and ``load_component(component,
     checkpoint_path=..., master_dtype=..., materialize_weights=...)``;
-    distributed rank selection stays outside the package
+    distributed rank selection stays outside the package. Optional
+    ``safetensors_files(component, checkpoint_path=...)``: the files every
+    rank reads its own shards from, as ``BaseModelBackend.safetensors_files``
   - ``modeling`` — ``enable_gradient_checkpointing``,
     optional ``flash_attention_entrypoints`` / ``required_flash_kernel_label``
   - ``parallel_plan`` — ``FSDP_PARALLEL_PLAN``, ``sequence_parallel_plan``
