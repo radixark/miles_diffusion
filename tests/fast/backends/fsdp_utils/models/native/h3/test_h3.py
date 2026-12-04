@@ -5,7 +5,9 @@
                        fp32 and bf16 inputs, with and without gradient checkpointing, plain and under the H3 LoRA
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
-    the package    ──► FSDP plan over its own block classes, the native attention backend, no SP plan yet
+    the package    ──► FSDP plan over its own block classes, no SP plan yet
+    attention      ──► SDPA unless an installed flash kernel is selected: then every attention calls it, with
+                       deterministic mode's flag (the real kernels: tests/fast-gpu/.../native/h3)
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -13,6 +15,8 @@ from tests.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 import fnmatch
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -200,8 +204,33 @@ def test_package_plans_and_attention_backend():
     plan = backend.fsdp_parallel_plan(native)
     wrapped = {type(module).__name__ for module in native.modules()} & set(plan.no_split_modules)
     assert wrapped == set(plan.no_split_modules)
-    backend.set_attention_backend(native, "native")
-    with pytest.raises(ValueError, match="not supported"):
-        backend.set_attention_backend(native, "flash")
     with pytest.raises(NotImplementedError, match="sequence parallelism"):
         backend.sequence_parallel_plan(native)
+
+
+def test_a_selected_flash_kernel_runs_every_attention_with_the_deterministic_flag(monkeypatch):
+    """A kernel selected but not called would train on SDPA without a word; one called without the flag would
+    make a deterministic run irreproducible."""
+    deterministic_flags = []
+
+    def flash_attn_func(q, k, v, deterministic=False):
+        deterministic_flags.append(deterministic)
+        # flash-attn 4 returns (out, lse)
+        return modeling.attend_with_sdpa(q, k, v), None
+
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", SimpleNamespace(flash_attn_func=flash_attn_func))
+    backend = MilesModelBackend(_H3Config())
+    reference, native = _tiny_pair()
+    backend.enable_deterministic_attention("_flash_4")
+    backend.set_attention_backend(native, "_flash_4")
+
+    for want, have in zip(reference(**_inputs(), return_dict=False), native(**_inputs()), strict=True):
+        assert torch.equal(have, want)
+    num_attentions = sum(isinstance(module, modeling.Attention) for module in native.modules())
+    assert deterministic_flags == [True] * num_attentions
+
+    backend.set_attention_backend(native, "native")
+    native(**_inputs())
+    assert len(deterministic_flags) == num_attentions
+    with pytest.raises(ValueError, match="not supported"):
+        backend.set_attention_backend(native, "flash")
