@@ -39,12 +39,9 @@ class TrainDataDPSplitter:
     - ``contiguous`` (default): rank r gets one contiguous block of train pairs
       ``[r*pairs_per_rank : (r+1)*pairs_per_rank]``. Since pairs are sample-major,
       this gives rank r a contiguous block of samples.
-    - ``stride``: reproduces the legacy TrainRayActor dispatch, which partitioned
-      *samples* by stride ``range(r, num_samples, dp_size)`` and then tiled them.
-      Used by the ``verify/baseline-batch-parity`` check to confirm the
-      refactored rollout-side dispatch can feed each DP rank the exact same
-      sample set (in the same order) as the old code path, so any residual
-      train-curve difference is attributable to grouping policy, not a bug.
+    - ``stride``: rank r gets the samples ``range(r, num_samples, dp_size)``, so every
+      rank holds samples of several prompts and the ranks stay balanced when the
+      samples of different prompts differ in cost.
     """
 
     def split_by_dp(
@@ -90,12 +87,8 @@ class TrainDataDPSplitter:
     ) -> list[list[dict[str, Any]]]:
         """Assign each sample's pairs to rank ``(sample_position % dp_size)``.
 
-        Mirrors the legacy ``_split_train_data_by_dp`` which did
-        ``partitions = [range(i, num_samples, dp_size) for i in range(dp_size)]``
-        over the per-sample lists. Pairs are sample-major, so grouping by
-        ``sample_index`` in first-seen order recovers sample positions; within a
-        rank the original sample-major order is preserved (so the actor's
-        contiguous micro-batch chunking reproduces the legacy tiles).
+        Pairs are sample-major, so grouping by ``sample_index`` in first-seen order
+        recovers sample positions; within a rank the sample-major order is kept.
         """
         groups: OrderedDict[Any, list[dict[str, Any]]] = OrderedDict()
         for pair in train_data:
@@ -159,14 +152,12 @@ def build_tiled_microbatch_schedule(
     tstep_microbatch: int,
     iter_order: str = "sample_major",
 ) -> list[list[list[int]]]:
-    """Legacy 2D (sample x timestep) tile grouping, as flat-pair-index micro-batches.
+    """2D (sample x timestep) tile grouping, as flat-pair-index micro-batches.
 
-    Reproduces TrainRayActor._run_optim_window: within each optimizer step's window
-    of ``num_samples_per_optim_step`` samples (each carrying ``sde_window_size`` SDE
-    timesteps), chunk samples by ``sample_microbatch`` and timesteps by
-    ``tstep_microbatch``, iterate the chunks per ``iter_order``, and flatten each
-    tile sample-major (matching _forward_tile's ``[sample_indices][:, tstep_indices]``
-    reshape). The flat sample-major pair index of ``(sample_pos, tstep_pos)`` within a
+    Within each optimizer step's window of ``num_samples_per_optim_step`` samples (each
+    carrying ``sde_window_size`` SDE timesteps), chunk samples by ``sample_microbatch``
+    and timesteps by ``tstep_microbatch``, iterate the chunks per ``iter_order``, and
+    flatten each tile sample-major. The flat sample-major pair index of ``(sample_pos, tstep_pos)`` within a
     window is ``sample_pos * sde_window_size + tstep_pos``; ``base`` offsets to the
     optimizer step. Tiles are non-contiguous when ``tstep_microbatch < sde_window_size``.
 
@@ -207,7 +198,7 @@ def reorder_train_pairs_for_tiling(
     tstep_microbatch: int,
     iter_order: str = "sample_major",
 ) -> list[dict[str, Any]]:
-    """Reorder a rank's sample-major train pairs so the legacy sample x timestep tiles are
+    """Reorder a rank's sample-major train pairs so the sample x timestep tiles are
     contiguous; the train actor then reproduces them with a plain contiguous schedule.
     Requires uniform tiles -- a contiguous micro_batch_size cannot express ragged ones."""
     num_samples = len({pair["sample_index"] for pair in train_data})
