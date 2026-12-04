@@ -8,17 +8,29 @@ through float32 (``_select_rows``), which changes their bfloat16 gradients on CU
 
 from __future__ import annotations
 
+import importlib
 import math
+from types import ModuleType
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 
 # A row's modality tag: 0 video, 1 text, 2 audio. Each (timestep, modality) pair owns one row of an AdaLN table.
 MODALITY_NUM = 3
+
+
+def flash_attention_entrypoints(backend: str) -> list[tuple[str, ModuleType, str]]:
+    """The installed flash kernel ``backend`` names, which deterministic mode patches with ``deterministic=True``."""
+    return [(backend, importlib.import_module(INSTALLED_FLASH_ATTN[backend][0]), "flash_attn_func")]
+
+
+def required_flash_kernel_label(backend: str) -> str:
+    return backend
 
 
 def enable_gradient_checkpointing(model: nn.Module) -> None:
@@ -55,8 +67,8 @@ class RotaryPosEmbed(nn.Module):
         return freqs.cos(), freqs.sin()
 
 
-def _attend(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    """torch's SDPA on [B, S, heads, head_dim] tensors, in and out; the queries may be a shard of the keys' rows."""
+def attend_with_sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """torch's SDPA on [B, S, heads, head_dim] tensors, in and out."""
     return F.scaled_dot_product_attention(
         query.permute(0, 2, 1, 3), key.permute(0, 2, 1, 3), value.permute(0, 2, 1, 3)
     ).permute(0, 2, 1, 3)
@@ -71,6 +83,8 @@ class Attention(nn.Module):
         self.head_dim = dim_head
         # (ulysses group, ring group) once the rows it sees are one shard of the sequence
         self.sequence_parallel_groups = None
+        # the kernel, [B, S, heads, head_dim] in and out; attention.set_attention_backend swaps it
+        self.attend = attend_with_sdpa
         self.to_q = nn.Linear(hidden_size, heads * dim_head, bias=False)
         self.to_k = nn.Linear(hidden_size, heads * dim_head, bias=False)
         self.to_v = nn.Linear(hidden_size, heads * dim_head, bias=False)
@@ -88,12 +102,17 @@ class Attention(nn.Module):
             query = _apply_rotary_emb(query, *rotary_emb)
             key = _apply_rotary_emb(key, *rotary_emb)
         if self.sequence_parallel_groups is None:
-            out = _attend(query, key, value)
+            out = self.attend(query, key, value)
         else:
             # Keys and values are gathered rather than rotated: the packed length is rarely a multiple of the
             # group, and one kernel call over the whole sequence is the attention itself.
             out = usp_attention(
-                query, key, value, *self.sequence_parallel_groups, local_attention_fn=_attend, gather_key_value=True
+                query,
+                key,
+                value,
+                *self.sequence_parallel_groups,
+                local_attention_fn=self.attend,
+                gather_key_value=True,
             )
         return self.to_out[0](out.flatten(2, 3).type_as(query))
 
