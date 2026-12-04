@@ -161,7 +161,8 @@ their `ScriptArgs` dataclass: CI drives them the same way you do.
 The recorded series live in `tests/ci/fixtures/e2e_standards/`. Because these runs use
 `--deterministic-mode`, comparison is **strict, bit for bit** — which is exactly what makes them
 useful, and also why any intentional numeric change requires re-recording the standard via the
-`record-e2e-standards` workflow.
+`record-e2e-standards` workflow. A PR that changes the image (`docker/Dockerfile` or `requirements.txt`) records
+in its own: pass `ci_image_tag=pr-<number>`.
 
 If your PR legitimately changes numerics, say so in the PR body and re-record. Do not loosen a
 tolerance to make a test pass.
