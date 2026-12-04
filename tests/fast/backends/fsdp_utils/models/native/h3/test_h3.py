@@ -219,7 +219,7 @@ def test_a_selected_flash_kernel_runs_every_attention_with_the_deterministic_fla
         return modeling.attend_with_sdpa(q, k, v), None
 
     monkeypatch.setitem(sys.modules, "flash_attn.cute", SimpleNamespace(flash_attn_func=flash_attn_func))
-    backend = MilesModelBackend(_H3Config())
+    backend = MilesModelBackend(H3TrainPipelineConfig)
     reference, native = _tiny_pair()
     backend.enable_deterministic_attention("_flash_4")
     backend.set_attention_backend(native, "_flash_4")
