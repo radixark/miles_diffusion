@@ -78,7 +78,8 @@ def _inputs():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="The installed flash-attn kernels run on CUDA only")
 @pytest.mark.parametrize("attention_backend", ["_flash_3", "_flash_4"])
 def test_on_an_installed_flash_kernel_the_package_is_the_diffusers_model(attention_backend):
-    """Same outputs and gradients, bit for bit, as the Diffusers class on the same installed kernel."""
+    """Same outputs and gradients, bit for bit, as the Diffusers class on the same installed kernel. The modulation
+    tables are the exception: their gradient is summed in float32 here (test_h3_modulation_gradient.py)."""
     reference, native = _tiny_pair()
     select_installed_flash_attn(reference, attention_backend, deterministic=True)
     backend = MilesModelBackend(_H3Config())
@@ -92,8 +93,9 @@ def test_on_an_installed_flash_kernel_the_package_is_the_diffusers_model(attenti
     sum(output.float().square().sum() for output in expected).backward()
     sum(output.float().square().sum() for output in got).backward()
     for (name, parameter), reference_parameter in zip(native.named_parameters(), reference.parameters(), strict=True):
-        assert torch.equal(parameter.grad, reference_parameter.grad), name
         assert parameter.grad.float().abs().sum() > 0, name
+        if not (name.startswith(("time_embedder.", "norm_out.linear.")) or ".adaln_proj." in name):
+            assert torch.equal(parameter.grad, reference_parameter.grad), name
 
 
 if __name__ == "__main__":

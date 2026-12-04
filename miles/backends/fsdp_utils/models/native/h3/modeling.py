@@ -2,7 +2,8 @@
 
 One packed attention sequence of video, audio and text rows; no cross-attention. Parameter names, their order and
 shapes are those of diffusers' ``MiniMaxH3Transformer3DModel``, whose checkpoint it loads; the forward takes the same
-tensors and runs the same operations in the same order.
+tensors and computes the same values in the same order. One operation differs: the modulation tables are gathered
+through float32 (``_select_rows``), which changes their bfloat16 gradients on CUDA.
 """
 
 from __future__ import annotations
@@ -119,6 +120,12 @@ class FeedForward(nn.Module):
         return self.net[2](self.net[0](hidden_states))
 
 
+def _select_rows(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """``table.index_select(0, indices)`` with the gradient summed in float32: every sequence row of one timestep and
+    modality selects the same table row, and CUDA's bfloat16 ``index_add_`` rounds that sum after each of them."""
+    return table.float().index_select(0, indices).to(table.dtype)
+
+
 class AdaLayerNormModulation(nn.Module):
     """The six modulation tables of one block: [num_timesteps, time_embed_dim] -> 6 x [num_timesteps * MODALITY_NUM,
     hidden_size], rows ordered ``timestep_index * MODALITY_NUM + token_tag``."""
@@ -144,9 +151,7 @@ class AdaLayerNormOut(nn.Module):
     def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, timestep_indices: torch.Tensor) -> torch.Tensor:
         shift, scale = self.linear(F.silu(temb).to(self.linear.weight.dtype)).chunk(2, dim=-1)
         hidden_states = self.norm(hidden_states)
-        return hidden_states * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
-            0, timestep_indices
-        )
+        return hidden_states * (1.0 + _select_rows(scale, timestep_indices)) + _select_rows(shift, timestep_indices)
 
 
 class TokenRefinerBlock(nn.Module):
@@ -211,17 +216,17 @@ class TransformerBlock(nn.Module):
 
         residual = hidden_states
         hidden_states = self.norm1(hidden_states)
-        hidden_states = hidden_states * (1.0 + scale_msa.index_select(0, adaln_indices)) + shift_msa.index_select(
-            0, adaln_indices
+        hidden_states = hidden_states * (1.0 + _select_rows(scale_msa, adaln_indices)) + _select_rows(
+            shift_msa, adaln_indices
         )
-        hidden_states = residual + gate_msa.index_select(0, adaln_indices) * self.attn(hidden_states, rotary_emb)
+        hidden_states = residual + _select_rows(gate_msa, adaln_indices) * self.attn(hidden_states, rotary_emb)
 
         residual = hidden_states
         hidden_states = self.norm2(hidden_states)
-        hidden_states = hidden_states * (1.0 + scale_mlp.index_select(0, adaln_indices)) + shift_mlp.index_select(
-            0, adaln_indices
+        hidden_states = hidden_states * (1.0 + _select_rows(scale_mlp, adaln_indices)) + _select_rows(
+            shift_mlp, adaln_indices
         )
-        return residual + gate_mlp.index_select(0, adaln_indices) * self.ff(hidden_states)
+        return residual + _select_rows(gate_mlp, adaln_indices) * self.ff(hidden_states)
 
 
 class TimestepEmbedding(nn.Module):
