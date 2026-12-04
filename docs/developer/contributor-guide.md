@@ -109,7 +109,7 @@ register_cpu_ci(est_time=5, suite="stage-a-cpu", labels=["fsdp"])
 |---|---|
 | `stage-a-cpu`, `stage-b-cpu` | CPU |
 | `stage-b-3-gpu-h200`, `stage-b-5-gpu-h200` | H200, split into 3-GPU and 5-GPU runners via per-runner `CUDA_VISIBLE_DEVICES` |
-| `stage-c-3-gpu-h200`, `stage-c-5-gpu-h200` | Same hardware; stage C holds the long e2e runs, plus the 4-GPU sequence-parallel attention parity test |
+| `stage-c-3-gpu-h200`, `stage-c-5-gpu-h200` | Same hardware; stage C holds the long e2e runs, plus the 4-GPU sequence-parallel parity tests |
 
 ### Labels
 

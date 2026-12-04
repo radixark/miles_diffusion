@@ -144,7 +144,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
-| `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). Ring degree > 1 needs torch ≥ 2.11 and a ring-capable attention backend. |
+| `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). Ring degree > 1 needs torch ≥ 2.11 and a ring-capable `--fsdp-attention-backend`. MiniMax H3's ring stage gathers keys and values instead and runs with that flag unset. |
 | `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. On diffusers models `_flash_3` / `_flash_4` run the flash-attn package installed in the image, with a backward; diffusers downloads nothing. MiniMax H3's native package takes `native`, `_flash_3` and `_flash_4`, on the same installed packages. |
 | `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
 | `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |

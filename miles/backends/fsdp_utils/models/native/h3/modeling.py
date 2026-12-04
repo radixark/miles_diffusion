@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
+from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 
 # A row's modality tag: 0 video, 1 text, 2 audio. Each (timestep, modality) pair owns one row of an AdaLN table.
 MODALITY_NUM = 3
@@ -78,7 +79,10 @@ class Attention(nn.Module):
 
     def __init__(self, hidden_size: int, heads: int, dim_head: int, qk_norm_eps: float):
         super().__init__()
+        self.heads = heads
         self.head_dim = dim_head
+        # (ulysses group, ring group) once the rows it sees are one shard of the sequence
+        self.sequence_parallel_groups = None
         # the kernel, [B, S, heads, head_dim] in and out; attention.set_attention_backend swaps it
         self.attend = attend_with_sdpa
         self.to_q = nn.Linear(hidden_size, heads * dim_head, bias=False)
@@ -97,7 +101,20 @@ class Attention(nn.Module):
         if rotary_emb is not None:
             query = _apply_rotary_emb(query, *rotary_emb)
             key = _apply_rotary_emb(key, *rotary_emb)
-        return self.to_out[0](self.attend(query, key, value).flatten(2, 3).type_as(query))
+        if self.sequence_parallel_groups is None:
+            out = self.attend(query, key, value)
+        else:
+            # Keys and values are gathered rather than rotated: the packed length is rarely a multiple of the
+            # group, and one kernel call over the whole sequence is the attention itself.
+            out = usp_attention(
+                query,
+                key,
+                value,
+                *self.sequence_parallel_groups,
+                local_attention_fn=self.attend,
+                gather_key_value=True,
+            )
+        return self.to_out[0](out.flatten(2, 3).type_as(query))
 
 
 class SwiGLU(nn.Module):

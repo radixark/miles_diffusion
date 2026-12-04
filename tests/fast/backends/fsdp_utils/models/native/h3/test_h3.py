@@ -6,7 +6,9 @@
                        (on CPU; on CUDA the bf16 modulation gradients differ on purpose: tests/fast-gpu/.../native/h3)
     a checkpoint   ──► loaded with the values and dtypes a Diffusers load gives; built without weights, the same
                        dtypes on meta; the files every rank reads are the Diffusers ones
-    the package    ──► FSDP plan over its own block classes, no SP plan yet
+    the package    ──► FSDP plan over its own block classes, an SP plan whose boundaries are modules of the
+                       model (its numerics: tests/fast-gpu/.../native/h3); sharded attention runs the
+                       selected kernel
     attention      ──► SDPA unless an installed flash kernel is selected: then every attention calls it, with
                        deterministic mode's flag (the real kernels: tests/fast-gpu/.../native/h3)
 """
@@ -210,8 +212,33 @@ def test_package_plans_and_attention_backend():
     plan = backend.fsdp_parallel_plan(native)
     wrapped = {type(module).__name__ for module in native.modules()} & set(plan.no_split_modules)
     assert wrapped == set(plan.no_split_modules)
-    with pytest.raises(NotImplementedError, match="sequence parallelism"):
-        backend.sequence_parallel_plan(native)
+    # One boundary per block, none of them a wildcard, and every path a module of the model.
+    plan = backend.sequence_parallel_plan(native)
+    assert plan.num_attention_heads == TINY["num_attention_heads"]
+    assert sum(path.startswith("transformer_blocks.") for path in plan.boundaries) == TINY["num_layers"]
+    for path in plan.boundaries:
+        native.get_submodule(path)
+
+
+def test_sequence_parallel_attention_runs_the_selected_kernel(monkeypatch):
+    """Sharded attention goes through `usp_attention`; handed SDPA there, a selected flash kernel would be dropped
+    under SP without a word."""
+    received = []
+
+    def usp_attention(query, key, value, ulysses_group, ring_group, local_attention_fn, gather_key_value):
+        received.append(local_attention_fn)
+        return local_attention_fn(query, key, value)
+
+    def selected_kernel(query, key, value):
+        return modeling.attend_with_sdpa(query, key, value)
+
+    monkeypatch.setattr(modeling, "usp_attention", usp_attention)
+    _, native = _tiny_pair()
+    for block in native.transformer_blocks:
+        block.attn.attend = selected_kernel
+        block.attn.sequence_parallel_groups = (None, None)
+    native(**_inputs())
+    assert received == [selected_kernel] * TINY["num_layers"]
 
 
 def test_a_selected_flash_kernel_runs_every_attention_with_the_deterministic_flag(monkeypatch):
