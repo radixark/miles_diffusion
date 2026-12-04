@@ -24,9 +24,9 @@ from accelerate import init_empty_weights
 from peft import LoraConfig, get_peft_model
 
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
-from miles.backends.fsdp_utils.model_backend import MilesModelBackend
 from miles.backends.fsdp_utils.model_loader import model_init_context
 from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
+from miles.utils.misc import load_function
 
 diffusers_h3 = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
 
@@ -51,6 +51,11 @@ TINY = dict(
     qk_norm_eps=2e-4,
     final_norm_eps=3e-3,
 )
+
+
+def _build_backend_from_h3_config():
+    """The backend the trainer actor builds for H3, by the class path the family config names."""
+    return load_function(H3TrainPipelineConfig.model_backend_path)(H3TrainPipelineConfig)
 
 
 def _is_fp32(name):
@@ -168,7 +173,7 @@ def test_a_checkpoint_loads_as_a_diffusers_load_does(tmp_path, master_dtype):
         tmp_path, subfolder="transformer", torch_dtype=master_dtype
     )
 
-    backend = MilesModelBackend(H3TrainPipelineConfig)
+    backend = _build_backend_from_h3_config()
     with model_init_context(materialize_weights=True):
         loaded = backend.load_component(
             "transformer", checkpoint_path=str(tmp_path), master_dtype=master_dtype, materialize_weights=True
@@ -198,7 +203,7 @@ def test_a_checkpoint_loads_as_a_diffusers_load_does(tmp_path, master_dtype):
 
 
 def test_package_plans_and_attention_backend():
-    backend = MilesModelBackend(H3TrainPipelineConfig)
+    backend = _build_backend_from_h3_config()
     _, native = _tiny_pair()
 
     plan = backend.fsdp_parallel_plan(native)
@@ -219,7 +224,7 @@ def test_a_selected_flash_kernel_runs_every_attention_with_the_deterministic_fla
         return modeling.attend_with_sdpa(q, k, v), None
 
     monkeypatch.setitem(sys.modules, "flash_attn.cute", SimpleNamespace(flash_attn_func=flash_attn_func))
-    backend = MilesModelBackend(H3TrainPipelineConfig)
+    backend = _build_backend_from_h3_config()
     reference, native = _tiny_pair()
     backend.enable_deterministic_attention("_flash_4")
     backend.set_attention_backend(native, "_flash_4")
