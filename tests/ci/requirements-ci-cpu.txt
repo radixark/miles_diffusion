@@ -13,6 +13,7 @@
 # nightly. xgrammar mirrors sglang's own pyproject pin.
 aiohttp==3.14.3
 anthropic==1.3.0
+blake3==1.0.11
 build==1.6.0
 compressed-tensors==0.18.0
 einops==0.8.2
