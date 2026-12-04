@@ -25,8 +25,8 @@ _WORKER = Path(__file__).with_name("_sp_parity_worker.py")
     ids=["sp2-u2r1", "sp2-u1r2", "sp4-u4r1", "sp4-u2r2", "sp4-u1r4"],
 )
 def test_native_h3_under_sequence_parallelism_is_the_unsharded_model(sp_size, ulysses_degree, rows, dtype):
-    """Outputs within float32 rounding of the unsharded model's and, averaged over the SP group as FSDP's reduce
-    does, its parameter gradients: for pure Ulysses, pure Ring (u=1) and the two together."""
+    """The gathered outputs and, averaged over the SP group as FSDP's reduce does, the parameter gradients are the
+    unsharded model's within the worker's rounding bounds: for pure Ulysses, pure Ring (u=1) and the two together."""
     command = [
         sys.executable,
         "-m",
