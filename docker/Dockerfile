@@ -53,6 +53,10 @@ RUN cd /sgl-workspace/sglang && \
     python3 -c "import radix_transfer_plugins.stashes.token_output"
 # sgl main's FA3 wrappers need sglang-kernel 0.4.5 (only_qv kwarg); the base image ships 0.4.2.
 RUN pip install --no-deps "sglang-kernel==0.4.5+cu129" --extra-index-url https://docs.sglang.io/whl/cu129
+# sglang 1.0 loads FlashAttention-3 from the sgl-fa3 wheel, published for torch 2.14.1 and 2.15.0 only. This image is on
+# torch 2.11, where the sglang-kernel pinned above carries the same kernels: expose them under that name. Drop this
+# with the move to torch 2.14 and install sgl-fa3 instead.
+RUN python3 -c "import pathlib, sysconfig; pathlib.Path(sysconfig.get_paths()['purelib'], 'sgl_fa3.py').write_text('from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache  # noqa: F401\\n')"
 # Bake the kernels lockfile like upstream so the FA3 hub loader never resolves a stale snapshot.
 RUN cd /sgl-workspace/sglang && \
     kernels lock python && \
