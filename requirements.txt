@@ -1,5 +1,6 @@
 accelerate==1.12.0
 addict==2.4.0
+blake3==1.0.11
 blobfile==3.0.0
 datasets==4.4.2
 # MiniMax-H3-Image's Diffusers classes (MiniMaxH3ImageTransformer2DModel,

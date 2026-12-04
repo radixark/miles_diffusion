@@ -22,6 +22,11 @@ on:
         description: 'SGLang repository owner/name (default: sgl-project/sglang)'
         required: false
         type: string
+      ci_image_tag:
+        description: 'miles-diffusion Docker image tag to record in (empty: latest). A PR that changes the image records in its pr-<number> tag.'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   record:
@@ -29,6 +34,7 @@ jobs:
     with:
       # e2e recording runs where e2e verification runs (see pr-test stage-c).
       runs_on: ${{ inputs.runs_on }}
+      container_image: radixark/miles_diffusion:${{ inputs.ci_image_tag || 'latest' }}
       upload_standards: true
       execute_command: >-
         python tests/ci/e2e_metrics_registry.py record --test ${{ inputs.test }}
