@@ -96,6 +96,7 @@ def parse_fsdp_cli(extra_args_provider=None):
 # silently under deterministic mode.
 #   native / _native_*  (SDPA)      : torch's flag (needs warn_only=False)
 #   _flash_3 / _flash_4  (installed flash-attn): deterministic= passed by models/diffusers/installed_flash_attn.py
+#       (Diffusers classes) or models/deterministic_attention.py (model packages)
 #   anything else: no hook -> reject (validate)
 
 
