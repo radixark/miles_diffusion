@@ -9,7 +9,13 @@ import time
 from typing import TYPE_CHECKING
 
 import requests
-from sglang.srt.utils.common import kill_process_tree
+
+# sglang-miles moved it to utils.process; builds from before that split, the current image's among them, only have
+# utils.common.
+try:
+    from sglang.srt.utils.process import kill_process_tree
+except ImportError:
+    from sglang.srt.utils.common import kill_process_tree
 
 from miles.ray.ray_actor import RayActor
 from miles.utils.arguments import rollout_merges_lora
