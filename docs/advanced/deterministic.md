@@ -53,7 +53,7 @@ Any other backend is **rejected**. The check runs **driver-side, before any acto
 (`validate_attention_args`), so a misconfiguration fails in seconds instead of after a multi-node startup.
 
 `_flash_3` / `_flash_4` are also rejected when the installed package's `flash_attn_func` has no `deterministic`
-parameter (driver-side, same check). Native model packages (LTX) additionally check their own kernel at actor init
+parameter (driver-side, same check). Native model packages (LTX, MiniMax H3) additionally check their own kernel at actor init
 and fail with a message listing which kernels were patched.
 
 ### How the installed flash kernel gets the flag
