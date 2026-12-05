@@ -1632,7 +1632,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1839,6 +1839,42 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default="laion/larger_clap_general",
                 help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
+            )
+            parser.add_argument(
+                "--dover-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray DOVER actors used when --rm-type dover.",
+            )
+            parser.add_argument(
+                "--dover-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per DOVER actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--dover-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat DOVER actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--dover-batch-size",
+                type=int,
+                default=1,
+                help="Videos per DOVER actor call; each video produces three technical clips and one aesthetic clip.",
+            )
+            parser.add_argument(
+                "--dover-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local DOVER or DOVER++ checkpoint path; otherwise download teowu/DOVER's DOVER.pth.",
+            )
+            parser.add_argument(
+                "--dover-score-type",
+                choices=["overall", "aesthetic", "technical"],
+                default="overall",
+                help="DOVER quality score to optimize, using the official [0, 1] calibration.",
             )
 
             parser.add_argument(
@@ -2646,6 +2682,12 @@ def miles_validate_args(args):
         raise ValueError(f"--clap-batch-size must be positive, got {args.clap_batch_size}")
     if args.clap_num_gpus_per_worker < 0:
         raise ValueError(f"--clap-num-gpus-per-worker must be non-negative, got {args.clap_num_gpus_per_worker}")
+    if args.dover_num_workers <= 0:
+        raise ValueError(f"--dover-num-workers must be positive, got {args.dover_num_workers}")
+    if args.dover_batch_size <= 0:
+        raise ValueError(f"--dover-batch-size must be positive, got {args.dover_batch_size}")
+    if args.dover_num_gpus_per_worker < 0:
+        raise ValueError(f"--dover-num-gpus-per-worker must be non-negative, got {args.dover_num_gpus_per_worker}")
 
     colocated_reward_workers = {
         name: num_workers
@@ -2654,6 +2696,7 @@ def miles_validate_args(args):
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
+            ("dover", args.dover_reward_colocate, args.dover_num_workers),
         )
         if colocate
     }
