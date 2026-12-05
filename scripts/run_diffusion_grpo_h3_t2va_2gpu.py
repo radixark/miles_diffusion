@@ -2,8 +2,8 @@
 
 Ported from the verl-omni DanceGRPO task18 recipe. Two of its settings cannot be
 reproduced here and are deliberately different:
-  * Resolution/frames: sglang H3 pins short_edge=768 and duration >= 4s with 17n+5
-    frame alignment at 24 fps, so the smallest legal spec is 1344x768 / 107 frames.
+  * Resolution/frames: the H3 rollout runs at the default short edge 768 (the size MiniMax
+    verifies) and H3 needs duration >= 4s with 17n+5 frame alignment at 24 fps: 1344x768 / 107 frames.
     verl's 480x864 / 56f (2.33s) is not a valid H3 request.
   * 2 GPUs instead of 8, so batch x group is smaller than verl's 8x16.
 

@@ -444,13 +444,19 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-height",
                 type=int,
                 default=512,
-                help="Height of the trained media: rollout output height; SFT target media must already have it.",
+                help=(
+                    "Height of the trained media: rollout output height; SFT target media must already have it. "
+                    "MiniMax H3 rollouts take their canvas from the --diffusion-h3-* target flags instead."
+                ),
             )
             parser.add_argument(
                 "--diffusion-width",
                 type=int,
                 default=512,
-                help="Width of the trained media: rollout output width; SFT target media must already have it.",
+                help=(
+                    "Width of the trained media: rollout output width; SFT target media must already have it. "
+                    "MiniMax H3 rollouts take their canvas from the --diffusion-h3-* target flags instead."
+                ),
             )
             parser.add_argument(
                 "--diffusion-h3-aspect-ratio",
@@ -463,6 +469,26 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=float,
                 default=5.0,
                 help="MiniMax H3 target duration_seconds for rollout (4.0-15.0).",
+            )
+            parser.add_argument(
+                "--diffusion-h3-short-edge",
+                type=int,
+                default=768,
+                help=(
+                    "MiniMax H3 target short_edge in pixels for rollout and eval; the canvas is this edge times the "
+                    "aspect ratio, each side rounded to 32, at most 768x1344 pixels. 768 is the size MiniMax verifies; "
+                    "sglang-diffusion warns on any other."
+                ),
+            )
+            parser.add_argument(
+                "--diffusion-h3-reference-resize-mode",
+                type=str,
+                default="diffusers",
+                help=(
+                    "MiniMax H3 reference image resizing: diffusers scales the short edge to 2048, upscaling small "
+                    "images; max only downsizes a short edge above 2048; match scales the image area to the target "
+                    "canvas area without upscaling."
+                ),
             )
             parser.add_argument(
                 "--diffusion-audio-flow-shift",
@@ -947,9 +973,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "How rollout train pairs are dealt to DP ranks. contiguous gives each rank an "
                     "adjacent block, so a micro-batch can reproduce a rollout microgroup exactly. "
-                    "stride deals them round-robin, reproducing the miles-core dispatch that strides "
-                    "for sequence-length balance -- diffusion samples are equal-sized, so stride is "
-                    "only useful for the legacy parity check."
+                    "stride deals samples round-robin, which balances the ranks when the samples of "
+                    "different prompts differ in cost."
                 ),
             )
             parser.add_argument(

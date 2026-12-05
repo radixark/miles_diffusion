@@ -8,6 +8,7 @@ and validated as train_diffusion.py does.
     MiniMax H3 DMD2                   both streams distilled, the critic's two shifts paired as the rollout's are
     its --reference renders           train nothing; the audio is rolled out as ode next to the video
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
+    MiniMax H3 Ref2VA Flow-GRPO       both streams trained, on the installed FA4 kernel
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -25,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from miles.backends.fsdp_utils.arguments import load_fsdp_args
+from miles.backends.fsdp_utils.models.diffusers import installed_flash_attn
 from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -33,7 +35,8 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 def _trainer_args(
     monkeypatch: pytest.MonkeyPatch, script_name: str, *, execute_args: tuple = ("/prompts",), **script_args
 ) -> Namespace:
-    spec = importlib.util.spec_from_file_location(script_name, SCRIPTS / f"{script_name}.py")
+    script_path = SCRIPTS / f"{script_name}.py"
+    spec = importlib.util.spec_from_file_location(script_path.stem, script_path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     launched = {}
@@ -66,6 +69,18 @@ def test_h3_ref2va_sft_reads_its_dit_from_the_ref2va_component(monkeypatch):
     args = _trainer_args(monkeypatch, "run_diffusion_sft_h3_ref2va", execute_args=(), prompt_data="/data/ref2va.jsonl")
     assert args.update_weight_target_modules == ["transformer"]
     assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+
+
+def test_h3_ref2va_flow_grpo_trains_both_streams_on_installed_fa4(monkeypatch):
+    # CPU CI has no flash_attn.cute; deterministic mode checks for it before any actor starts.
+    monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: True)
+    args = _trainer_args(monkeypatch, "h3_multiref_compass/run_diffusion_grpo_h3_ref2va_8gpu", eval_interval=0)
+    assert args.fsdp_supervised_streams == ["visual", "audio"]
+    assert args.diffusion_sde_type == {"visual": "cps", "audio": "cps"}
+    assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+    assert args.fsdp_attention_backend == "_flash_4"
+    assert args.diffusion_h3_short_edge == 384
+    assert args.diffusion_h3_reference_resize_mode == "match"
 
 
 @pytest.mark.parametrize(

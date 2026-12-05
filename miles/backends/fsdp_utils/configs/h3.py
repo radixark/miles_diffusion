@@ -109,16 +109,16 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     ) -> None:
         extra_sampling_params.update(
             {
-                # 768 is the only H3 short edge MiniMax verifies (sgl-d warns on others), so it is not exposed as an argument.
                 "task": args.diffusion_task,
                 # A Ref2VA request takes its sample's own conditions from rollout_sample_params.
                 "conditions": [],
                 "target": {
-                    "short_edge": 768,
+                    "short_edge": args.diffusion_h3_short_edge,
                     "aspect_ratio": str(args.diffusion_h3_aspect_ratio),
                     "duration_seconds": float(args.diffusion_h3_duration_seconds),
                 },
                 "audio_flow_shift": float(args.diffusion_audio_flow_shift),
+                "reference_resize_mode": args.diffusion_h3_reference_resize_mode,
             }
         )
         if args.diffusion_flow_shift is not None:
