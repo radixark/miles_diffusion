@@ -444,19 +444,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-height",
                 type=int,
                 default=512,
-                help="Height of the trained media: rollout output height; SFT target media must already have it.",
+                help="Height of the trained media: rollout output height; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases at short edge 768, height first: 672x1536, 768x1344, "
+                "768x1024, 768x768, 1024x768, 1344x768.",
             )
             parser.add_argument(
                 "--diffusion-width",
                 type=int,
                 default=512,
-                help="Width of the trained media: rollout output width; SFT target media must already have it.",
-            )
-            parser.add_argument(
-                "--diffusion-h3-aspect-ratio",
-                type=str,
-                default="16:9",
-                help="MiniMax H3 target aspect_ratio: one of 21:9, 16:9, 4:3, 1:1, 3:4, 9:16.",
+                help="Width of the trained media: rollout output width; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases; see --diffusion-height.",
             )
             parser.add_argument(
                 "--diffusion-h3-duration-seconds",

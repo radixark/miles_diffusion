@@ -123,6 +123,8 @@ def _rollout_args(**overrides):
         custom_generate_function_path=None,
         debug_rollout_only=False,
         micro_batch_size=1,
+        diffusion_height=768,
+        diffusion_width=1344,
     )
     values |= overrides
     component = "transformer_ref" if values["diffusion_task"] == "ref2va" else "transformer"

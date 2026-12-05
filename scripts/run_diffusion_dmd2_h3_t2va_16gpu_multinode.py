@@ -180,7 +180,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-task t2va "
         "--diffusion-num-steps 4 "
         "--diffusion-guidance-scale 1.0 "
-        "--diffusion-h3-aspect-ratio 16:9 "
+        # H3's 16:9 canvas at short edge 768, height first.
+        "--diffusion-height 768 --diffusion-width 1344 "
         f"--diffusion-h3-duration-seconds {args.duration_seconds} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
