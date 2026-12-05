@@ -4,34 +4,39 @@ from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="stage-a-cpu", labels=[])
 
+import logging
 import sys
 from argparse import Namespace
 
 import pytest
 
+from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig, _warn_unverified_canvas
+from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.utils.arguments import validate_resolution_strategy
 
 WEIGHTED_BUCKETS = "miles.rollout.resolution_strategy_hub.weighted_buckets"
 SDE_WINDOW = "miles.rollout.step_strategy_hub.sde_window"
 EPOCH_CHOICE = "miles.rollout.step_strategy_hub.epoch_global_random_choice"
+DMD2 = "miles.ray.data_conversion_hub.dmd2.expand_samples_to_train_pairs"
+H3_BUCKETS = "768x1344,1344x768,768x768"
 
 
-class _MixedResolutionConfig:
+class _MixedResolutionConfig(TrainPipelineConfig):
     supports_mixed_resolution = True
     resolution_granularity = 16
 
 
-class _MixedResolution32Config:
+class _MixedResolution32Config(TrainPipelineConfig):
     supports_mixed_resolution = True
     resolution_granularity = 32
 
 
-class _MissingGranularityConfig:
+class _MissingGranularityConfig(TrainPipelineConfig):
     supports_mixed_resolution = True
     resolution_granularity = None
 
 
-class _FixedResolutionConfig:
+class _FixedResolutionConfig(TrainPipelineConfig):
     supports_mixed_resolution = False
     resolution_granularity = None
 
@@ -195,13 +200,95 @@ def test_the_default_conversion_labels_its_pairs():
     validate_resolution_strategy(_args(), _MixedResolutionConfig)
 
 
-@pytest.mark.parametrize("conversion", ["nft", "dmd2"])
-def test_a_conversion_that_does_not_declare_labelling_is_rejected(conversion):
-    # --loss-type nft / dmd2 select these; their pairs carry no resolution, which would leave
-    # the train-side micro-batch check vacuous
-    path = f"miles.ray.data_conversion_hub.{conversion}.expand_samples_to_train_pairs"
+def test_a_conversion_that_does_not_declare_labelling_is_rejected():
+    # --loss-type nft selects this; its pairs carry no resolution, which would leave the
+    # train-side micro-batch check vacuous
+    nft = "miles.ray.data_conversion_hub.nft.expand_samples_to_train_pairs"
     with pytest.raises(ValueError, match="does not label train pairs"):
-        validate_resolution_strategy(_args(custom_expand_samples_to_train_pairs_path=path), _MixedResolutionConfig)
+        validate_resolution_strategy(_args(custom_expand_samples_to_train_pairs_path=nft), _MixedResolutionConfig)
+
+
+def _dmd2_args(**overrides):
+    # The H3 DMD2 recipe: 64 single-sample groups per rollout over 16 DP ranks, 4 pairs per rank.
+    values = dict(
+        custom_expand_samples_to_train_pairs_path=DMD2,
+        diffusion_resolution_buckets=H3_BUCKETS,
+        diffusion_step_strategy_path="miles.rollout.step_strategy_hub.stop_at_random_step",
+        rollout_batch_size=64,
+        n_samples_per_prompt=1,
+        global_batch_size=64,
+        num_steps_per_rollout=1,
+        actor_num_gpus_per_node=8,
+        actor_num_nodes=2,
+        train_dp_split_mode="contiguous",
+    )
+    values.update(overrides)
+    return _args(**values)
+
+
+def test_h3_dmd2_takes_h3_canvases():
+    args = _dmd2_args()
+
+    validate_resolution_strategy(args, H3TrainPipelineConfig)
+
+    assert args.diffusion_resolution_bucket_list == ((768, 1344), (1344, 768), (768, 768))
+
+
+def test_an_h3_bucket_off_the_verified_canvases_warns(caplog):
+    _warn_unverified_canvas.cache_clear()
+    args = _dmd2_args(diffusion_resolution_buckets="768x1344,384x672")
+
+    with caplog.at_level(logging.WARNING):
+        validate_resolution_strategy(args, H3TrainPipelineConfig)
+
+    assert args.diffusion_resolution_bucket_list == ((768, 1344), (384, 672))
+    assert "384x672 is not an H3 canvas MiniMax verifies; the rollout renders 16:9 at short edge 384" in caplog.text
+    assert "768x1344" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("bucket", "reason"),
+    [
+        # on the 16-px grid, so only H3's own 32-px granularity refuses it
+        ("720x1280", "multiple of 32"),
+        # on the 32-px grid, but no aspect ratio renders it
+        ("1344x800", "--diffusion-resolution-buckets 1344x800 gives 1344x800; no H3 aspect ratio renders it"),
+    ],
+)
+def test_a_bucket_h3_does_not_render_is_rejected_at_startup(bucket, reason):
+    with pytest.raises(ValueError, match=reason):
+        validate_resolution_strategy(
+            _dmd2_args(diffusion_resolution_buckets=f"768x768,{bucket}"), H3TrainPipelineConfig
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "pairs_per_group"),
+    [
+        # one sample per prompt: every pair draws its own resolution
+        (dict(micro_batch_size=4), 1),
+        # four samples per prompt that stride splits over 16 ranks: one per rank again
+        (dict(rollout_batch_size=16, n_samples_per_prompt=4, micro_batch_size=4, train_dp_split_mode="stride"), 1),
+    ],
+)
+def test_dmd2_micro_batches_stay_inside_a_group(overrides, pairs_per_group):
+    with pytest.raises(ValueError, match=f"divide the {pairs_per_group} train pairs"):
+        validate_resolution_strategy(
+            _dmd2_args(diffusion_resolution_buckets="512x512,672x384", **overrides), _MixedResolutionConfig
+        )
+
+
+def test_dmd2_micro_batches_of_one_group_are_accepted():
+    # contiguous keeps a group's four samples on one rank, so a 4-pair micro-batch is one draw
+    validate_resolution_strategy(
+        _dmd2_args(
+            diffusion_resolution_buckets="512x512,672x384",
+            rollout_batch_size=16,
+            n_samples_per_prompt=4,
+            micro_batch_size=4,
+        ),
+        _MixedResolutionConfig,
+    )
 
 
 def test_a_conversion_is_unsupported_until_it_declares_itself():

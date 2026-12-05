@@ -88,6 +88,10 @@ def sigma_bucket_key(stream_name: str, bucket: int, num_buckets: int) -> str:
     return f"loss_{stream_name}_sigma_{edge(bucket / num_buckets)}_{edge((bucket + 1) / num_buckets)}"
 
 
+# Each loss measures its replay in its own terms: Flow-GRPO the log-prob, DMD2 the x0.
+RESOLUTION_DRIFT_KEYS = ("log_prob_mean_abs_diff", "x0_mean_abs_diff")
+
+
 def resolution_metric_key(prefix: str, resolution: tuple[int, int]) -> str:
     height, width = resolution
     return f"{prefix}_res_{height}x{width}"
@@ -125,7 +129,8 @@ def new_metric_buffer(
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
     for resolution in resolutions:
-        schema[resolution_metric_key("log_prob_mean_abs_diff", resolution)] = MetricReduce.MEAN
+        for prefix in RESOLUTION_DRIFT_KEYS:
+            schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN
     return MetricBuffer(group=group, device=device, schema=schema)
 
 

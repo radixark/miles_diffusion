@@ -11,6 +11,7 @@
       denoising_env, sample_index, prompt; rewards are ignored
     A trajectory that did not stop at its first returned step is rejected, and so are streams stopped at
     different steps.
+    Under a resolution strategy a pair carries its sample's (height, width) as resolution; otherwise none.
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -22,6 +23,7 @@ from argparse import Namespace
 import pytest
 import torch
 
+from miles.ray.data_conversion_hub import conversion_labels_rollout_resolution
 from miles.ray.data_conversion_hub.dmd2 import expand_samples_to_train_pairs
 from miles.utils.types import DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
 
@@ -103,3 +105,18 @@ def test_trajectory_that_runs_past_its_returned_step_is_rejected():
     sample.dit_trajectory.sigmas = torch.tensor(FULL_SIGMAS)
     with pytest.raises(ValueError, match="stopped at its first returned step"):
         expand_samples_to_train_pairs(VISUAL_ONLY, [sample], [0.0], [0.0])
+
+
+def test_a_pair_carries_its_drawn_resolution():
+    drawn, fixed = _stopped_sample(10, 1), _stopped_sample(11, 2)
+    drawn.height, drawn.width = 1344, 768
+
+    pairs = expand_samples_to_train_pairs(VISUAL_ONLY, [drawn, fixed], [0.0, 0.0], [0.0, 0.0])["train_data"]
+
+    assert pairs[0]["resolution"] == (1344, 768)
+    # a fixed-resolution run writes no label
+    assert "resolution" not in pairs[1]
+
+
+def test_the_conversion_declares_that_it_labels_its_pairs():
+    assert conversion_labels_rollout_resolution(expand_samples_to_train_pairs)

@@ -17,7 +17,6 @@ from tqdm import tqdm
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.resolution_strategy_hub import check_resolution
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
 from miles.utils.diffusion_rollout_response import RolloutImageResponseParserActor, read_generated_outputs
@@ -396,21 +395,21 @@ def apply_resolution_strategy(
     sampling_params: dict[str, Any],
     *,
     resolution_strategy_fn: Callable[[Namespace, Sample, int], tuple[int, int]],
-    granularity: int,
+    train_pipeline_config_cls: type,
     seed: int,
 ) -> tuple[int, int]:
-    """Draw one ``(height, width)`` for the prompt group and apply it to ``sampling_params`` and every sample."""
+    """Draw one ``(height, width)`` for the prompt group and apply it to ``sampling_params`` and every sample.
+
+    The family's config checks the size and writes it onto the request (``check_rollout_resolution`` /
+    ``apply_rollout_resolution``): height and width by default, H3's ``target``.
+    """
     drawn = resolution_strategy_fn(args, group[0], seed)
     # operator.index rejects floats like 512.9 while accepting numpy integers.
     height, width = (operator.index(side) for side in drawn)
-    check_resolution(
-        height,
-        width,
-        granularity=granularity,
-        source=f"resolution strategy {resolution_strategy_fn.__name__}",
+    train_pipeline_config_cls.check_rollout_resolution(
+        height, width, source=f"resolution strategy {resolution_strategy_fn.__name__}"
     )
-    sampling_params["height"] = height
-    sampling_params["width"] = width
+    train_pipeline_config_cls.apply_rollout_resolution(sampling_params, height, width)
     for sample in group:
         sample.height = height
         sample.width = width
@@ -436,7 +435,7 @@ async def generate_and_rm_group(
             group,
             sampling_params,
             resolution_strategy_fn=state.resolution_strategy_fn,
-            granularity=state.train_pipeline_config_cls.resolution_granularity,
+            train_pipeline_config_cls=state.train_pipeline_config_cls,
             seed=stable_hash("resolution", seed_base),
         )
 

@@ -19,9 +19,18 @@ from types import SimpleNamespace
 import pytest
 
 import miles.rollout.sglang_diffusion_rollout as rollout_module
+from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.rollout.resolution_strategy_hub import parse_resolution_buckets, parse_resolution_weights, weighted_buckets
 from miles.rollout.sglang_diffusion_rollout import apply_resolution_strategy
 from miles.utils.types import Sample
+
+
+class _Grid16(TrainPipelineConfig):
+    resolution_granularity = 16
+
+
+class _Grid32(TrainPipelineConfig):
+    resolution_granularity = 32
 
 
 def _args(buckets=((512, 512), (672, 384), (384, 672)), weights=None, **overrides):
@@ -120,7 +129,7 @@ def test_group_shares_one_resolution_on_request_and_samples():
         group,
         sampling_params,
         resolution_strategy_fn=lambda args, sample, seed: (384, 672),
-        granularity=16,
+        train_pipeline_config_cls=_Grid16,
         seed=11,
     )
 
@@ -141,7 +150,7 @@ def test_an_off_grid_custom_strategy_is_rejected_before_the_request():
             group,
             sampling_params,
             resolution_strategy_fn=lambda args, sample, seed: (512, 496),
-            granularity=32,
+            train_pipeline_config_cls=_Grid32,
             seed=0,
         )
     assert (sampling_params["height"], sampling_params["width"]) == (512, 512)
@@ -179,7 +188,7 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=contextlib.nullcontext,
         resolution_strategy_fn=strategy,
-        train_pipeline_config_cls=SimpleNamespace(resolution_granularity=16),
+        train_pipeline_config_cls=_Grid16,
     )
     monkeypatch.setattr(rollout_module, "GenerateState", lambda args: state)
     monkeypatch.setattr(rollout_module, "generate_microgroup", generate)
@@ -206,7 +215,7 @@ def test_a_strategy_must_return_integers(drawn):
             [Sample()],
             {},
             resolution_strategy_fn=lambda args, sample, seed: drawn,
-            granularity=16,
+            train_pipeline_config_cls=_Grid16,
             seed=0,
         )
 
@@ -220,7 +229,7 @@ def test_numpy_integers_are_fine():
         [Sample()],
         {},
         resolution_strategy_fn=lambda args, sample, seed: (np.int64(672), np.int64(384)),
-        granularity=16,
+        train_pipeline_config_cls=_Grid16,
         seed=0,
     )
     assert drawn == (672, 384)

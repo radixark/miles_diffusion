@@ -556,7 +556,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help="Candidate resolutions for miles.rollout.resolution_strategy_hub.weighted_buckets, "
                 "'HxW[,HxW...]' with height first, e.g. '512x512,672x384,384x672'. Each side must be a "
-                "positive multiple of the model family's resolution_granularity (e.g. 16 for qwen_image).",
+                "positive multiple of the model family's resolution_granularity (16 for qwen_image, 32 for h3); "
+                "an h3 canvas must also be one its aspect-ratio presets render (see docs/models/h3/h3.md).",
             )
             parser.add_argument(
                 "--diffusion-resolution-weights",
@@ -2411,10 +2412,13 @@ def validate_dmd2_args(args) -> None:
 
 
 def _known_pairs_per_sample(args, conversion_fn) -> int | None:
+    from miles.ray.data_conversion_hub import dmd2
     from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
     from miles.rollout.step_strategy_hub import epoch_global_random_choice, sde_window
     from miles.utils.misc import load_function
 
+    if conversion_fn is dmd2.expand_samples_to_train_pairs:
+        return 1
     if conversion_fn is not expand_samples_to_train_pairs or not args.diffusion_step_strategy_path:
         return None
     step_fn = load_function(args.diffusion_step_strategy_path)
@@ -2505,6 +2509,9 @@ def validate_resolution_strategy(args, cfg_cls) -> None:
 
     if args.diffusion_resolution_buckets is not None:
         buckets = parse_resolution_buckets(args.diffusion_resolution_buckets, granularity=granularity)
+        # The family decides which canvases its engine renders as asked (H3: by aspect ratio and short edge).
+        for height, width in buckets:
+            cfg_cls.check_rollout_resolution(height, width, source=f"--diffusion-resolution-buckets {height}x{width}")
         weights = parse_resolution_weights(args.diffusion_resolution_weights, len(buckets))
         args.diffusion_resolution_bucket_list = tuple(buckets)
         args.diffusion_resolution_bucket_weights = None if weights is None else tuple(weights)

@@ -28,8 +28,15 @@ def resolve_conversion(args: Any) -> Conversion:
     return Conversion("pairs", "the Flow-GRPO conversion", expand_samples_to_train_pairs)
 
 
+def rollout_resolution(sample: Any) -> tuple[int, int] | None:
+    """The (height, width) a resolution strategy drew for ``sample``'s group, or None when none drew."""
+    if sample.height is None or sample.width is None:
+        return None
+    return (sample.height, sample.width)
+
+
 def labels_rollout_resolution(convert: Callable[..., Any]) -> Callable[..., Any]:
-    """Mark a converter that writes ``resolution`` and per-stream ``log_prob_rollout`` on labeled pairs."""
+    """Mark a converter that writes ``resolution`` on labeled pairs; Flow-GRPO's also writes ``log_prob_rollout``."""
     setattr(convert, _LABELS_RESOLUTION, True)
     return convert
 

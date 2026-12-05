@@ -156,6 +156,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_critic_loss_space="velocity",
             dmd2_critic_scoring="reuse-critic-step",
             dmd2_pdmd=False,
+            diffusion_resolution_bucket_list=(),
         ),
         forward_dtype=torch.float32,
         device=torch.device("cpu"),
@@ -1032,3 +1033,43 @@ def test_either_mode_scores_the_last_step_once(critic_scoring):
         before_training = dmd2._is_scored_before_training(ctx, step)
         assert by_training_forward + before_training == (step == CRITIC_STEPS - 1)
     assert dmd2._is_scored_before_training(ctx, CRITIC_STEPS - 1) == (critic_scoring == "original")
+
+
+def test_rollout_parity_is_split_by_resolution():
+    """Each bucket's replay error under its own key, so a canvas the trainer replays wrong cannot hide in the
+    average; a pair outside the declared buckets, or with no label, feeds only the overall metric."""
+    buckets = ((768, 1344), (1344, 768))
+    ctx = _ctx()
+    ctx.args.diffusion_resolution_bucket_list = buckets
+    pairs = _generator_pairs(3)
+    for pair, resolution, offset in zip(pairs, [(768, 1344), (1344, 768), (512, 512)], [0.25, 0.5, 2.0], strict=True):
+        pair["resolution"] = resolution
+        pair["x0"] = {"visual": torch.full(LATENT_SHAPE, offset)}
+    ctx = dataclasses.replace(
+        ctx, external_data={"critic": _scores(pairs, torch.zeros(3, *LATENT_SHAPE), torch.zeros(3, *LATENT_SHAPE))}
+    )
+    prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
+    sigmas = prepared.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
+    # the student predicts x0 = 0, so each pair's replay error is its rollout x0's offset
+    new_pred = {"visual": prepared.latents["visual"] / sigmas}
+    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer"], num_rollout_steps=4, resolutions=buckets)
+
+    dmd2.dmd2_loss_formula(
+        ctx,
+        pairs,
+        prepared,
+        new_pred=new_pred,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+    reduced = metrics.reduce()
+
+    assert reduced["x0_mean_abs_diff_res_768x1344"] == pytest.approx(0.25, abs=1e-5)
+    assert reduced["x0_mean_abs_diff_res_1344x768"] == pytest.approx(0.5, abs=1e-5)
+    assert "x0_mean_abs_diff_res_512x512" not in reduced
+    # Flow-GRPO's per-bucket key is declared too, but nothing fed it
+    assert "log_prob_mean_abs_diff_res_768x1344" not in reduced
+    assert reduced["x0_mean_abs_diff"] == pytest.approx((0.25 + 0.5 + 2.0) / 3, abs=1e-5)

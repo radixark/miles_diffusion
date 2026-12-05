@@ -141,7 +141,11 @@ live in `miles/rollout/resolution_strategy_hub.py`.
 ```
 
 Buckets use `height x width`. Each side must be a positive multiple of the model
-family's `resolution_granularity` (e.g. `16` for `qwen_image`).
+family's `resolution_granularity` (`16` for `qwen_image`, `32` for `h3`). H3 names a
+canvas by aspect ratio and short edge, so it also takes only a canvas one of its presets
+renders: `672x1536` (21:9), `768x1344` (16:9), `768x1024` (4:3), `768x768` (1:1),
+`1024x768` (3:4) and `1344x768` (9:16) at short edge 768 are the ones MiniMax verifies,
+and any other warns.
 
 ```python
 def strategy(args, sample, seed) -> tuple[int, int]:
@@ -157,21 +161,26 @@ size. Periodic evaluation during training uses a single resolution set by
 
 **Training requirements**
 
-- The built-in combination is `qwen_image` with Flow-GRPO. A model family must
-  set `supports_mixed_resolution = True` and a positive `resolution_granularity`.
-  A custom train-pair converter must provide `resolution` and per-stream
-  `log_prob_rollout` (keyed like `log_prob_old`) on each pair and declare
-  `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
+- The built-in combinations are `qwen_image` with Flow-GRPO, and `h3` with Flow-GRPO
+  or DMD2. A model family must set `supports_mixed_resolution = True` and a positive
+  `resolution_granularity`; its `check_rollout_resolution` / `apply_rollout_resolution`
+  say which canvases it accepts and how a request names one (height and width by
+  default, `target` for H3). A custom train-pair converter must provide `resolution`
+  on each pair and declare `@miles.ray.data_conversion_hub.labels_rollout_resolution`;
+  a Flow-GRPO one also provides per-stream `log_prob_rollout` (keyed like `log_prob_old`).
 - Each training micro-batch must contain a single resolution because Qwen-Image
   uses the first sample's grid for the whole batch. Choose `--micro-batch-size`
   (or `--micro-batch-size-sample` for tiled schedules) so it divides a prompt
-  group's pairs/samples on each DP rank.
+  group's pairs/samples on each DP rank. DMD2 trains one pair per sample, so with
+  `--n-samples-per-prompt 1` that means `--micro-batch-size 1` (H3 takes one sample
+  per micro-batch anyway).
 
 **Metrics**
 
 - `rollout/resolution/<HxW>_reward_mean` reports mean reward at each sampled size.
-- `train/log_prob_mean_abs_diff_res_<HxW>` reports the mean absolute difference
-  between rollout and training log-probabilities for sizes listed in
+- `train/log_prob_mean_abs_diff_res_<HxW>` (Flow-GRPO) and
+  `train/x0_mean_abs_diff_res_<HxW>` (DMD2) report how far the training forward is
+  from the rollout's log-probability or x0 at each size listed in
   `--diffusion-resolution-buckets`.
 
 ***

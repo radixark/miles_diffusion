@@ -137,6 +137,28 @@ class TrainPipelineConfig(abc.ABC):
         media; default none. Called by the built-in generate path only."""
         return {}
 
+    @classmethod
+    def check_rollout_resolution(cls, height: int, width: int, *, source: str) -> None:
+        """Reject a canvas a resolution strategy asks for that this family's engine would not render as asked.
+
+        Default: each side a positive multiple of ``resolution_granularity``, which sgl-d would otherwise floor
+        silently. A family whose request names its canvas some other way overrides this with apply_rollout_resolution.
+        """
+        from miles.rollout.resolution_strategy_hub import check_resolution
+
+        check_resolution(height, width, granularity=cls.resolution_granularity, source=source)
+
+    @classmethod
+    def apply_rollout_resolution(cls, sampling_params: dict, height: int, width: int) -> None:
+        """Put the (height, width) drawn for one prompt group on that group's request; default sets its height and
+        width.
+
+        ``sampling_params`` is the group's own shallow copy, so the dicts nested in it are shared with every other
+        group: replace them, never mutate them.
+        """
+        sampling_params["height"] = height
+        sampling_params["width"] = width
+
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""
 
