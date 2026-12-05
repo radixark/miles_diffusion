@@ -338,7 +338,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--dover-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--dover-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
 | `--dover-batch-size` | int | `1` | Videos per actor call, each with three technical clips and one aesthetic clip. |
-| `--dover-checkpoint-path` | str | – | Local DOVER checkpoint; unset downloads `teowu/DOVER/DOVER.pth`. |
+| `--dover-checkpoint-path` | str | – | Local DOVER or DOVER++ checkpoint; unset downloads `teowu/DOVER/DOVER.pth`. |
 | `--dover-score-type` | enum | `overall` | `overall` / `aesthetic` / `technical`, using DOVER's official [0, 1] calibration. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |

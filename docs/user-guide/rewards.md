@@ -188,7 +188,7 @@ and aesthetic branches, independently of the generation prompt:
 
 - Model: DOVER (original checkpoint)
 - Score: `--dover-score-type` (`overall`, `aesthetic`, or `technical`)
-- Checkpoint: `--dover-checkpoint-path` (optional; defaults to `teowu/DOVER/DOVER.pth`)
+- Checkpoint: `--dover-checkpoint-path` (optional; defaults to `teowu/DOVER/DOVER.pth`; DOVER++ loads the same way)
 
 Scoring formula:
 
@@ -213,7 +213,7 @@ command in `docker/Dockerfile` after updating `requirements.txt`.
 | `--dover-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
 | `--dover-batch-size` | 1 | Videos per actor batch |
 | `--dover-score-type` | `overall` | `overall`, `aesthetic`, or `technical` score |
-| `--dover-checkpoint-path` | None | Local checkpoint; unset downloads `teowu/DOVER/DOVER.pth` |
+| `--dover-checkpoint-path` | None | Local DOVER or DOVER++ checkpoint; unset downloads `teowu/DOVER/DOVER.pth` |
 | `--dover-reward-colocate` | False | One worker per rollout GPU (requires `--colocate`) |
 
 Example:

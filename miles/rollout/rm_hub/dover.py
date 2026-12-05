@@ -62,6 +62,14 @@ class _DOVERVideoTransform:
             np.random.set_state(numpy_state)
 
 
+def _load_dover_state_dict(checkpoint_path: str) -> dict[str, torch.Tensor]:
+    """The weights of a DOVER or DOVER++ checkpoint; DOVER++ wraps them in ``state_dict`` beside numpy metadata."""
+    numpy_globals = [np.core.multiarray.scalar, np.dtype, type(np.dtype(np.float32)), type(np.dtype(np.float64))]
+    with torch.serialization.safe_globals(numpy_globals):
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    return checkpoint.get("state_dict", checkpoint)
+
+
 def _rescale_scores(scores: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     # Official evaluate_a_set_of_videos.py calibration, not EvalCrafter's generated-video calibration.
     technical = (scores["technical"] - 0.1107) / 0.07355
@@ -99,7 +107,7 @@ class DOVERScorer(torch.nn.Module):
         )
         if checkpoint_path is None:
             checkpoint_path = hf_hub_download("teowu/DOVER", "DOVER.pth")
-        self.model.load_state_dict(torch.load(checkpoint_path, map_location="cpu", weights_only=True))
+        self.model.load_state_dict(_load_dover_state_dict(checkpoint_path))
         self.model.to(self.device).eval()
 
     @torch.no_grad()

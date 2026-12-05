@@ -1853,7 +1853,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--dover-checkpoint-path",
                 type=str,
                 default=None,
-                help="Optional local DOVER checkpoint path; otherwise download teowu/DOVER's DOVER.pth.",
+                help="Optional local DOVER or DOVER++ checkpoint path; otherwise download teowu/DOVER's DOVER.pth.",
             )
             parser.add_argument(
                 "--dover-score-type",

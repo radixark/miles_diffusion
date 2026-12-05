@@ -1,4 +1,5 @@
-"""DOVER keeps video boundaries, calibrates named branches, and uses the shared reward plumbing."""
+"""DOVER keeps video boundaries, calibrates named branches, loads DOVER and DOVER++ checkpoints, and uses the shared
+reward plumbing."""
 
 from tests.ci.ci_register import register_cpu_ci
 
@@ -7,13 +8,14 @@ register_cpu_ci(est_time=5, suite="stage-a-cpu", labels=[])
 from argparse import Namespace
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 import torch
 
 import miles.rollout.rm_hub.dover as dover_module
 import miles.rollout.rm_hub.pickscore as pickscore_module
 from miles.rollout.rm_hub import batched_async_rm, create_colocated_reward_pools
-from miles.rollout.rm_hub.dover import DOVERScorer, _rescale_scores
+from miles.rollout.rm_hub.dover import DOVERScorer, _load_dover_state_dict, _rescale_scores
 from miles.rollout.rm_hub.weighted_mixture_rm import weighted_mixture_rm
 from miles.utils.types import Sample
 
@@ -26,6 +28,19 @@ def test_calibration_preserves_branch_identity_and_fuses_before_sigmoid():
     assert scores["technical"].tolist() == pytest.approx([0.5, 0.73105858])
     assert scores["aesthetic"].tolist() == pytest.approx([0.5, 0.11920292])
     assert scores["overall"].tolist() == pytest.approx([0.5, 0.45789991])
+
+
+@pytest.mark.parametrize("layout", ["DOVER", "DOVER++"])
+def test_checkpoint_loads_bare_and_wrapped_weights(tmp_path, layout):
+    #   DOVER.pth        {name: tensor}
+    #   DOVER_plus_plus  {"state_dict": {name: tensor}, "validation_results": numpy scalars}  -> same {name: tensor}
+    weights = {"technical_head.fc_last.weight": torch.ones(1, 64)}
+    wrapped = {"state_dict": weights, "validation_results": {"srcc": np.float64(0.9)}}
+    checkpoint = weights if layout == "DOVER" else wrapped
+    torch.save(checkpoint, tmp_path / "dover.pth")
+
+    loaded = _load_dover_state_dict(str(tmp_path / "dover.pth"))
+    assert torch.equal(loaded["technical_head.fc_last.weight"], torch.ones(1, 64))
 
 
 def test_batch_reduction_averages_clips_within_each_video():
