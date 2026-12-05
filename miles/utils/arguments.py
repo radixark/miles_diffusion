@@ -81,6 +81,10 @@ def parse_stream_kl_betas(value: str) -> dict[str | None, float]:
     return _parse_per_stream(value, float)
 
 
+def parse_stream_log_prob_weights(value: str) -> dict[str | None, float]:
+    return _parse_per_stream(value, float)
+
+
 def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple[str, ...]) -> dict[str, Any]:
     if set(values) == {None}:
         return dict.fromkeys(streams, values[None])
@@ -1289,6 +1293,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--diffusion-log-prob-weight",
+                type=parse_stream_log_prob_weights,
+                default=None,
+                help=(
+                    "Weight of each scored stream's per-element mean log-prob in the Flow-GRPO ratio, applied as "
+                    'typed: one value for every scored stream, or one per scored stream, e.g. "visual=0.5,audio=0.5". '
+                    "Unset: each stream's share of the pair's latent elements (with sde, the per-element mean of the "
+                    "joint log-density). Other weights change what the PPO clip bounds."
+                ),
+            )
+            parser.add_argument(
                 "--ref-mode",
                 type=str,
                 choices=["none", "lora_base", "ref"],
@@ -2246,6 +2261,21 @@ def validate_kl_beta_forms(args) -> None:
         )
 
 
+def resolve_log_prob_weights(args) -> dict[str, float] | None:
+    """The scored streams' weights in the Flow-GRPO ratio; None keeps each stream's share of the elements."""
+    weights = args.diffusion_log_prob_weight
+    if weights is None:
+        return None
+    if not _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-log-prob-weight weighs the streams of the Flow-GRPO ratio; --loss-type {args.loss_type} "
+            "has no Flow-GRPO ratio"
+        )
+    # An ode stream has no log-prob, so the weights name the scored streams, each of them: one left out would not train.
+    scored = tuple(stream_name for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode")
+    return _resolve_per_stream("--diffusion-log-prob-weight", weights, scored)
+
+
 def validate_loss_hook_paths(args) -> None:
     if args.loss_type == "custom_loss":
         return
@@ -2436,6 +2466,7 @@ def miles_validate_args(args):
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
     args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
+    args.diffusion_log_prob_weight = resolve_log_prob_weights(args)
     validate_score_centering_args(args)
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
