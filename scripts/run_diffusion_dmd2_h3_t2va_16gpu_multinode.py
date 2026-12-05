@@ -108,7 +108,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     fsdp_cpu_offload: bool = False
     # Or train LoRA adapters of the student and the critic over frozen bf16 bases.
     lora: bool = False
-    duration_seconds: float = 5.0
+    # 5 s at H3's 24 fps
+    num_frames: int = 120
     data_dir: str = "/root/datasets"
     # "teacher" or "fasth3": render the eval prompts with that model instead of training.
     reference: str = ""
@@ -180,8 +181,9 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-task t2va "
         "--diffusion-num-steps 4 "
         "--diffusion-guidance-scale 1.0 "
-        "--diffusion-h3-aspect-ratio 16:9 "
-        f"--diffusion-h3-duration-seconds {args.duration_seconds} "
+        # H3's 16:9 canvas
+        "--diffusion-height 768 --diffusion-width 1344 "
+        f"--diffusion-output-num-frames {args.num_frames} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
         # H3 drops fps from the request; this sets the playback rate of the logged and saved media.
