@@ -206,6 +206,9 @@ Each video produces three 32-frame technical clips and one 32-frame aesthetic cl
 Sampling restarts from `--seed` for each video, independently of batch order.
 The Docker image includes DOVER; for an existing environment, use the pinned install
 command in `docker/Dockerfile` after updating `requirements.txt`.
+DOVER's code is under the S-Lab License 1.0 (non-commercial; commercial use needs the
+authors' permission), while the `teowu/DOVER` weights' model card says MIT. Whoever uses
+this reward is responsible for complying with both.
 
 | Flag | Default | Description |
 |---|---|---|
