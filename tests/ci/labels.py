@@ -27,4 +27,5 @@ KNOWN_LABELS: dict[str, str] = {
     "router": "Router routing decision tests",
     "arguments": "Top-level argparse / validate_args tests",
     "model-scripts": "train_diffusion.py + scripts/*.py smoke tests",
+    "h3-probe": "One-off probe of the two H3 e2e (do not merge)",
 }
