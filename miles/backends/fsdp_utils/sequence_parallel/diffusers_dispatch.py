@@ -51,15 +51,6 @@ def _wrap_dispatch(module):
             raise ValueError("USP self-attention does not support is_causal yet")
         if arguments.get("scale") is not None:
             raise ValueError("USP self-attention uses the default 1/sqrt(d) scale")
-        if parallel_config.ring_group is not None:
-            return usp_attention(
-                query,
-                key,
-                value,
-                parallel_config.ulysses_group,
-                parallel_config.ring_group,
-                ring_backend=arguments.get("backend"),
-            )
 
         def local_attention_fn(local_query, local_key, local_value):
             return original(
@@ -76,7 +67,9 @@ def _wrap_dispatch(module):
             key,
             value,
             parallel_config.ulysses_group,
+            parallel_config.ring_group,
             local_attention_fn=local_attention_fn,
+            ring_backend=arguments.get("backend"),
         )
 
     dispatch._miles_usp_wrapped = True

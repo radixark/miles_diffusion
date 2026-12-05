@@ -56,9 +56,9 @@ class FSDPArgs:
 
     # Sequence Parallelism (USP = Ulysses x Ring)
     sequence_parallel_size: int = 1
-    # 0=auto: ulysses fills sp; ring = sp // ulysses. Ring degrees > 1 run on
-    # torch's experimental (private) ring-attention implementation and require
-    # torch >= 2.11 (the CI image's pin).
+    # 0=auto: ulysses fills sp; ring = sp // ulysses. A rotating ring stage runs
+    # on torch's experimental (private) ring-attention implementation and requires
+    # torch >= 2.11 (the CI image's pin); one that gathers keys and values does not.
     ulysses_degree: int = 0
 
     # YAML bookkeeping
