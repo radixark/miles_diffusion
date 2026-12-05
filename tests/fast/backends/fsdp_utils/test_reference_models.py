@@ -44,6 +44,7 @@ from miles.backends.fsdp_utils.ema import EMAOptimizer, reshard_model
 from miles.backends.fsdp_utils.input_dtype_policy import InputDtypes
 from miles.backends.fsdp_utils.loss_hub.types import PreparedBatch, PreparedBatches
 from miles.backends.fsdp_utils.models.parallel_plan import FSDPParallelPlan
+from miles.utils.train_data_utils import check_single_resolution
 
 
 class TinyBlock(torch.nn.Module):
@@ -144,6 +145,7 @@ def load_actor_forward_method(reshard_model=reshard_model):
         torch=torch,
         reshard_model=reshard_model,
         PreparedBatches=PreparedBatches,
+        check_single_resolution=check_single_resolution,
         DiffusionLossContext=object,
         MetricBuffer=object,
     )
@@ -218,6 +220,8 @@ def make_actor_forward_harness(
         _forward_dtype=torch.float32,
         _input_dtypes=InputDtypes.resolve(config.input_dtype_policy, torch.float32),
         loss_hooks=SimpleNamespace(prepare=prepare, formula=loss_formula),
+        # these pairs carry no resolution: this harness is about reference and teacher wiring
+        resolution_labels_required=False,
     )
     return harness, observed
 
