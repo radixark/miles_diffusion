@@ -10,7 +10,7 @@ concrete modeling rather than of the training loop:
   - ``sequence_parallel_plan`` / ``install_sequence_parallel_attention``:
     the model's SP declaration and attention integration
 
-``MilesModelBackend`` loads native model packages (``models/<family>/``); set
+``MilesModelBackend`` loads native model packages (``models/native/<family>/``); set
 ``TrainPipelineConfig.model_package`` to the package import path.
 ``DiffusersModelBackend`` adapts the diffusers protocol for HF checkpoints.
 """
@@ -119,7 +119,7 @@ class BaseModelBackend(abc.ABC):
 
 
 class MilesModelBackend(BaseModelBackend):
-    """Load native model families via the standardized ``models/<family>/`` package."""
+    """Load native model families via the standardized ``models/native/<family>/`` package."""
 
     def __init__(self, train_pipeline_config):
         super().__init__(train_pipeline_config)
@@ -128,7 +128,7 @@ class MilesModelBackend(BaseModelBackend):
             raise ValueError(
                 f"{type(train_pipeline_config).__name__} uses MilesModelBackend but "
                 f"declares no model_package; set model_package to e.g. "
-                f"'miles.backends.fsdp_utils.models.<family>'"
+                f"'miles.backends.fsdp_utils.models.native.<family>'"
             )
         from .models.package import load_model_package
 
@@ -156,6 +156,10 @@ class MilesModelBackend(BaseModelBackend):
             master_dtype=master_dtype,
             materialize_weights=materialize_weights,
         )
+
+    def safetensors_files(self, component: str, *, checkpoint_path: str) -> list[Path] | None:
+        files = getattr(self._pkg.loading, "safetensors_files", None)
+        return None if files is None else files(component, checkpoint_path=checkpoint_path)
 
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         self._pkg.modeling.enable_gradient_checkpointing(model)
