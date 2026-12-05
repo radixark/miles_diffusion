@@ -91,9 +91,12 @@ def _rope_fp32(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return torch.stack((o1, o2), dim=-1).flatten(-2).type_as(x)
 
 
-def _patched_flashinfer_rope_qk_inplace(q, k, cos_sin_cache, is_neox=False):
+def _patched_flashinfer_rope_qk_inplace(q, k, cos_sin_cache, *, head_size=None, is_neox=False, positions=None):
     # wanvideo builds the cache as cat([cos, sin], dim=-1), each [tokens, D/2].
     assert not is_neox
+    if positions is not None:
+        # RotaryEmbedding names one cache row per token of the flattened [batch, seq]
+        cos_sin_cache = cos_sin_cache[positions].unflatten(0, q.shape[:2])
     half = cos_sin_cache.shape[-1] // 2
     cos, sin = cos_sin_cache[..., :half], cos_sin_cache[..., half:]
     return _rope_fp32(q, cos, sin), _rope_fp32(k, cos, sin)
@@ -129,12 +132,16 @@ def apply() -> None:
     import importlib
 
     from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding import base as rotary_embedding_base
 
     LayerNormScaleShift.forward = _lnss_forward
     ScaleResidualLayerNormScaleShift.forward = _srlnss_forward
     MulAdd.forward = _mul_add_forward
     RMSNorm.forward = _rms_norm_forward
-    # The wan DiT modules bind the rope entry points at import time.
+    # The wan blocks rotate q/k through RotaryEmbedding, which binds the rope entry points at import time.
+    rotary_embedding_base.apply_flashinfer_rope_qk_inplace = _patched_flashinfer_rope_qk_inplace
+    rotary_embedding_base._apply_rotary_emb = _patched_apply_rotary_emb
+    # Engines from before that call them from the wan DiT modules, which bind them at import time too.
     for mod_path in (
         "sglang.multimodal_gen.runtime.models.dits.wanvideo",
         "sglang.multimodal_gen.runtime.models.dits.causal_wanvideo",
