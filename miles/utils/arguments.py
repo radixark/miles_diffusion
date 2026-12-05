@@ -416,7 +416,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-output-num-frames",
                 type=int,
                 default=1,
-                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP uses 1.",
+                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP "
+                "uses 1. An H3 rollout renders at 24 fps for 4 to 15 s.",
             )
             parser.add_argument(
                 "--diffusion-guidance-scale",
@@ -454,12 +455,6 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=512,
                 help="Width of the trained media: rollout output width; SFT target media must already have it. "
                 "An H3 rollout takes one of its canvases; see --diffusion-height.",
-            )
-            parser.add_argument(
-                "--diffusion-h3-duration-seconds",
-                type=float,
-                default=5.0,
-                help="MiniMax H3 target duration_seconds for rollout (4.0-15.0).",
             )
             parser.add_argument(
                 "--diffusion-audio-flow-shift",

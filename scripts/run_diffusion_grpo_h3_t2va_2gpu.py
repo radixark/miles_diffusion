@@ -122,9 +122,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
         "--diffusion-num-sde-steps 2 "
         "--diffusion-sde-window-range 1,4 "
-        # H3's 16:9 canvas at short edge 768, height first.
+        # H3's 16:9 canvas
         "--diffusion-height 768 --diffusion-width 1344 "
-        "--diffusion-h3-duration-seconds 4 "
+        # 4 s at H3's 24 fps
+        "--diffusion-output-num-frames 96 "
         "--diffusion-audio-flow-shift 3.0 "
         "--diffusion-flow-shift 12.0 "
     )

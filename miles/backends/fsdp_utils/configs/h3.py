@@ -13,10 +13,8 @@ from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_
 
 AUDIO_IN_CHANNELS = 32
 
-# (height, width) -> target.aspect_ratio: the canvas sgl-d's minimax_h3_resolve_spatial_shape renders for each aspect
-# ratio H3 serves, at the short edge 768 apply_rollout_sampling_params pins (32-px aligned, area capped at 1,032,192 px,
-# hence 21:9's 672 short edge). An H3 request names its canvas by aspect ratio, not by height and width, so the run's
-# --diffusion-height / --diffusion-width reach the request through this table.
+# (height, width) -> target.aspect_ratio: what sgl-d's minimax_h3_resolve_spatial_shape renders at short edge 768
+# (area cap: 21:9 gets a 672 short edge)
 H3_ROLLOUT_CANVASES = {
     (672, 1536): "21:9",
     (768, 1344): "16:9",
@@ -25,6 +23,11 @@ H3_ROLLOUT_CANVASES = {
     (1024, 768): "3:4",
     (1344, 768): "9:16",
 }
+
+# sgl-d's MINIMAX_H3_SUPPORTED_FPS and MINIMAX_H3_MIN/MAX_DURATION_SECONDS
+H3_FPS = 24
+H3_MIN_DURATION_SECONDS = 4.0
+H3_MAX_DURATION_SECONDS = 15.0
 
 
 def _without_padding_tail(layout: dict, token_tags: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -77,13 +80,19 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             )
         if args.loss_type == "sft_loss":
             return
-        # The rollout canvas; SFT's encoder checks these against its target media instead.
+        # SFT's encoder checks these against its target media instead
         height, width = args.diffusion_height, args.diffusion_width
         if (height, width) not in H3_ROLLOUT_CANVASES:
             canvases = ", ".join(f"{h}x{w} ({ratio})" for (h, w), ratio in H3_ROLLOUT_CANVASES.items())
             raise ValueError(
                 f"--diffusion-height / --diffusion-width gives {height}x{width}; an H3 rollout renders one canvas per "
                 f"aspect ratio at short edge 768, height first: {canvases}"
+            )
+        duration = args.diffusion_output_num_frames / H3_FPS
+        if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
+            raise ValueError(
+                f"--diffusion-output-num-frames {args.diffusion_output_num_frames} is {duration:g} s at {H3_FPS} fps; "
+                f"an H3 rollout renders {H3_MIN_DURATION_SECONDS:g} to {H3_MAX_DURATION_SECONDS:g} s"
             )
         # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
         if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
@@ -137,14 +146,14 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                 "target": {
                     "short_edge": 768,
                     "aspect_ratio": H3_ROLLOUT_CANVASES[(args.diffusion_height, args.diffusion_width)],
-                    "duration_seconds": float(args.diffusion_h3_duration_seconds),
+                    "duration_seconds": args.diffusion_output_num_frames / H3_FPS,
                 },
                 "audio_flow_shift": float(args.diffusion_audio_flow_shift),
             }
         )
         if args.diffusion_flow_shift is not None:
             extra_sampling_params["flow_shift"] = float(args.diffusion_flow_shift)
-        # MiniMaxH3SamplingParams marks CFG/canvas fields init=False; the canvas reaches it as target.aspect_ratio.
+        # MiniMaxH3SamplingParams marks CFG/canvas fields init=False; canvas comes from target.
         extra_sampling_params.pop("guidance_scale_2", None)
         for key in (
             "guidance_scale",

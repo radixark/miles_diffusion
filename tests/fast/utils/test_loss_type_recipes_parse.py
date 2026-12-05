@@ -171,6 +171,7 @@ def test_h3_rolls_out_its_audio_stream_under_every_rollout_loss(parse, monkeypat
     def h3(loss_type: str) -> str:
         return ARGV_BY_LOSS_TYPE[loss_type].replace("--diffusion-task t2i", "--diffusion-task t2va") + (
             " --diffusion-guidance-scale 1.0 --diffusion-height 768 --diffusion-width 1344"
+            " --diffusion-output-num-frames 96"
         )
 
     args = parse(h3("policy_loss") + " --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode")
@@ -228,7 +229,7 @@ def test_an_h3_ref2va_flow_grpo_command_line_passes_validation(parse, monkeypatc
         ARGV_BY_LOSS_TYPE["policy_loss"].replace("--diffusion-task t2i", "--diffusion-task ref2va")
         + " --diffusion-guidance-scale 1.0 --fsdp-supervised-streams visual --diffusion-sde-type visual=sde,audio=ode"
         + " --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
-        + " --diffusion-height 768 --diffusion-width 1344"
+        + " --diffusion-height 768 --diffusion-width 1344 --diffusion-output-num-frames 96"
     )
     assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
 

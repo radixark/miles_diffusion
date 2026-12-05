@@ -125,6 +125,7 @@ def _rollout_args(**overrides):
         micro_batch_size=1,
         diffusion_height=768,
         diffusion_width=1344,
+        diffusion_output_num_frames=96,
     )
     values |= overrides
     component = "transformer_ref" if values["diffusion_task"] == "ref2va" else "transformer"

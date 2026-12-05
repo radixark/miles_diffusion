@@ -540,6 +540,7 @@ def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shift
         sglang_model_subfolder=None,
         diffusion_height=768,
         diffusion_width=1344,
+        diffusion_output_num_frames=96,
     )
     if message is None:
         H3TrainPipelineConfig.validate_args(args)
