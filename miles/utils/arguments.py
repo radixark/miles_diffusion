@@ -46,10 +46,20 @@ def reset_arg(parser, name, **kwargs):
         parser.add_argument(name, **kwargs)
 
 
+class _BareFlowShift(dict):
+    pass
+
+
+def _default_sft_supervised_streams(primary_stream: str, streams: tuple[str, ...]) -> list[str]:
+    if primary_stream == "visual":
+        return ["visual", "audio"]
+    return list(dict.fromkeys(streams))
+
+
 def parse_stream_flow_shifts(value: str) -> dict[str, float]:
-    """``"12"`` -> {"visual": 12.0}; ``"visual=12,audio=3"`` -> {"visual": 12.0, "audio": 3.0}."""
+    """Parse ``"12"`` or ``"visual=12,audio=3"`` into stream-keyed flow shifts."""
     if "=" not in value:
-        return {"visual": float(value)}
+        return _BareFlowShift(visual=float(value))
     stream_flow_shifts = {}
     for term in value.split(","):
         stream_name, _, shift = term.strip().partition("=")
@@ -112,7 +122,7 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     supervised = args.fsdp_supervised_streams
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
-        return ["visual", "audio"] if supervised is None else supervised
+        return _default_sft_supervised_streams(args.primary_stream, streams) if supervised is None else supervised
     if args.loss_type == "nft" and supervised is None and len(streams) > 1:
         raise ValueError(
             f"{config_name}'s forward reads the streams {list(streams)} and --loss-type nft trains the primary one "
@@ -266,9 +276,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=parse_stream_flow_shifts,
                 default=None,
                 help=(
-                    "Flow-matching shift of the SFT training sigma grid per latent stream, e.g. "
-                    '"visual=12,audio=3"; a bare number is the visual shift. DMD2 noises its critic on this '
-                    "grid; other RL pairs carry their rollout sigmas instead. "
+                    "Flow-matching shift of the SFT training sigma grid per latent stream, such as "
+                    '"visual=12,audio=3" or "action=6". A bare number sets the shift of the config\'s '
+                    "primary_stream. DMD2 noises its critic on this grid, while other RL pairs carry their "
+                    "rollout sigmas. "
                     "Distinct from --diffusion-flow-shift, which configures the rollout engine."
                 ),
             )
@@ -277,11 +288,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=parse_stream_names,
                 default=None,
                 help=(
-                    'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, "
-                    "keeping its native joint input, but the main objective skips it. SFT defaults to visual,audio "
-                    "among the streams the pair carries; a rollout loss on a model whose forward reads several "
-                    "streams must name them."
+                    'Comma-separated latent streams the main objective trains, such as "visual,audio" or "action": '
+                    "SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed "
+                    "to the DiT, keeping its native joint input, while the main objective skips it. SFT defaults to "
+                    "visual,audio on visual configs and primary_stream plus forward_extra_streams otherwise. A rollout "
+                    "loss on a model whose forward reads several streams must name them."
                 ),
             )
             parser.add_argument(
@@ -2464,6 +2475,8 @@ def miles_validate_args(args):
     if args.model_backend_path is None:
         args.model_backend_path = cfg_cls.model_backend_path
     args.primary_stream = cfg_cls.primary_stream
+    if isinstance(getattr(args, "fsdp_flow_shift", None), _BareFlowShift):
+        args.fsdp_flow_shift = {args.primary_stream: next(iter(args.fsdp_flow_shift.values()))}
     if not cfg_cls.supports_cfg_training and (
         args.diffusion_guidance_scale != 1.0 or args.diffusion_negative_prompt is not None
     ):
@@ -2497,6 +2510,9 @@ def miles_validate_args(args):
     args.diffusion_log_prob_weight = resolve_log_prob_weights(args)
     validate_score_centering_args(args)
     validate_flow_shifts(args, streams)
+    from miles.backends.fsdp_utils.configs.train_pipeline_config import validate_sft_beta_alpha_beta
+
+    validate_sft_beta_alpha_beta(getattr(cfg_cls, "sft_beta_alpha_beta", None))
     cfg_cls.validate_args(args)
     if args.use_lora and args.lora_target_modules is None:
         args.lora_target_modules = list(cfg_cls.lora_target_modules)
@@ -2554,15 +2570,33 @@ def miles_validate_args(args):
             from miles.rollout.encoder_hub import get_encoder
 
             get_encoder(args.diffusion_model_family, args.diffusion_task).validate_args(args)
-        if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
-            raise ValueError("--loss-type sft_loss requires a visual --fsdp-flow-shift for the training sigma grid")
-        if not set(args.fsdp_supervised_streams) <= {"visual", "audio"}:
+        forward_streams = {args.primary_stream, *cfg_cls.forward_extra_streams}
+        known_sft_streams = (
+            {"visual", "audio", *forward_streams} if args.primary_stream == "visual" else forward_streams
+        )
+        if args.fsdp_flow_shift is None or args.primary_stream not in args.fsdp_flow_shift:
             raise ValueError(
-                f"--fsdp-supervised-streams names only visual and audio, got {args.fsdp_supervised_streams}"
+                f"--loss-type sft_loss requires a {args.primary_stream} --fsdp-flow-shift for the training sigma grid"
             )
-        if "visual" not in args.fsdp_supervised_streams:
-            # The visual sigma picks the DiT component and the sigma-bucket metrics.
-            raise ValueError("--fsdp-supervised-streams must include visual")
+        if not set(args.fsdp_supervised_streams) <= known_sft_streams:
+            allowed = (
+                "visual and audio"
+                if known_sft_streams == {"visual", "audio"}
+                else ", ".join(sorted(known_sft_streams))
+            )
+            raise ValueError(f"--fsdp-supervised-streams names only {allowed}, got {args.fsdp_supervised_streams}")
+        if args.primary_stream not in args.fsdp_supervised_streams:
+            raise ValueError(f"--fsdp-supervised-streams must include {args.primary_stream}")
+        default_supervised = set(_default_sft_supervised_streams(args.primary_stream, streams))
+        for supervised_stream in args.fsdp_supervised_streams:
+            if (
+                supervised_stream in forward_streams
+                and supervised_stream not in default_supervised
+                and supervised_stream not in args.fsdp_flow_shift
+            ):
+                raise ValueError(
+                    f"--loss-type sft_loss requires a {supervised_stream} --fsdp-flow-shift for the training sigma grid"
+                )
         if args.n_samples_per_prompt != 1:
             raise ValueError("--loss-type sft_loss requires --n-samples-per-prompt 1")
         if args.eval_interval is not None:

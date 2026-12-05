@@ -428,6 +428,11 @@ class FSDPTrainRayActor(TrainRayActor):
 
         # ------------- Forward / Backward -------------
         with timer("actor_train"):
+            sft_extra = (
+                tuple(getattr(self.args, "fsdp_supervised_streams", None) or ())
+                if getattr(self.args, "loss_type", None) == "sft_loss"
+                else ()
+            )
             microbatch_id = 0
             for optim_step_idx, microbatch_ranges in enumerate(microbatch_schedule):
                 self.optimizer.zero_grad(set_to_none=True)
@@ -446,6 +451,7 @@ class FSDPTrainRayActor(TrainRayActor):
                     sigma_buckets=self.args.log_loss_sigma_bucket,
                     num_rollout_steps=self.args.diffusion_num_steps,
                     streams=(self.args.primary_stream, *self.args.forward_extra_streams),
+                    sft_streams=sft_extra,
                 )
 
                 for pair_lo, pair_hi in microbatch_ranges:
