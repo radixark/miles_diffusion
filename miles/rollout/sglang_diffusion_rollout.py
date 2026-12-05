@@ -48,6 +48,7 @@ def build_rollout_sampling_params(
         "num_inference_steps": num_steps,
         "guidance_scale": args.diffusion_guidance_scale,
         "true_cfg_scale": args.diffusion_true_cfg_scale,
+        "quality": args.diffusion_quality,
         "rollout_video_dtype": args.rollout_video_dtype,
     }
 
@@ -84,10 +85,10 @@ def build_rollout_sampling_params(
     if args.diffusion_fps is not None:
         sampling_params["fps"] = int(args.diffusion_fps)
 
-    extra_sampling_params = dict(extra_sampling_params or {})
-    extra_sampling_params["quality"] = args.diffusion_quality
     if args.diffusion_guidance_scale_2 is not None:
-        extra_sampling_params["guidance_scale_2"] = float(args.diffusion_guidance_scale_2)
+        sampling_params["guidance_scale_2"] = float(args.diffusion_guidance_scale_2)
+
+    extra_sampling_params = dict(extra_sampling_params or {})
 
     if args.train_pipeline_config_path:
         load_function(args.train_pipeline_config_path).apply_rollout_sampling_params(

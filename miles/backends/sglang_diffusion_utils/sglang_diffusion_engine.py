@@ -28,6 +28,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _require_engine_rejects_unnamed_request_keys() -> None:
+    """Raise when the installed sglang would drop a ``/rollout/generate`` field it does not name."""
+    import sglang
+    from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import RolloutRequest
+
+    if RolloutRequest.model_config.get("extra") != "forbid":
+        raise RuntimeError(
+            f"The sglang at {sglang.__file__} (version {sglang.__version__}) drops the /rollout/generate fields it "
+            "does not name, so a value this trainer sends by name would run on the engine's default. Update "
+            "sglang to an sglang-miles that includes sgl-project/sglang#54522: rebuild the image or reinstall it."
+        )
+
+
 def _to_local_gpu_id(physical_gpu_id: int) -> int:
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     if not cvd:
@@ -157,6 +170,7 @@ class SGLangDiffusionEngine(RayActor):
     def _init_normal(self, server_args_dict):
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
+        _require_engine_rejects_unnamed_request_keys()
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         self._pin_to_assigned_gpu()
         from miles.backends.sglang_diffusion_utils.monkey_patches import ROLLOUT_PATCH_GROUPS_ENV
