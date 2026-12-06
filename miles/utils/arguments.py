@@ -446,8 +446,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=512,
                 help="Height of the trained media: rollout output height; SFT target media must already have it. "
-                "An H3 rollout takes one of its canvases at short edge 768, height first: 672x1536, 768x1344, "
-                "768x1024, 768x768, 1024x768, 1344x768.",
+                "An H3 rollout takes one of its canvases at short edge 768, or, with a warning, a canvas an "
+                "aspect-ratio preset renders at its own short edge.",
             )
             parser.add_argument(
                 "--diffusion-width",
