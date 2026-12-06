@@ -457,6 +457,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "An H3 rollout takes one of its canvases; see --diffusion-height.",
             )
             parser.add_argument(
+                "--diffusion-h3-reference-resize-mode",
+                type=str,
+                default="diffusers",
+                help="MiniMax H3 reference_resize_mode (diffusers, max or match) sent with every rollout and eval "
+                "request; diffusers is sgl-d's default.",
+            )
+            parser.add_argument(
                 "--diffusion-audio-flow-shift",
                 type=float,
                 default=3.0,

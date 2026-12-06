@@ -195,6 +195,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                     "duration_seconds": args.diffusion_output_num_frames / H3_FPS,
                 },
                 "audio_flow_shift": float(args.diffusion_audio_flow_shift),
+                "reference_resize_mode": args.diffusion_h3_reference_resize_mode,
             }
         )
         if args.diffusion_flow_shift is not None:

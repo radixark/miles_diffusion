@@ -46,6 +46,7 @@ def _h3_sampling_params(height=768, width=1344, num_frames=120):
         diffusion_output_num_frames=num_frames,
         diffusion_audio_flow_shift=3.0,
         diffusion_flow_shift=12.0,
+        diffusion_h3_reference_resize_mode="diffusers",
     )
     sampling_params = {"height": height, "width": width, "num_frames": num_frames, "num_inference_steps": 4}
     extra = {}
