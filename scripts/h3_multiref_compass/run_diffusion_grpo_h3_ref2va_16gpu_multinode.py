@@ -38,7 +38,7 @@ WANDB_PROJECT = "miles-diffusion-grpo"
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
-    num_rollout: int = 30
+    num_rollout: int = 80
     rollout_batch_size: int = 32
     n_samples_per_prompt: int = 8
     num_steps_per_rollout: int = 2
