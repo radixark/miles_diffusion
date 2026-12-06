@@ -19,6 +19,19 @@ import torch
 from miles.utils.types import CondKwargs
 
 
+def validate_sft_beta_alpha_beta(alpha_beta: object) -> tuple[float, float] | None:
+    """Validate optional Beta concentration parameters for continuous SFT timestep sampling."""
+    if alpha_beta is None:
+        return None
+    if (
+        not isinstance(alpha_beta, (tuple, list))
+        or len(alpha_beta) != 2
+        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 < v <= 1_000_000) for v in alpha_beta)
+    ):
+        raise ValueError(f"sft_beta_alpha_beta must be a 2-tuple of finite floats in (0, 1e6], got {alpha_beta!r}")
+    return float(alpha_beta[0]), float(alpha_beta[1])
+
+
 _REGISTRY: dict[str, type[TrainPipelineConfig]] = {}
 
 
@@ -107,6 +120,7 @@ class TrainPipelineConfig(abc.ABC):
     model_package: str | None = None
     # Flow-matching timestep range: timestep = sigma * num_train_timesteps.
     num_train_timesteps: int = 1000
+    sft_beta_alpha_beta: tuple[float, float] | None = None
 
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def validate_args(cls, args) -> None:

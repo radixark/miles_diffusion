@@ -163,14 +163,25 @@ def test_the_recompute_passes_the_numbers_of_the_training_forwards_of_windows_1_
 
 def test_the_metric_buffer_is_created_with_the_runs_streams():
     """Without them the buffer has no per-stream keys, and a two-stream run's first micro-batch raises on a GPU."""
+    from miles.backends.fsdp_utils.metrics import new_metric_buffer as real_new_metric_buffer
+
     created = []
 
-    def new_metric_buffer(*args, **kwargs):
-        created.append(kwargs)
-        return SimpleNamespace(reduce=lambda: {})
+    def capture_metric_buffer(group, _device, *args, **kwargs):
+        buf = real_new_metric_buffer(group, torch.device("cpu"), *args, **kwargs)
+        created.append(buf)
+        return buf
 
-    actor = _actor(None, None, [], primary_stream="main", forward_extra_streams=["echo"])
-    _load_train_core(new_metric_buffer)(
+    actor = _actor(
+        None,
+        None,
+        [],
+        primary_stream="main",
+        forward_extra_streams=["echo"],
+        fsdp_supervised_streams=["main", "action"],
+    )
+    actor.args.log_loss_sigma_bucket = 2
+    _load_train_core(capture_metric_buffer)(
         actor,
         rollout_id=0,
         rollout_data={"train_data": [{"sample_index": 0}, {"sample_index": 1}]},
@@ -178,4 +189,27 @@ def test_the_metric_buffer_is_created_with_the_runs_streams():
     )
 
     # one buffer per optimizer step
-    assert [kwargs["streams"] for kwargs in created] == [("main", "echo")] * 2
+    assert len(created) == 2
+    assert all("kl_loss_main" in buf._schema and "kl_loss_echo" in buf._schema for buf in created)
+    assert all("loss_action" not in buf._schema and "loss_main_sigma_0.0_0.5" not in buf._schema for buf in created)
+
+    created.clear()
+    sft_actor = _actor(
+        None,
+        None,
+        [],
+        primary_stream="action",
+        forward_extra_streams=[],
+        fsdp_supervised_streams=["action"],
+    )
+    sft_actor.args.loss_type = "sft_loss"
+    sft_actor.args.log_loss_sigma_bucket = 2
+    _load_train_core(capture_metric_buffer)(
+        sft_actor,
+        rollout_id=0,
+        rollout_data={"train_data": [{"sample_index": 0}, {"sample_index": 1}]},
+        external_data=None,
+    )
+    assert len(created) == 2
+    assert all("loss_action" in buf._schema and "loss_action_sigma_0.0_0.5" in buf._schema for buf in created)
+    assert all("kl_loss_action" not in buf._schema for buf in created)
