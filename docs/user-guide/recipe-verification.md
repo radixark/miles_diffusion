@@ -47,6 +47,8 @@ count as verification.
     full-finetune Flow-GRPO + PickScore.
   - `run_diffusion_nft_krea2_async.py` — Krea-2 8-GPU async DiffusionNFT + OCR.
 - **📈 V**
+  - `h3_multiref_compass/run_diffusion_grpo_h3_ref2va_16gpu_multinode.py` — MiniMax H3 16-GPU Ref2VA LoRA
+    Flow-GRPO + DOVER++.
   - `run_diffusion_grpo_qwenimage21_pickscore_1gpu.py` — Qwen-Image 2.1
     Flow-GRPO + PickScore.
   - `run_diffusion_nft_krea2_8gpu.py` — Krea-2 8-GPU colocated DiffusionNFT + OCR.
@@ -63,5 +65,3 @@ count as verification.
   - `run_diffusion_sft_wan22.py` — Wan2.2 4-GPU LoRA SFT.
   - `run_diffusion_sft_h3_ref2va.py` — MiniMax H3 8-GPU Ref2VA LoRA SFT.
   - `run_diffusion_dmd2_h3_t2va_16gpu_multinode.py` — MiniMax H3 16-GPU t2va 4-step DMD2.
-  - `h3_multiref_compass/run_diffusion_grpo_h3_ref2va_16gpu_multinode.py` — MiniMax H3 16-GPU Ref2VA LoRA
-    Flow-GRPO + DOVER++.
