@@ -1,6 +1,6 @@
 from tests.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, suite="stage-b-3-gpu-h200", labels=["rollout"])
+register_cuda_ci(est_time=180, suite="stage-b-3-gpu-h200", labels=[])
 
 import random
 
@@ -83,7 +83,11 @@ def test_dover_scores_match_official_model(monkeypatch):
         views = _official_views(video, monkeypatch)
         with torch.no_grad():
             # The official evaluator's output order is its input dictionary's order.
-            aesthetic, technical = official({name: views[name].to(device) for name in ("aesthetic", "technical")})
+            # The official view keeps channels-last strides, and cuDNN TF32 rounds that layout 1e-4 away from the
+            # scorer's NCDHW batch, so both models score one layout.
+            aesthetic, technical = official(
+                {name: views[name].contiguous().to(device) for name in ("aesthetic", "technical")}
+            )
         a = (aesthetic.mean().item() + 0.08285) / 0.03774
         t = (technical.mean().item() - 0.1107) / 0.07355
         expected["aesthetic"].append(1 / (1 + np.exp(-a)))
