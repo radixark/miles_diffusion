@@ -62,6 +62,8 @@ class QwenImageTrainPipelineConfig(TrainPipelineConfig):
     # prepare_cond_kwargs forwards the rollout's own img_shapes, so the train-side RoPE is
     # rebuilt from each sample's grid; nothing here reads --diffusion-height / --diffusion-width.
     supports_mixed_resolution = True
+    # 8x VAE downsample x 2x2 DiT patch packing.
+    resolution_granularity = 16
 
     # 1000 is the model's normalizer, not the scheduler range: sglang-d's DiT divides by the same
     # literal. Reading num_train_timesteps here would diverge from the rollout at any other range.

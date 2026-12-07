@@ -205,7 +205,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-sde-candidate-steps` | `"1,2,3"` | – | Required by `epoch_global_random_choice`. |
 | `--diffusion-step-strategy-path` | str | – | `(args, sample, num_steps, seed) -> (sde, ret, stop)` choosing the SDE, returned and last steps, e.g. `miles.rollout.step_strategy_hub.sde_window`. Flow-GRPO needs one. |
 | `--diffusion-resolution-strategy-path` | str | – | Path to `(args, sample, seed) -> (height, width)`, called once per training prompt group. Eval always uses `--diffusion-height` / `--diffusion-width`, as does training when unset. See [mixed resolution](customization.md#--diffusion-resolution-strategy-path). |
-| `--diffusion-resolution-buckets` | `"HxW,HxW"` | – | Candidate sizes for `weighted_buckets`, height first. Each dimension must be a positive multiple of 16. |
+| `--diffusion-resolution-buckets` | `"HxW,HxW"` | – | Candidate sizes for `weighted_buckets`, height first. Each dimension must be a positive multiple of the model family's `resolution_granularity` (e.g. `16` for `qwen_image`). |
 | `--diffusion-resolution-weights` | `"2,1,1"` | – | Relative sampling weights in bucket order, one per bucket. Omit for uniform sampling. |
 | `--rollout-return-full-trajectory` | flag | off | Ask the engine for the whole denoising trajectory instead of only the steps the step strategy requests. The train tensors are identical; kept for debugging and A/B runs. |
 | `--diffusion-log-prob-no-const` | flag | off | Drop log-prob constants on the engine (pairs with the CPS backend). Forced on for `cps` / `ode`. |

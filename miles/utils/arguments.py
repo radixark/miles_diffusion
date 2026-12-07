@@ -556,7 +556,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help="Candidate resolutions for miles.rollout.resolution_strategy_hub.weighted_buckets, "
                 "'HxW[,HxW...]' with height first, e.g. '512x512,672x384,384x672'. Each side must be a "
-                "positive multiple of 16 (8x VAE downsample x 2x2 patch packing).",
+                "positive multiple of the model family's resolution_granularity (e.g. 16 for qwen_image).",
             )
             parser.add_argument(
                 "--diffusion-resolution-weights",
@@ -2487,6 +2487,11 @@ def validate_resolution_strategy(args, cfg_cls) -> None:
             f"{cfg_cls.__name__} trains at one resolution (supports_mixed_resolution=False); "
             "drop --diffusion-resolution-strategy-path and set --diffusion-height / --diffusion-width."
         )
+    granularity = cfg_cls.resolution_granularity
+    if granularity is None or granularity <= 0:
+        raise ValueError(
+            f"{cfg_cls.__name__} sets supports_mixed_resolution=True without a positive resolution_granularity"
+        )
 
     conversion = resolve_conversion(args)
     if not conversion_labels_rollout_resolution(conversion.fn):
@@ -2499,7 +2504,7 @@ def validate_resolution_strategy(args, cfg_cls) -> None:
     _validate_mixed_resolution_microbatch(args, conversion.fn)
 
     if args.diffusion_resolution_buckets is not None:
-        buckets = parse_resolution_buckets(args.diffusion_resolution_buckets)
+        buckets = parse_resolution_buckets(args.diffusion_resolution_buckets, granularity=granularity)
         weights = parse_resolution_weights(args.diffusion_resolution_weights, len(buckets))
         args.diffusion_resolution_bucket_list = tuple(buckets)
         args.diffusion_resolution_bucket_weights = None if weights is None else tuple(weights)

@@ -396,13 +396,19 @@ def apply_resolution_strategy(
     sampling_params: dict[str, Any],
     *,
     resolution_strategy_fn: Callable[[Namespace, Sample, int], tuple[int, int]],
+    granularity: int,
     seed: int,
 ) -> tuple[int, int]:
     """Draw one ``(height, width)`` for the prompt group and apply it to ``sampling_params`` and every sample."""
     drawn = resolution_strategy_fn(args, group[0], seed)
     # operator.index rejects floats like 512.9 while accepting numpy integers.
     height, width = (operator.index(side) for side in drawn)
-    check_resolution(height, width, source=f"resolution strategy {resolution_strategy_fn.__name__}")
+    check_resolution(
+        height,
+        width,
+        granularity=granularity,
+        source=f"resolution strategy {resolution_strategy_fn.__name__}",
+    )
     sampling_params["height"] = height
     sampling_params["width"] = width
     for sample in group:
@@ -430,6 +436,7 @@ async def generate_and_rm_group(
             group,
             sampling_params,
             resolution_strategy_fn=state.resolution_strategy_fn,
+            granularity=state.train_pipeline_config_cls.resolution_granularity,
             seed=stable_hash("resolution", seed_base),
         )
 

@@ -18,10 +18,22 @@ EPOCH_CHOICE = "miles.rollout.step_strategy_hub.epoch_global_random_choice"
 
 class _MixedResolutionConfig:
     supports_mixed_resolution = True
+    resolution_granularity = 16
+
+
+class _MixedResolution32Config:
+    supports_mixed_resolution = True
+    resolution_granularity = 32
+
+
+class _MissingGranularityConfig:
+    supports_mixed_resolution = True
+    resolution_granularity = None
 
 
 class _FixedResolutionConfig:
     supports_mixed_resolution = False
+    resolution_granularity = None
 
 
 def _args(**overrides):
@@ -66,6 +78,8 @@ def test_no_strategy_checks_nothing():
     "overrides, cfg_cls, match",
     [
         (dict(), _FixedResolutionConfig, "supports_mixed_resolution=False"),
+        (dict(), _MissingGranularityConfig, "positive resolution_granularity"),
+        (dict(diffusion_resolution_buckets="512x496"), _MixedResolution32Config, "multiple of 32"),
         (dict(micro_batch_size=16), _MixedResolutionConfig, "divide the 8 train pairs"),
         (dict(micro_batch_size=3), _MixedResolutionConfig, "divide the 8 train pairs"),
         (

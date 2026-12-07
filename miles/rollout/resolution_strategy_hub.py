@@ -14,28 +14,21 @@ import numpy as np
 from miles.utils.types import Sample
 
 __all__ = [
-    "RESOLUTION_GRANULARITY",
     "check_resolution",
     "parse_resolution_buckets",
     "parse_resolution_weights",
     "weighted_buckets",
 ]
 
-# 8x VAE downsample x 2x2 DiT patch packing for qwen_image; sgl-d silently floors off-grid sizes.
-# TODO: declare per family on TrainPipelineConfig when another family opts in (e.g. 32 for qwen_image21).
-RESOLUTION_GRANULARITY = 16
 
-
-def check_resolution(height: int, width: int, *, source: str) -> None:
+def check_resolution(height: int, width: int, *, granularity: int, source: str) -> None:
     """Reject a size sgl-d would silently floor to the latent grid."""
     for name, value in (("height", height), ("width", width)):
-        if value <= 0 or value % RESOLUTION_GRANULARITY != 0:
-            raise ValueError(
-                f"{source} gives {name} {value}; each side must be a positive multiple of {RESOLUTION_GRANULARITY}"
-            )
+        if value <= 0 or value % granularity != 0:
+            raise ValueError(f"{source} gives {name} {value}; each side must be a positive multiple of {granularity}")
 
 
-def parse_resolution_buckets(raw: str) -> list[tuple[int, int]]:
+def parse_resolution_buckets(raw: str, *, granularity: int) -> list[tuple[int, int]]:
     """Parse ``--diffusion-resolution-buckets`` ('512x512,672x384') into ``[(height, width)]``."""
     if not raw.strip():
         raise ValueError("--diffusion-resolution-buckets is required: 'HxW[,HxW...]', e.g. '512x512,672x384'")
@@ -49,7 +42,7 @@ def parse_resolution_buckets(raw: str) -> list[tuple[int, int]]:
             height, width = (int(dim) for dim in dims)
         except ValueError:
             raise ValueError(f"--diffusion-resolution-buckets entry must be 'HxW' integers, got {token!r}") from None
-        check_resolution(height, width, source=f"--diffusion-resolution-buckets {token!r}")
+        check_resolution(height, width, granularity=granularity, source=f"--diffusion-resolution-buckets {token!r}")
         buckets.append((height, width))
     if len(set(buckets)) != len(buckets):
         raise ValueError(

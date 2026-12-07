@@ -140,7 +140,8 @@ live in `miles/rollout/resolution_strategy_hub.py`.
 --diffusion-resolution-weights 2,1,1    # optional; omit this line to draw buckets uniformly
 ```
 
-Buckets use `height x width`. Each side must be a positive multiple of 16.
+Buckets use `height x width`. Each side must be a positive multiple of the model
+family's `resolution_granularity` (e.g. `16` for `qwen_image`).
 
 ```python
 def strategy(args, sample, seed) -> tuple[int, int]:
@@ -157,9 +158,10 @@ size. Periodic evaluation during training uses a single resolution set by
 **Training requirements**
 
 - The built-in combination is `qwen_image` with Flow-GRPO. A model family must
-  set `supports_mixed_resolution`. A custom train-pair converter must provide
-  `resolution` and per-stream `log_prob_rollout` (keyed like `log_prob_old`) on
-  each pair and declare `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
+  set `supports_mixed_resolution = True` and a positive `resolution_granularity`.
+  A custom train-pair converter must provide `resolution` and per-stream
+  `log_prob_rollout` (keyed like `log_prob_old`) on each pair and declare
+  `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
 - Each training micro-batch must contain a single resolution because Qwen-Image
   uses the first sample's grid for the whole batch. Choose `--micro-batch-size`
   (or `--micro-batch-size-sample` for tiled schedules) so it divides a prompt

@@ -37,7 +37,7 @@ def _args(buckets=((512, 512), (672, 384), (384, 672)), weights=None, **override
 
 
 def test_buckets_parse_height_first():
-    assert parse_resolution_buckets(" 512x512, 672x384 ") == [(512, 512), (672, 384)]
+    assert parse_resolution_buckets(" 512x512, 672x384 ", granularity=16) == [(512, 512), (672, 384)]
 
 
 @pytest.mark.parametrize(
@@ -54,7 +54,13 @@ def test_buckets_parse_height_first():
 )
 def test_malformed_buckets_are_rejected(raw, match):
     with pytest.raises(ValueError, match=match):
-        parse_resolution_buckets(raw)
+        parse_resolution_buckets(raw, granularity=16)
+
+
+def test_bucket_granularity_is_enforced_per_family():
+    assert parse_resolution_buckets("512x512,640x384", granularity=32) == [(512, 512), (640, 384)]
+    with pytest.raises(ValueError, match="multiple of 32"):
+        parse_resolution_buckets("512x496", granularity=32)
 
 
 def test_unset_weights_mean_uniform():
@@ -114,6 +120,7 @@ def test_group_shares_one_resolution_on_request_and_samples():
         group,
         sampling_params,
         resolution_strategy_fn=lambda args, sample, seed: (384, 672),
+        granularity=16,
         seed=11,
     )
 
@@ -124,16 +131,17 @@ def test_group_shares_one_resolution_on_request_and_samples():
 
 
 def test_an_off_grid_custom_strategy_is_rejected_before_the_request():
-    # sgl-d would floor 1000 to 992 silently; catch it before a full generation runs
+    # sgl-d would floor 496 to 480 silently on a 32px grid; catch it before generation runs
     group = [Sample(prompt="p") for _ in range(2)]
     sampling_params = {"height": 512, "width": 512}
 
-    with pytest.raises(ValueError, match="multiple of 16"):
+    with pytest.raises(ValueError, match="multiple of 32"):
         apply_resolution_strategy(
             _args(),
             group,
             sampling_params,
-            resolution_strategy_fn=lambda args, sample, seed: (1000, 512),
+            resolution_strategy_fn=lambda args, sample, seed: (512, 496),
+            granularity=32,
             seed=0,
         )
     assert (sampling_params["height"], sampling_params["width"]) == (512, 512)
@@ -171,6 +179,7 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=contextlib.nullcontext,
         resolution_strategy_fn=strategy,
+        train_pipeline_config_cls=SimpleNamespace(resolution_granularity=16),
     )
     monkeypatch.setattr(rollout_module, "GenerateState", lambda args: state)
     monkeypatch.setattr(rollout_module, "generate_microgroup", generate)
@@ -193,7 +202,12 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
 def test_a_strategy_must_return_integers(drawn):
     with pytest.raises(TypeError):
         apply_resolution_strategy(
-            _args(), [Sample()], {}, resolution_strategy_fn=lambda args, sample, seed: drawn, seed=0
+            _args(),
+            [Sample()],
+            {},
+            resolution_strategy_fn=lambda args, sample, seed: drawn,
+            granularity=16,
+            seed=0,
         )
 
 
@@ -206,6 +220,7 @@ def test_numpy_integers_are_fine():
         [Sample()],
         {},
         resolution_strategy_fn=lambda args, sample, seed: (np.int64(672), np.int64(384)),
+        granularity=16,
         seed=0,
     )
     assert drawn == (672, 384)
