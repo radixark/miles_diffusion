@@ -12,6 +12,8 @@
     generate_microgroup        two requests built from one static dict keep their own conditions, in training and eval
     _parse_cond_kwargs         the four reference fields reach CondKwargs
     validate_args              task and engine partition must agree; ref2va rolls out under Flow-GRPO
+    apply_rollout_sampling_params
+                               the request's reference_resize_mode is the run's --diffusion-h3-reference-resize-mode
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -52,6 +54,21 @@ def test_rows_that_do_not_fit_the_task_are_rejected():
         H3TrainPipelineConfig.rollout_sample_params(_task("ref2va"), Sample(prompt="p", conditions=[IMAGE, keyframe]))
     with pytest.raises(ValueError, match="takes no reference media"):
         H3TrainPipelineConfig.rollout_sample_params(_task("t2va"), Sample(prompt="a boat", conditions=[IMAGE]))
+
+
+def test_the_request_takes_its_reference_resize_mode_from_the_flag():
+    args = Namespace(
+        diffusion_task="ref2va",
+        diffusion_height=384,
+        diffusion_width=672,
+        diffusion_output_num_frames=120,
+        diffusion_audio_flow_shift=3.0,
+        diffusion_flow_shift=None,
+        diffusion_h3_reference_resize_mode="match",
+    )
+    extra_sampling_params = {}
+    H3TrainPipelineConfig.apply_rollout_sampling_params(args, {}, extra_sampling_params)
+    assert extra_sampling_params["reference_resize_mode"] == "match"
 
 
 @pytest.mark.asyncio

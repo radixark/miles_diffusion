@@ -195,7 +195,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-negative-prompt` | str | – | Unset sends none, so the engine's per-model default applies; flow_grpo recipes pass `" "`. |
 | `--diffusion-noise-level` | str | `0.7` | One value, or one per latent stream (`visual=0.7,audio=0.3`); must be positive for an `sde` or `cps` stream, and an `ode` stream ignores it. |
 | `--diffusion-quality` | enum | `exact` | `exact` / `lossless` / `high`: sglang-diffusion request quality level. `exact` is the bit-identical reference path; the looser levels mount rounding-changing fusions. |
-| `--diffusion-height` / `--diffusion-width` | int | `512` | Rollout output size; SFT target media must already be this size. An H3 rollout takes one of its canvases, height first: `672x1536` (21:9), `768x1344` (16:9), `768x1024` (4:3), `768x768` (1:1), `1024x768` (3:4), `1344x768` (9:16); the request names it by aspect ratio. |
+| `--diffusion-height` / `--diffusion-width` | int | `512` | Rollout output size; SFT target media must already be this size. An H3 rollout takes one of its canvases at short edge 768, or, with a warning, a canvas an aspect-ratio preset renders at its own short edge; the request names it by aspect ratio and short edge. |
+| `--diffusion-h3-reference-resize-mode` | str | `diffusers` | MiniMax H3 only: `reference_resize_mode` (`diffusers`, `max` or `match`) sent with every rollout and eval request; `diffusers` is sgl-d's default. |
 | `--diffusion-audio-flow-shift` | float | `3.0` | MiniMax H3 only: audio flow shift for rollout. |
 | `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. One value for every stream, or one per stream (`visual=cps,audio=ode`); Flow-GRPO scores the non-`ode` streams, which must be the `--fsdp-supervised-streams` ([SDE Step Backends](../advanced/sde-backend.md)). |
 | `--sde-step-backend-path` | str | – | Custom dynamics. See [SDE backends](#sde-step-backends). |
@@ -240,7 +241,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--micro-batch-size-sample` | int | – | 2D: samples per DiT-forward tile. |
 | `--micro-batch-size-tstep` | int | – | 2D: SDE timesteps per tile. Set with the above. |
 | `--diffusion-train-iter-order` | enum | `sample_major` | `sample_major` / `timestep_major`. Tile visit order; only meaningful with the 2D pair. |
-| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals round-robin. |
+| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals samples round-robin, which balances the ranks when samples of different prompts differ in cost. |
 | `--num-rollout` | int | – | Required unless `--num-epoch` is set. |
 | `--num-epoch` | int | – | |
 | `--start-rollout-id` | int | – | Resumed from `--load` when unset. |

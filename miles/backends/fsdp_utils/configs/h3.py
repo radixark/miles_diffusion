@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from argparse import Namespace
 
@@ -11,10 +12,12 @@ from miles.utils.types import CondKwargs
 
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
 
+logger = logging.getLogger(__name__)
+
 AUDIO_IN_CHANNELS = 32
 
-# (height, width) -> target.aspect_ratio: what sgl-d's minimax_h3_resolve_spatial_shape renders at short edge 768
-# (area cap: 21:9 gets a 672 short edge)
+# (height, width) -> target.aspect_ratio: what sgl-d's minimax_h3_resolve_spatial_shape renders at short edge 768, the
+# one MiniMax verifies (area cap: 21:9 gets a 672 short edge)
 H3_ROLLOUT_CANVASES = {
     (672, 1536): "21:9",
     (768, 1344): "16:9",
@@ -23,6 +26,39 @@ H3_ROLLOUT_CANVASES = {
     (1024, 768): "3:4",
     (1344, 768): "9:16",
 }
+# sgl-d's MINIMAX_H3_CANVAS_MULTIPLE and MINIMAX_H3_MAX_PIXELS
+H3_CANVAS_MULTIPLE = 32
+H3_MAX_PIXELS = 768 * 1344
+
+
+def _rollout_target(height: int, width: int) -> tuple[str, int] | None:
+    """The aspect ratio and short edge an H3 request names this canvas by.
+
+    Args:
+        height: canvas height in pixels.
+        width: canvas width in pixels.
+
+    Returns:
+        ``(aspect_ratio, short_edge)``: a verified canvas's from the table, another's as the preset that renders it at
+        its own short edge (sgl-d's arithmetic below its area cap); None when no preset renders it so.
+    """
+    if (height, width) in H3_ROLLOUT_CANVASES:
+        return H3_ROLLOUT_CANVASES[(height, width)], 768
+    short_edge = min(height, width)
+    for aspect_ratio in H3_ROLLOUT_CANVASES.values():
+        ratio_width, ratio_height = (int(value) for value in aspect_ratio.split(":"))
+        ratio = max(ratio_width, ratio_height) / min(ratio_width, ratio_height)
+        if short_edge * short_edge * ratio > H3_MAX_PIXELS:
+            continue
+        # each side to the nearest multiple, as sgl-d rounds it
+        rendered_short, rendered_long = (
+            int(round(edge / H3_CANVAS_MULTIPLE)) * H3_CANVAS_MULTIPLE for edge in (short_edge, short_edge * ratio)
+        )
+        canvas = (rendered_short, rendered_long) if ratio_width >= ratio_height else (rendered_long, rendered_short)
+        if canvas == (height, width):
+            return aspect_ratio, short_edge
+    return None
+
 
 # sgl-d's MINIMAX_H3_SUPPORTED_FPS and MINIMAX_H3_MIN/MAX_DURATION_SECONDS
 H3_FPS = 24
@@ -82,11 +118,21 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             return
         # SFT's encoder checks these against its target media instead
         height, width = args.diffusion_height, args.diffusion_width
-        if (height, width) not in H3_ROLLOUT_CANVASES:
-            canvases = ", ".join(f"{h}x{w} ({ratio})" for (h, w), ratio in H3_ROLLOUT_CANVASES.items())
+        if height % H3_CANVAS_MULTIPLE or width % H3_CANVAS_MULTIPLE:
             raise ValueError(
-                f"--diffusion-height / --diffusion-width gives {height}x{width}; an H3 rollout renders one canvas per "
-                f"aspect ratio at short edge 768, height first: {canvases}"
+                f"--diffusion-height / --diffusion-width gives {height}x{width}; each side of an H3 canvas is a "
+                f"multiple of {H3_CANVAS_MULTIPLE}"
+            )
+        target = _rollout_target(height, width)
+        if target is None:
+            raise ValueError(
+                f"--diffusion-height / --diffusion-width gives {height}x{width}; no H3 aspect ratio renders it at "
+                f"short edge {min(height, width)} within sgl-d's area cap"
+            )
+        if (height, width) not in H3_ROLLOUT_CANVASES:
+            logger.warning(
+                f"--diffusion-height / --diffusion-width gives {height}x{width}, not an H3 canvas MiniMax verifies; "
+                f"the rollout renders {target[0]} at short edge {target[1]}"
             )
         duration = args.diffusion_output_num_frames / H3_FPS
         if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
@@ -137,18 +183,19 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
         sampling_params: dict,
         extra_sampling_params: dict,
     ) -> None:
+        aspect_ratio, short_edge = _rollout_target(args.diffusion_height, args.diffusion_width)
         extra_sampling_params.update(
             {
-                # 768 is the only H3 short edge MiniMax verifies (sgl-d warns on others), so it is not exposed as an argument.
                 "task": args.diffusion_task,
                 # A Ref2VA request takes its sample's own conditions from rollout_sample_params.
                 "conditions": [],
                 "target": {
-                    "short_edge": 768,
-                    "aspect_ratio": H3_ROLLOUT_CANVASES[(args.diffusion_height, args.diffusion_width)],
+                    "short_edge": short_edge,
+                    "aspect_ratio": aspect_ratio,
                     "duration_seconds": args.diffusion_output_num_frames / H3_FPS,
                 },
                 "audio_flow_shift": float(args.diffusion_audio_flow_shift),
+                "reference_resize_mode": args.diffusion_h3_reference_resize_mode,
             }
         )
         if args.diffusion_flow_shift is not None:
