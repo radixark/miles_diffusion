@@ -30,7 +30,7 @@ def _stream_weights(latents: dict[str, torch.Tensor]) -> dict[str, float]:
 
 
 def _combine_streams(value_by_stream: dict[str, torch.Tensor], stream_weights: dict[str, float]) -> torch.Tensor:
-    """Weight each stream's value by its share of the elements and add them."""
+    """Weight each stream's value by its weight and add them."""
     # Weight first, then add: multiplying by 1.0 keeps a lone stream's values bit for bit.
     return functools.reduce(
         torch.add, (weight * value_by_stream[stream_name] for stream_name, weight in stream_weights.items())
@@ -180,8 +180,9 @@ def flow_grpo_loss_formula(
     """SDE log-prob + PPO-clip (+ optional KL vs ``ref_pred``). Actor owns DiT forward.
 
     One step's action is every scored stream's next latent; given the current latents the streams' transitions are
-    independent, so the action's per-element mean log-prob is the streams' means weighted by element count. An ode
-    stream steps without noise: it conditions the forward and carries no log-prob, so it is not scored.
+    independent, so the action's per-element mean log-prob is the streams' means weighted by element count;
+    --diffusion-log-prob-weight replaces those weights, and the ratio is then no longer the action's. An ode stream
+    steps without noise: it conditions the forward and carries no log-prob, so it is not scored.
     """
     args = ctx.args
     clip_range = args.diffusion_clip_range
@@ -193,7 +194,9 @@ def flow_grpo_loss_formula(
         for stream_name, latents in prepared.latents.items()
         if stream_name in args.sde_step_backend_path
     }
-    stream_weights = _stream_weights(scored_latents)
+    stream_weights = (
+        _stream_weights(scored_latents) if args.diffusion_log_prob_weight is None else args.diffusion_log_prob_weight
+    )
 
     def sde_step_logprob_by_stream(
         pred: dict[str, torch.Tensor], stream_names: Iterable[str]

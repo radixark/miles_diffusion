@@ -18,13 +18,7 @@ here: they bypass the per-test labels filter via `--match-all-labels`
 
 KNOWN_LABELS: dict[str, str] = {
     "basic": "Default e2e smoke set (every basic test also carries e2e)",
-    "sglang-diffusion": "sglang_diffusion_utils engine / monkey patch tests",
     "e2e": "Full-recipe GPU e2e runs (opt-in: heavy, ~30-40 min each)",
     "fsdp": "FSDP backend + config tests",
     "torch": "Ported PyTorch regression tests",
-    "rollout": "Rollout sampling / filter / strategy tests",
-    "ray": "Ray actor / placement_group tests",
-    "router": "Router routing decision tests",
-    "arguments": "Top-level argparse / validate_args tests",
-    "model-scripts": "train_diffusion.py + scripts/*.py smoke tests",
 }

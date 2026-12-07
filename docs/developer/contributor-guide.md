@@ -118,16 +118,10 @@ them. The canonical registry is `tests/ci/labels.py`:
 
 | Label | Domain |
 |---|---|
-| `sglang-diffusion` | Engine wrapper and monkey-patch tests |
 | `fsdp` | FSDP backend and config tests |
 | `torch` | Ported PyTorch regression tests |
-| `rollout` | Sampling, filters, step strategies |
-| `ray` | Actors and placement groups |
-| `router` | Routing decisions |
-| `arguments` | Top-level argparse / `validate_args` |
 | `basic` | Default e2e smoke set; these tests also carry `e2e` |
 | `e2e` | Opt-in full-recipe GPU e2e runs (heavy) |
-| `model-scripts` | `train_diffusion.py` + `scripts/*.py` smoke tests |
 
 Two meta-labels bypass the filter and run everything: `run-ci-all` and `run-ci-image`. The filter is also bypassed for
 docs-only PRs (which stop after the CPU stages), manual dispatches, and the nightly schedule.
@@ -161,7 +155,8 @@ their `ScriptArgs` dataclass: CI drives them the same way you do.
 The recorded series live in `tests/ci/fixtures/e2e_standards/`. Because these runs use
 `--deterministic-mode`, comparison is **strict, bit for bit** — which is exactly what makes them
 useful, and also why any intentional numeric change requires re-recording the standard via the
-`record-e2e-standards` workflow.
+`record-e2e-standards` workflow. A PR that changes the image (`docker/Dockerfile` or `requirements.txt`) records
+in its own: pass `ci_image_tag=pr-<number>`.
 
 If your PR legitimately changes numerics, say so in the PR body and re-record. Do not loosen a
 tolerance to make a test pass.

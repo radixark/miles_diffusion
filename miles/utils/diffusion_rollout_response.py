@@ -149,7 +149,7 @@ def _parse_cond_kwargs(
             data.get("audio_encoder_hidden_states"),
             deserialize_func=deserialize_func,
         ),
-        # Krea2 emits the text key-padding mask under the generic encoder_hidden_states_mask key.
+        # LTX-2 and Qwen-Image 2.1 emit the text key-padding mask under the generic encoder_hidden_states_mask key.
         encoder_attention_mask=_parse_tensor_or_list(
             data.get("encoder_attention_mask") or data.get("encoder_hidden_states_mask"),
             deserialize_func=deserialize_func,
@@ -169,6 +169,7 @@ def _parse_cond_kwargs(
         h3_reference_visual_timestep=data.get("h3_reference_visual_timestep"),
         h3_reference_audio_timestep=data.get("h3_reference_audio_timestep"),
         pos=deserialize_func(data.get("pos")),
+        mask=deserialize_func(data.get("mask")),
         text_ids=deserialize_func(data.get("text_ids")),
         text_mask=deserialize_func(data.get("text_mask")),
         fps=data.get("fps"),

@@ -24,6 +24,7 @@ from miles.utils.types import Sample
 
 from .api import custom_api_rm
 from .clap import clap_rm
+from .dover import dover_rm
 from .hps import hps_rm
 from .hpsv3 import hpsv3_rm
 from .ocr import ocr_rm
@@ -36,6 +37,7 @@ _REWARDS = {
     "pickscore": pickscore_rm,
     "ocr": ocr_rm,
     "clap": clap_rm,
+    "dover": dover_rm,
     "custom_api": custom_api_rm,
     "openai_api": openai_api_rm,
 }

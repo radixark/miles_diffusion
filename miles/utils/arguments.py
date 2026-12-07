@@ -81,6 +81,10 @@ def parse_stream_kl_betas(value: str) -> dict[str | None, float]:
     return _parse_per_stream(value, float)
 
 
+def parse_stream_log_prob_weights(value: str) -> dict[str | None, float]:
+    return _parse_per_stream(value, float)
+
+
 def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple[str, ...]) -> dict[str, Any]:
     if set(values) == {None}:
         return dict.fromkeys(streams, values[None])
@@ -412,7 +416,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-output-num-frames",
                 type=int,
                 default=1,
-                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP uses 1.",
+                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP "
+                "uses 1. An H3 rollout renders at 24 fps for 4 to 15 s.",
             )
             parser.add_argument(
                 "--diffusion-guidance-scale",
@@ -440,25 +445,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-height",
                 type=int,
                 default=512,
-                help="Height of the trained media: rollout output height; SFT target media must already have it.",
+                help="Height of the trained media: rollout output height; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases at short edge 768, height first: 672x1536, 768x1344, "
+                "768x1024, 768x768, 1024x768, 1344x768.",
             )
             parser.add_argument(
                 "--diffusion-width",
                 type=int,
                 default=512,
-                help="Width of the trained media: rollout output width; SFT target media must already have it.",
-            )
-            parser.add_argument(
-                "--diffusion-h3-aspect-ratio",
-                type=str,
-                default="16:9",
-                help="MiniMax H3 target aspect_ratio: one of 21:9, 16:9, 4:3, 1:1, 3:4, 9:16.",
-            )
-            parser.add_argument(
-                "--diffusion-h3-duration-seconds",
-                type=float,
-                default=5.0,
-                help="MiniMax H3 target duration_seconds for rollout (4.0-15.0).",
+                help="Width of the trained media: rollout output width; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases; see --diffusion-height.",
             )
             parser.add_argument(
                 "--diffusion-audio-flow-shift",
@@ -1313,6 +1309,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--diffusion-log-prob-weight",
+                type=parse_stream_log_prob_weights,
+                default=None,
+                help=(
+                    "Weight of each scored stream's per-element mean log-prob in the Flow-GRPO ratio, applied as "
+                    'typed: one value for every scored stream, or one per scored stream, e.g. "visual=0.5,audio=0.5". '
+                    "Unset: each stream's share of the pair's latent elements (with sde, the per-element mean of the "
+                    "joint log-density). Other weights change what the PPO clip bounds."
+                ),
+            )
+            parser.add_argument(
                 "--ref-mode",
                 type=str,
                 choices=["none", "lora_base", "ref"],
@@ -1641,7 +1648,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1848,6 +1855,42 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default="laion/larger_clap_general",
                 help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
+            )
+            parser.add_argument(
+                "--dover-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray DOVER actors used when --rm-type dover.",
+            )
+            parser.add_argument(
+                "--dover-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per DOVER actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--dover-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat DOVER actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--dover-batch-size",
+                type=int,
+                default=1,
+                help="Videos per DOVER actor call; each video produces three technical clips and one aesthetic clip.",
+            )
+            parser.add_argument(
+                "--dover-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local DOVER or DOVER++ checkpoint path; otherwise download teowu/DOVER's DOVER.pth.",
+            )
+            parser.add_argument(
+                "--dover-score-type",
+                choices=["overall", "aesthetic", "technical"],
+                default="overall",
+                help="DOVER quality score to optimize, using the official [0, 1] calibration.",
             )
 
             parser.add_argument(
@@ -2270,6 +2313,21 @@ def validate_kl_beta_forms(args) -> None:
         )
 
 
+def resolve_log_prob_weights(args) -> dict[str, float] | None:
+    """The scored streams' weights in the Flow-GRPO ratio; None keeps each stream's share of the elements."""
+    weights = args.diffusion_log_prob_weight
+    if weights is None:
+        return None
+    if not _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-log-prob-weight weighs the streams of the Flow-GRPO ratio; --loss-type {args.loss_type} "
+            "has no Flow-GRPO ratio"
+        )
+    # An ode stream has no log-prob, so the weights name the scored streams, each of them: one left out would not train.
+    scored = tuple(stream_name for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode")
+    return _resolve_per_stream("--diffusion-log-prob-weight", weights, scored)
+
+
 def validate_loss_hook_paths(args) -> None:
     if args.loss_type == "custom_loss":
         return
@@ -2527,6 +2585,7 @@ def miles_validate_args(args):
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
     args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
+    args.diffusion_log_prob_weight = resolve_log_prob_weights(args)
     validate_score_centering_args(args)
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
@@ -2706,6 +2765,12 @@ def miles_validate_args(args):
         raise ValueError(f"--clap-batch-size must be positive, got {args.clap_batch_size}")
     if args.clap_num_gpus_per_worker < 0:
         raise ValueError(f"--clap-num-gpus-per-worker must be non-negative, got {args.clap_num_gpus_per_worker}")
+    if args.dover_num_workers <= 0:
+        raise ValueError(f"--dover-num-workers must be positive, got {args.dover_num_workers}")
+    if args.dover_batch_size <= 0:
+        raise ValueError(f"--dover-batch-size must be positive, got {args.dover_batch_size}")
+    if args.dover_num_gpus_per_worker < 0:
+        raise ValueError(f"--dover-num-gpus-per-worker must be non-negative, got {args.dover_num_gpus_per_worker}")
 
     colocated_reward_workers = {
         name: num_workers
@@ -2714,6 +2779,7 @@ def miles_validate_args(args):
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
+            ("dover", args.dover_reward_colocate, args.dover_num_workers),
         )
         if colocate
     }
