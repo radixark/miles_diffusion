@@ -20,12 +20,17 @@ _ = exec_command, dataclass_cli
 repo_base_dir = Path(os.path.abspath(__file__)).resolve().parents[3]
 
 
-def hf_download_dataset(full_name: str, include: str | None = None, data_dir: str = "/root/datasets") -> str:
-    """Download a dataset (or one subdirectory of it) and return the local path."""
+def hf_download_dataset(
+    full_name: str, include: str | None = None, data_dir: str = "/root/datasets", revision: str | None = None
+) -> str:
+    """Download a dataset (or one subdirectory of it), at ``revision`` when given, and return the local path."""
     _, partial_name = full_name.split("/")
     local_dir = f"{data_dir}/{partial_name}"
     include_arg = f"--include {shlex.quote(include)} " if include else ""
-    exec_command(f"hf download --repo-type dataset {full_name} {include_arg}--local-dir {shlex.quote(local_dir)}")
+    revision_arg = f"--revision {shlex.quote(revision)} " if revision else ""
+    exec_command(
+        f"hf download --repo-type dataset {full_name} {include_arg}{revision_arg}--local-dir {shlex.quote(local_dir)}"
+    )
     return local_dir
 
 

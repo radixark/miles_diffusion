@@ -8,6 +8,7 @@ and validated as train_diffusion.py does.
     MiniMax H3 DMD2                   both streams distilled, the critic's two shifts paired as the rollout's are
     its --reference renders           train nothing; the audio is rolled out as ode next to the video
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
+    MiniMax H3 Ref2VA Flow-GRPO       video trained, scored by a colocated DOVER++; audio rolled out as ode
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -25,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from miles.backends.fsdp_utils.arguments import load_fsdp_args
+from miles.backends.fsdp_utils.models.diffusers import installed_flash_attn
 from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -33,7 +35,8 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 def _trainer_args(
     monkeypatch: pytest.MonkeyPatch, script_name: str, *, execute_args: tuple = ("/prompts",), **script_args
 ) -> Namespace:
-    spec = importlib.util.spec_from_file_location(script_name, SCRIPTS / f"{script_name}.py")
+    script_path = SCRIPTS / f"{script_name}.py"
+    spec = importlib.util.spec_from_file_location(script_path.stem, script_path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     launched = {}
@@ -66,6 +69,25 @@ def test_h3_ref2va_sft_reads_its_dit_from_the_ref2va_component(monkeypatch):
     args = _trainer_args(monkeypatch, "run_diffusion_sft_h3_ref2va", execute_args=(), prompt_data="/data/ref2va.jsonl")
     assert args.update_weight_target_modules == ["transformer"]
     assert args.hf_checkpoint_components == {"transformer": "transformer_ref"}
+
+
+def test_h3_ref2va_flow_grpo_trains_the_video_on_a_colocated_dover_reward(monkeypatch):
+    # CPU CI has no flash_attn.cute; deterministic mode checks for it before any actor starts.
+    monkeypatch.setattr(installed_flash_attn, "installed_flash_attn_takes_deterministic", lambda backend: True)
+    args = _trainer_args(
+        monkeypatch,
+        "h3_multiref_compass/run_diffusion_grpo_h3_ref2va_16gpu_multinode",
+        execute_args=("/prompts", "/weights/DOVER_plus_plus.pth"),
+        eval_interval=0,
+    )
+    # H3's 16:9 canvas at short edge 384, 5 s
+    assert (args.diffusion_height, args.diffusion_width, args.diffusion_output_num_frames) == (384, 672, 120)
+    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.diffusion_sde_type == {"visual": "cps", "audio": "ode"}
+    # one scored stream, so no per-stream log-prob weights
+    assert args.diffusion_log_prob_weight is None
+    # Every GPU is in the colocated placement group: a reward pool outside it would never be placed.
+    assert args.rm_type == "dover" and args.dover_reward_colocate
 
 
 @pytest.mark.parametrize(
