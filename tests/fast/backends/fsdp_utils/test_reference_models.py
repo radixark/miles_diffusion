@@ -220,8 +220,6 @@ def make_actor_forward_harness(
         _forward_dtype=torch.float32,
         _input_dtypes=InputDtypes.resolve(config.input_dtype_policy, torch.float32),
         loss_hooks=SimpleNamespace(prepare=prepare, formula=loss_formula),
-        # these pairs carry no resolution: this harness is about reference and teacher wiring
-        resolution_labels_required=False,
     )
     return harness, observed
 

@@ -398,31 +398,13 @@ def apply_resolution_strategy(
     resolution_strategy_fn: Callable[[Namespace, Sample, int], tuple[int, int]],
     seed: int,
 ) -> tuple[int, int]:
-    """Draw one resolution for a whole prompt group, onto the request and onto every sample.
-
-    Called once per group rather than once per request: GRPO normalizes rewards inside a
-    prompt group, so a group that mixed resolutions would push a reward model's resolution
-    preference into the advantage. It also keeps one group's latents a single shape.
-
-    Concurrent requests at different sizes stay separate engine-side: height and width are
-    part of sgl-d's dynamic-batch signature (``Scheduler._can_dynamic_batch``), so they
-    never merge into one denoising schedule.
-    """
+    """Draw one ``(height, width)`` for the prompt group and apply it to ``sampling_params`` and every sample."""
     drawn = resolution_strategy_fn(args, group[0], seed)
-    where = f"resolution strategy {getattr(resolution_strategy_fn, '__name__', '?')}"
-    # index() rather than int(): a strategy returning 512.9 would otherwise be truncated to a
-    # size that passes the grid check, which is the silent rounding this check exists to stop.
-    # It keeps numpy integers working, which is what a sampling strategy naturally returns.
-    try:
-        height, width = (operator.index(side) for side in drawn)
-    except TypeError:
-        raise ValueError(f"{where} returned {drawn!r}; height and width must be integers") from None
-    # A custom strategy is not covered by the bucket check at startup; catch an off-grid size
-    # before the engine floors it and the response check fails after a full generation.
-    check_resolution(height, width, source=where)
+    # operator.index rejects floats like 512.9 while accepting numpy integers.
+    height, width = (operator.index(side) for side in drawn)
+    check_resolution(height, width, source=f"resolution strategy {resolution_strategy_fn.__name__}")
     sampling_params["height"] = height
     sampling_params["width"] = width
-    # The response parser cross-checks these against the media the engine returns.
     for sample in group:
         sample.height = height
         sample.width = width

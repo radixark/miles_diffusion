@@ -49,10 +49,10 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
     ctx = SimpleNamespace(
         args=Namespace(
             diffusion_clip_range=1e-4,
-            # main keys these by latent stream; a single-stream run has just the one
             diffusion_noise_level={STREAM: 1.0},
             sde_step_backend_path={STREAM: "a backend"},
             diffusion_kl_beta={STREAM: 0.0},
+            diffusion_log_prob_weight=None,
             diffusion_score_centering=False,
             diffusion_resolution_bucket_list=tuple(declared),
         ),
@@ -68,9 +68,9 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
             "next_latents": {STREAM: torch.zeros(bsz, 1)},
             "log_prob_old": {STREAM: torch.tensor(log_prob_old)},
             "log_prob_rollout": (
-                None
-                if log_prob_rollout == "absent"
-                else {STREAM: torch.tensor(log_prob_rollout if log_prob_rollout is not None else log_prob_old)}
+                {STREAM: torch.tensor(log_prob_rollout if log_prob_rollout is not None else log_prob_old)}
+                if declared
+                else None
             ),
             "sigmas": {STREAM: torch.zeros(bsz)},
             "next_sigmas": {STREAM: torch.zeros(bsz)},
@@ -156,24 +156,12 @@ def test_the_drift_measures_replay_even_when_old_log_probs_are_recomputed():
     assert out[OVERALL] == pytest.approx(0.0)  # the overall metric keeps its existing meaning
 
 
-def test_a_bucket_without_the_rollout_log_prob_says_so():
-    """A conversion that labels resolutions but not rollout log-probs cannot support the metric;
-    silently falling back to log_prob_old would misreport replay under recompute."""
-    metrics = _buffer(_declared((512, 512)))
-
-    with pytest.raises(ValueError, match="cannot measure how faithfully"):
-        _run_loss(
-            metrics, (512, 512), log_prob_new=[1.0], log_prob_old=[0.5], log_prob_rollout="absent",
-            declared=((512, 512),),
-        )
-
-
 @pytest.mark.parametrize("stray", [512, "512x512", [512, 512], (512, 512)])
 def test_a_fixed_resolution_run_ignores_a_stray_resolution_field(stray):
     """Some other conversion may put anything under "resolution". A run that declares no
     buckets must not reach into it -- unpacking 512 raised TypeError and "512x512" ValueError."""
     metrics = _buffer(_declared())
-    _run_loss(metrics, stray, log_prob_new=[1.0], log_prob_old=[0.5], log_prob_rollout="absent")
+    _run_loss(metrics, stray, log_prob_new=[1.0], log_prob_old=[0.5])
 
     out = metrics.reduce()
     assert out[OVERALL] == pytest.approx(0.5)

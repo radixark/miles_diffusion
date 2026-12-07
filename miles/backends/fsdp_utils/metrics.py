@@ -124,10 +124,6 @@ def new_metric_buffer(
         for stream_name in streams:
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
-    # Mixed-resolution rollouts: the train-vs-rollout log-prob drift per resolution, so a
-    # RoPE / img_shapes mismatch at one bucket cannot hide in the average. Declared up front
-    # because the reduction packs a layout every rank agrees on; a rank that saw no pair of
-    # some resolution contributes a zero count.
     for resolution in resolutions:
         schema[resolution_metric_key("log_prob_mean_abs_diff", resolution)] = MetricReduce.MEAN
     return MetricBuffer(group=group, device=device, schema=schema)

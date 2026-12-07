@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import msgpack
@@ -58,14 +57,10 @@ def _store_deserialize_func(ref, deserialize_func: Callable[[Any], torch.Tensor 
 
 
 def generated_output_hw(shape: Sequence[int]) -> tuple[int, int]:
-    """The (height, width) a generated output of this shape canonicalizes to.
-
-    Shape alone decides the layout, so the store's own field metadata is enough to check a
-    stored output's size without reading its pixels.
-    """
-    first_is_channel, last_is_channel = _channel_ends(shape)
-    hw = shape[1:3] if last_is_channel and len(shape) == 4 else shape[-3:-1] if last_is_channel else shape[-2:]
-    return int(hw[0]), int(hw[1])
+    """Return ``(height, width)`` for a CHW/HWC or CFHW/FHWC output shape."""
+    _, last_is_channel = _channel_ends(shape)
+    height, width = shape[-3:-1] if last_is_channel else shape[-2:]
+    return int(height), int(width)
 
 
 def _channel_ends(shape: Sequence[int]) -> tuple[bool, bool]:
@@ -246,24 +241,14 @@ def _parse_rollout_debug_tensors(
 
 
 def check_generated_resolution(sample: Sample) -> None:
-    """Fail when the engine rendered a resolution other than the one this sample asked for.
-
-    Only a resolution strategy sets ``sample.height`` / ``width`` (a fixed-resolution run
-    leaves them None). A mismatch means the trainer would replay RoPE on a grid the engine
-    never used -- silent at a constant token count -- so it is worth one shape compare.
-
-    A stored output is checked from the store's own field metadata, which carries the shape:
-    the pixels stay where they are, and the check does not depend on this process happening
-    to read them back.
-    """
+    """Fail if the rendered output shape disagrees with a strategy-drawn ``sample.height`` / ``width``."""
     if sample.height is None or sample.width is None:
         return
     output = sample.generated_output
-    # a stored output answers from the store's field metadata, so the pixels stay where they are
-    if not isinstance(output, (torch.Tensor, StoredTensor)):
+    if output is None:
         return
     height, width = generated_output_hw(output.shape)
-    if (height, width) != (int(sample.height), int(sample.width)):
+    if (height, width) != (sample.height, sample.width):
         raise ValueError(
             f"rollout returned a {height}x{width} sample for a {sample.height}x{sample.width} "
             f"request (prompt {str(sample.prompt)[:60]!r}); the resolution strategy and the engine disagree"

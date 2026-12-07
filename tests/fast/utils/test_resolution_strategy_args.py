@@ -1,14 +1,4 @@
-"""A mixed-resolution rollout is only accepted where the training side can replay it.
-
-    family declares supports_mixed_resolution     ─► allowed
-    family does not                               ─► rejected (its RoPE reads the global size)
-    --micro-batch-size-sample > 1 (legacy tiles)  ─► rejected (flat micro-batching only)
-    weighted_buckets without buckets / bad buckets ─► rejected at startup, not in the rollout actor
-    no strategy at all                            ─► nothing is checked
-
-Validation also derives args.diffusion_resolution_bucket_list, which is what the train side
-declares its per-resolution metrics from.
-"""
+"""A mixed-resolution rollout is only accepted where the training side can replay it."""
 
 from tests.ci.ci_register import register_cpu_ci
 
@@ -22,6 +12,8 @@ import pytest
 from miles.utils.arguments import validate_resolution_strategy
 
 WEIGHTED_BUCKETS = "miles.rollout.resolution_strategy_hub.weighted_buckets"
+SDE_WINDOW = "miles.rollout.step_strategy_hub.sde_window"
+EPOCH_CHOICE = "miles.rollout.step_strategy_hub.epoch_global_random_choice"
 
 
 class _MixedResolutionConfig:
@@ -33,12 +25,24 @@ class _FixedResolutionConfig:
 
 
 def _args(**overrides):
+    # Default mirrors the 5-GPU recipe: 32 groups x 16 samples, 4 DP ranks, 2 optim steps, 2 SDE steps -> 8 pairs/group/rank.
     values = dict(
         custom_expand_samples_to_train_pairs_path=None,
         custom_convert_samples_to_train_data_path=None,
         diffusion_resolution_strategy_path=WEIGHTED_BUCKETS,
         diffusion_resolution_buckets="512x512,672x384,384x672",
         diffusion_resolution_weights=None,
+        diffusion_step_strategy_path=SDE_WINDOW,
+        diffusion_num_sde_steps=2,
+        diffusion_sde_candidate_steps=None,
+        rollout_batch_size=32,
+        n_samples_per_prompt=16,
+        global_batch_size=256,
+        num_steps_per_rollout=2,
+        actor_num_gpus_per_node=4,
+        actor_num_nodes=1,
+        sequence_parallel_size=1,
+        train_dp_split_mode="stride",
         micro_batch_size=1,
         micro_batch_size_sample=None,
         micro_batch_size_tstep=None,
@@ -62,10 +66,33 @@ def test_no_strategy_checks_nothing():
     "overrides, cfg_cls, match",
     [
         (dict(), _FixedResolutionConfig, "supports_mixed_resolution=False"),
+        (dict(micro_batch_size=16), _MixedResolutionConfig, "divide the 8 train pairs"),
+        (dict(micro_batch_size=3), _MixedResolutionConfig, "divide the 8 train pairs"),
         (
             dict(micro_batch_size=8, micro_batch_size_sample=8, micro_batch_size_tstep=1),
             _MixedResolutionConfig,
-            "flat micro-batching only",
+            "divide the 4 samples",
+        ),
+        (
+            dict(micro_batch_size=3, micro_batch_size_sample=3, micro_batch_size_tstep=1),
+            _MixedResolutionConfig,
+            "divide the 4 samples",
+        ),
+        (
+            dict(train_dp_split_mode="contiguous", micro_batch_size=64),
+            _MixedResolutionConfig,
+            "divide the 32 train pairs",
+        ),
+        (
+            dict(
+                rollout_batch_size=4,
+                n_samples_per_prompt=6,
+                global_batch_size=24,
+                num_steps_per_rollout=1,
+                micro_batch_size=4,
+            ),
+            _MixedResolutionConfig,
+            "divide the 2 train pairs",
         ),
         (dict(diffusion_resolution_buckets=None), _MixedResolutionConfig, "needs --diffusion-resolution-buckets"),
         (dict(diffusion_resolution_buckets="512x500"), _MixedResolutionConfig, "multiple of 16"),
@@ -77,9 +104,29 @@ def test_rejects_rollouts_training_cannot_replay(overrides, cfg_cls, match):
         validate_resolution_strategy(_args(**overrides), cfg_cls)
 
 
-def test_a_flat_micro_batch_is_accepted():
-    # the train actor checks each micro-batch holds one resolution (check_single_resolution)
-    validate_resolution_strategy(_args(micro_batch_size=8), _MixedResolutionConfig)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(micro_batch_size=8),
+        dict(micro_batch_size=4),
+        dict(micro_batch_size=8, micro_batch_size_sample=4, micro_batch_size_tstep=2),
+        dict(micro_batch_size=4, micro_batch_size_sample=2, micro_batch_size_tstep=2),
+        dict(train_dp_split_mode="contiguous", micro_batch_size=32),
+        dict(
+            train_dp_split_mode="contiguous", micro_batch_size=16, micro_batch_size_sample=8, micro_batch_size_tstep=2
+        ),
+        dict(
+            diffusion_step_strategy_path=EPOCH_CHOICE,
+            diffusion_num_sde_steps=4,
+            diffusion_sde_candidate_steps="1,2",
+            micro_batch_size=8,
+        ),
+        # Custom step strategy: pair count per sample is unknown up front, so the runtime check guards it.
+        dict(diffusion_step_strategy_path="miles.utils.misc.load_function", micro_batch_size=16),
+    ],
+)
+def test_aligned_micro_batches_are_accepted(overrides):
+    validate_resolution_strategy(_args(**overrides), _MixedResolutionConfig)
 
 
 def test_a_custom_strategy_needs_no_buckets():
@@ -140,9 +187,7 @@ def test_a_conversion_that_does_not_declare_labelling_is_rejected(conversion):
     # the train-side micro-batch check vacuous
     path = f"miles.ray.data_conversion_hub.{conversion}.expand_samples_to_train_pairs"
     with pytest.raises(ValueError, match="does not label train pairs"):
-        validate_resolution_strategy(
-            _args(custom_expand_samples_to_train_pairs_path=path), _MixedResolutionConfig
-        )
+        validate_resolution_strategy(_args(custom_expand_samples_to_train_pairs_path=path), _MixedResolutionConfig)
 
 
 def test_a_conversion_is_unsupported_until_it_declares_itself():
@@ -195,9 +240,7 @@ def test_the_full_override_is_what_gets_checked():
 
     # the dead expand hook does not save an undeclared override, nor condemn a declared one
     with pytest.raises(ValueError, match="does not label train pairs"):
-        validate_resolution_strategy(
-            _args(**{FULL_OVERRIDE: f"{__name__}.undeclared"}), _MixedResolutionConfig
-        )
+        validate_resolution_strategy(_args(**{FULL_OVERRIDE: f"{__name__}.undeclared"}), _MixedResolutionConfig)
     validate_resolution_strategy(
         _args(**{FULL_OVERRIDE: f"{__name__}.declared", EXPAND_HOOK: NFT}), _MixedResolutionConfig
     )

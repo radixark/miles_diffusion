@@ -170,8 +170,6 @@ class FSDPTrainRayActor(TrainRayActor):
             stream_name: load_function(path)() for stream_name, path in args.sde_step_backend_path.items()
         }
         self.loss_hooks = get_loss_hooks(args, role)
-        # a drawing strategy means every train pair must carry the resolution it was rendered at
-        self.resolution_labels_required = args.diffusion_resolution_strategy_path is not None
 
         if args.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
@@ -410,7 +408,6 @@ class FSDPTrainRayActor(TrainRayActor):
                     device,
                     self.models,
                     sigma_buckets=self.args.log_loss_sigma_bucket,
-                    resolutions=self.args.diffusion_resolution_bucket_list,
                 )
                 # Skip window 0: its training forward runs on the same pre-update weights and doubles as the recompute.
                 # Each later window's micro-batches get the ids and step index of their training forwards.
@@ -528,10 +525,7 @@ class FSDPTrainRayActor(TrainRayActor):
     ) -> torch.Tensor | None:
         """Run one prepared diffusion micro-batch: number ``microbatch_id`` of the rollout, in optimizer step
         ``optim_step_idx``."""
-        if self.resolution_labels_required:
-            # Off, a pair's "resolution" is whatever a custom conversion happens to put there,
-            # and none of it is read -- so do not reach into it at all.
-            check_single_resolution(batch)
+        check_single_resolution(batch)
         prepared_batches = self.loss_hooks.prepare(
             ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
         )

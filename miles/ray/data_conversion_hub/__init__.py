@@ -1,17 +1,13 @@
 """Rollout-to-train-pair conversion hooks for diffusion algorithms."""
 
-from typing import Any, Callable, NamedTuple
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 _LABELS_RESOLUTION = "_labels_rollout_resolution"
 
 
 class Conversion(NamedTuple):
-    """Which function a run builds its train pairs with, and how it is called.
-
-    ``kind`` is "full" for --custom-convert-samples-to-train-data-path, which replaces reward
-    post-processing too and takes ``(args, samples)``, or "pairs" for the expand hook and the
-    Flow-GRPO default, which take ``(args, samples, rewards, raw_rewards)``.
-    """
+    """Resolved train-pair converter: ``kind`` is ``"full"`` (takes ``(args, samples)``) or ``"pairs"``."""
 
     kind: str
     where: str
@@ -19,12 +15,7 @@ class Conversion(NamedTuple):
 
 
 def resolve_conversion(args: Any) -> Conversion:
-    """The conversion a run will actually build its train pairs with.
-
-    A full override wins and the expand hook beside it never runs, so resolving it anywhere
-    else -- arg validation, say -- has to agree, and loading a hook this says is unused would
-    fail a run over a function it never calls.
-    """
+    """Resolve the active train-pair converter; a full override takes precedence over the expand hook."""
     from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
     from miles.utils.misc import load_function
 
@@ -38,14 +29,7 @@ def resolve_conversion(args: Any) -> Conversion:
 
 
 def labels_rollout_resolution(convert: Callable[..., Any]) -> Callable[..., Any]:
-    """Declare that a conversion labels its train pairs for mixed-resolution training.
-
-    Two fields on every pair whose sample carries a drawn resolution: ``resolution``, the
-    (height, width) it was rendered at, and ``log_prob_rollout``, the log-prob the rollout
-    reported -- a key apart from ``log_prob_old``, which ``--diffusion-recompute-old-log-prob``
-    rebinds to a train-side value. Undeclared conversions are unsupported, so one that has not
-    thought about resolution cannot leave the train-side checks reading nothing.
-    """
+    """Mark a converter that writes ``resolution`` and per-stream ``log_prob_rollout`` on labeled pairs."""
     setattr(convert, _LABELS_RESOLUTION, True)
     return convert
 

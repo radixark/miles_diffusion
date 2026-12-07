@@ -93,9 +93,6 @@ def _build_per_sample_features(
         "prompt": sample.prompt,
         "raw_reward": float(raw_reward),
     }
-    # Both labels exist only while --diffusion-resolution-strategy-path is drawing: a
-    # fixed-resolution run has nothing for the train actor to compare (check_single_resolution)
-    # and no per-bucket metric to feed, so it carries neither.
     resolution = _sample_resolution(sample)
     if resolution is not None:
         features["resolution"] = resolution
@@ -105,7 +102,7 @@ def _build_per_sample_features(
 def _sample_resolution(sample: Sample) -> tuple[int, int] | None:
     if sample.height is None or sample.width is None:
         return None
-    return (int(sample.height), int(sample.width))
+    return (sample.height, sample.width)
 
 
 def _build_per_timestep_features(
@@ -153,7 +150,7 @@ def _build_per_timestep_features(
         "sigma_max": sigmas[1].expand(len(idx)),
         "log_prob_old": rollout_log_probs[idx],
     }
-    if sample.height is not None:
+    if _sample_resolution(sample) is not None:
         # Recompute reassigns log_prob_old, so this alias keeps the original rollout value.
         features["log_prob_rollout"] = features["log_prob_old"]
     return features, idx

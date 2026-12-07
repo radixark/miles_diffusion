@@ -2404,15 +2404,65 @@ def validate_dmd2_args(args) -> None:
         )
 
 
-def validate_resolution_strategy(args, cfg_cls) -> None:
-    """Reject a mixed-resolution rollout the training side cannot replay.
+def _known_pairs_per_sample(args, conversion_fn) -> int | None:
+    from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+    from miles.rollout.step_strategy_hub import epoch_global_random_choice, sde_window
+    from miles.utils.misc import load_function
 
-    Also derives the parsed form of the bucket list: ``args.diffusion_resolution_bucket_list``,
-    the resolutions the run says up front it can draw -- which the train side declares its
-    per-resolution metrics from and ``weighted_buckets`` samples -- and
-    ``args.diffusion_resolution_bucket_weights``, their normalized probabilities or None for
-    uniform. Empty unless a strategy and a bucket list are both set.
-    """
+    if conversion_fn is not expand_samples_to_train_pairs or not args.diffusion_step_strategy_path:
+        return None
+    step_fn = load_function(args.diffusion_step_strategy_path)
+    num_sde_steps = args.diffusion_num_sde_steps
+    if num_sde_steps <= 0:
+        return None
+    if step_fn is sde_window:
+        return num_sde_steps
+    if step_fn is epoch_global_random_choice and args.diffusion_sde_candidate_steps is not None:
+        return min(num_sde_steps, len(args.diffusion_sde_candidate_steps.split(",")))
+    return None
+
+
+def _validate_mixed_resolution_microbatch(args, conversion_fn) -> None:
+    if args.rollout_batch_size <= 1:
+        return
+    dp_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.sequence_parallel_size
+    group_samples = (
+        (args.n_samples_per_prompt // dp_size if args.n_samples_per_prompt % dp_size == 0 else 1)
+        if args.train_dp_split_mode == "stride"
+        else args.n_samples_per_prompt
+    )
+    if args.micro_batch_size_sample is not None:
+        if args.micro_batch_size_sample <= 1:
+            return
+        samples_per_rank = (args.rollout_batch_size * args.n_samples_per_prompt) // dp_size
+        samples_per_step = samples_per_rank // args.num_steps_per_rollout
+        aligned_samples = math.gcd(group_samples, samples_per_rank, samples_per_step)
+        eff_sample = min(args.micro_batch_size_sample, samples_per_step)
+        if aligned_samples % eff_sample != 0:
+            raise ValueError(
+                f"mixed-resolution training requires --micro-batch-size-sample ({args.micro_batch_size_sample}) "
+                f"to divide the {aligned_samples} samples per prompt group on each DP rank"
+            )
+        return
+
+    if args.micro_batch_size <= 1:
+        return
+    pairs_per_sample = _known_pairs_per_sample(args, conversion_fn)
+    if pairs_per_sample is None:
+        return
+    group_pairs = group_samples * pairs_per_sample
+    pairs_per_rank = (args.rollout_batch_size * args.n_samples_per_prompt * pairs_per_sample) // dp_size
+    pairs_per_step = pairs_per_rank // args.num_steps_per_rollout
+    aligned_pairs = math.gcd(group_pairs, pairs_per_rank, pairs_per_step)
+    if aligned_pairs % args.micro_batch_size != 0:
+        raise ValueError(
+            f"mixed-resolution training requires --micro-batch-size ({args.micro_batch_size}) "
+            f"to divide the {aligned_pairs} train pairs per prompt group on each DP rank"
+        )
+
+
+def validate_resolution_strategy(args, cfg_cls) -> None:
+    """Validate mixed-resolution args and derive ``diffusion_resolution_bucket_list`` / ``_weights``."""
     args.diffusion_resolution_bucket_list = ()
     args.diffusion_resolution_bucket_weights = None
     if args.diffusion_resolution_strategy_path is None:
@@ -2429,36 +2479,19 @@ def validate_resolution_strategy(args, cfg_cls) -> None:
     if not cfg_cls.supports_mixed_resolution:
         raise ValueError(
             f"{cfg_cls.__name__} trains at one resolution (supports_mixed_resolution=False); "
-            "drop --diffusion-resolution-strategy-path and set --diffusion-height / --diffusion-width. "
-            "A family qualifies once its train forward takes the grid from each sample's own "
-            "rollout cond instead of the global height and width."
-        )
-    # A micro-batch must hold one resolution (the train actor checks every one; see
-    # check_single_resolution). The flat sample-major schedule keeps it inside one prompt group
-    # when --micro-batch-size divides a group's pairs on a rank. A legacy tile narrower than a
-    # group's samples on a rank would too, but working that bound out needs the DP size, so
-    # this supports flat micro-batching only for now.
-    if args.micro_batch_size_sample is not None and args.micro_batch_size_sample > 1:
-        raise ValueError(
-            "mixed-resolution training supports flat micro-batching only; set --micro-batch-size "
-            f"instead of --micro-batch-size-sample {args.micro_batch_size_sample}"
+            "drop --diffusion-resolution-strategy-path and set --diffusion-height / --diffusion-width."
         )
 
-    # The train side keeps a micro-batch to one resolution by reading the label the conversion
-    # writes on each train pair, so a conversion that does not write one makes that check
-    # vacuous. Conversions declare this (@labels_rollout_resolution) rather than being listed
-    # here, so one that has not thought about it is unsupported by default.
     conversion = resolve_conversion(args)
     if not conversion_labels_rollout_resolution(conversion.fn):
         raise ValueError(
             f"--diffusion-resolution-strategy-path has no effect through {conversion.where}: it does not "
-            "label train pairs with the resolution their sample was rendered at, so the train side "
-            "cannot keep a micro-batch to one resolution. A conversion that does label its pairs "
-            "declares it with @miles.ray.data_conversion_hub.labels_rollout_resolution."
+            "label train pairs with the resolution their sample was rendered at. Declare labelling with "
+            "@miles.ray.data_conversion_hub.labels_rollout_resolution."
         )
 
-    # Parse here, once: the buckets a run can draw are also what the train side declares its
-    # per-resolution metrics from, and weighted_buckets then only samples.
+    _validate_mixed_resolution_microbatch(args, conversion.fn)
+
     if args.diffusion_resolution_buckets is not None:
         buckets = parse_resolution_buckets(args.diffusion_resolution_buckets)
         weights = parse_resolution_weights(args.diffusion_resolution_weights, len(buckets))
@@ -2561,7 +2594,6 @@ def miles_validate_args(args):
             f"{cfg_cls.__name__} trains unguided (supports_cfg_training=False); set "
             f"--diffusion-guidance-scale 1.0 and drop --diffusion-negative-prompt"
         )
-    validate_resolution_strategy(args, cfg_cls)
     if cfg_cls.tasks and args.diffusion_task not in cfg_cls.tasks:
         raise ValueError(
             f"{cfg_cls.__name__} trains --diffusion-task {list(cfg_cls.tasks)}, got {args.diffusion_task!r}"
@@ -2874,6 +2906,7 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
+    validate_resolution_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:
         args.grpo_std_normalization = False

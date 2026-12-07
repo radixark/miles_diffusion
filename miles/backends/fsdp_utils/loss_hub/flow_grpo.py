@@ -62,11 +62,9 @@ def flow_grpo_batch(
     next_sigmas = stack_train_pair_field(batch, "next_sigma", device)
     sigma_max = stack_train_pair_field(batch, "sigma_max", device)
     log_prob_old = stack_train_pair_field(batch, "log_prob_old", device)
-    # Only the per-resolution replay metric reads this, so it is stacked only by a run that
-    # declares buckets; the metric says so if a conversion owes it and did not write it.
-    wants_rollout_log_prob = bool(getattr(args, "diffusion_resolution_bucket_list", ()))
-    has_rollout_log_prob = wants_rollout_log_prob and all("log_prob_rollout" in pair for pair in batch)
-    log_prob_rollout = stack_train_pair_field(batch, "log_prob_rollout", device) if has_rollout_log_prob else None
+    log_prob_rollout = (
+        stack_train_pair_field(batch, "log_prob_rollout", device) if args.diffusion_resolution_bucket_list else None
+    )
     advantage = torch.tensor(
         [float(pair["advantage"]) for pair in batch],
         device=device,
@@ -311,17 +309,10 @@ def flow_grpo_loss_formula(
                 count=bsz,
             )
         # Compare against the original rollout log-prob because recompute can replace log_prob_old.
-        if batch[0].get("resolution") in getattr(args, "diffusion_resolution_bucket_list", ()):
+        if batch[0].get("resolution") in args.diffusion_resolution_bucket_list:
             key = resolution_metric_key("log_prob_mean_abs_diff", batch[0]["resolution"])
-            rollout_log_prob_by_stream = prepared.extras["log_prob_rollout"]
-            if rollout_log_prob_by_stream is None:
-                raise ValueError(
-                    "a train pair carries its rollout resolution but not the rollout's log-prob, so "
-                    f"{key} cannot measure how faithfully that bucket replays. A conversion declaring "
-                    "@miles.ray.data_conversion_hub.labels_rollout_resolution writes both."
-                )
-            rollout_log_prob = _combine_streams(rollout_log_prob_by_stream, stream_weights)
-            metrics.emit_mean(key, total=torch.abs(log_prob_new - rollout_log_prob).sum(), count=bsz)
+            log_prob_rollout = _combine_streams(prepared.extras["log_prob_rollout"], stream_weights)
+            metrics.emit_mean(key, total=torch.abs(log_prob_new - log_prob_rollout).sum(), count=bsz)
 
         # Every stream reports under the same keys: a mean over the streams' pairs or elements, a max over all.
         multi_stream = len(prepared.latents) > 1

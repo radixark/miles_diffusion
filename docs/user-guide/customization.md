@@ -158,13 +158,12 @@ size. Periodic evaluation during training uses a single resolution set by
 
 - The built-in combination is `qwen_image` with Flow-GRPO. A model family must
   set `supports_mixed_resolution`. A custom train-pair converter must provide
-  `resolution` and `log_prob_rollout` on each pair and declare
-  `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
+  `resolution` and per-stream `log_prob_rollout` (keyed like `log_prob_old`) on
+  each pair and declare `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
 - Each training micro-batch must contain a single resolution because Qwen-Image
-  uses the first sample's grid for the whole batch. Choose a flat
-  `--micro-batch-size` that divides the number of training pairs per prompt group
-  on each rank. With a resolution strategy enabled, the legacy
-  `--micro-batch-size-sample` option is limited to 1.
+  uses the first sample's grid for the whole batch. Choose `--micro-batch-size`
+  (or `--micro-batch-size-sample` for tiled schedules) so it divides a prompt
+  group's pairs/samples on each DP rank.
 
 **Metrics**
 

@@ -329,7 +329,6 @@ class RolloutManager:
                 logger.info(
                     f"Subsample loaded debug rollout data using {ratio=} and change num rows {original_num_rows} -> {len(data)}"
                 )
-            _check_replay_resolutions(self.args, data)
             metrics = None
         else:
             data = call_rollout_fn(self.generate_rollout, self.args, rollout_id, self.data_source, evaluation=False)
@@ -782,26 +781,6 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
     return log_dict
 
 
-def _check_replay_resolutions(args, samples: list[Sample]) -> None:
-    """Refuse to replay a mixed-resolution rollout as if it were a fixed-resolution one.
-
-    Saved samples keep the resolution they were rendered at, and the conversion labels the
-    train pairs from it -- but the train side decides whether to check a micro-batch holds one
-    resolution from this run's --diffusion-resolution-strategy-path, which a replay typically
-    does not repeat. The pairs would then mix resolutions with nothing watching.
-    """
-    if args.diffusion_resolution_strategy_path is not None:
-        return
-    drawn = {(s.height, s.width) for s in samples if s.height is not None and s.width is not None}
-    if len(drawn) > 1:
-        raise ValueError(
-            f"--load-debug-rollout-data holds samples of {len(drawn)} resolutions "
-            f"({sorted(drawn)}), but this run sets no --diffusion-resolution-strategy-path, so the "
-            "train side would not check that a micro-batch holds one of them. Replay with the "
-            "resolution arguments the saved run used."
-        )
-
-
 def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_time):
     if args.custom_rollout_log_function_path is not None:
         custom_log_func = load_function(args.custom_rollout_log_function_path)
@@ -827,20 +806,11 @@ def compute_metrics_from_samples(args, samples):
 
 
 def _compute_resolution_metrics(samples: list[Sample], raw_rewards: list[float]) -> dict[str, float]:
-    """Reward per rollout resolution, so one bad bucket cannot hide in the average.
-
-    Takes the scalars reward post-processing already produced rather than reading
-    ``sample.reward`` again: a reward model may report a dict that only a
-    --custom-reward-post-process-path knows how to collapse, and the chart should show
-    whatever training used. Empty unless --diffusion-resolution-strategy-path is drawing
-    resolutions, which is what sets ``sample.height`` / ``sample.width``.
-    """
+    """Per-resolution mean reward and sample count for samples with strategy-drawn sizes."""
     sized = [(s, r) for s, r in zip(samples, raw_rewards, strict=True) if s.height is not None and s.width is not None]
     log_dict: dict[str, float] = {}
     for resolution, pairs in group_by(sized, lambda pair: f"{pair[0].height}x{pair[0].width}").items():
         rewards = [reward for _, reward in pairs]
-        # 3 levels, like rollout/reward/*, so the wandb step_metric entry for this prefix
-        # binds it to rollout/step.
         log_dict[f"rollout/resolution/{resolution}_reward_mean"] = sum(rewards) / len(rewards)
         log_dict[f"rollout/resolution/{resolution}_num_samples"] = len(rewards)
     return log_dict

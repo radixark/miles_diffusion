@@ -43,8 +43,9 @@ def test_buckets_parse_height_first():
 @pytest.mark.parametrize(
     "raw, match",
     [
-        (None, "is required"),
+        ("", "is required"),
         ("512", "must be 'HxW'"),
+        ("512x512,,672x384", "must be 'HxW'"),
         ("512xfoo", "integers"),
         ("512x500", "multiple of 16"),
         ("512x0", "multiple of 16"),
@@ -69,7 +70,6 @@ def test_weights_are_normalized_to_probabilities():
     [
         ("nan,1,1", "must all be finite"),
         ("inf,1,1", "must all be finite"),
-        ("1e308,1e308,1", "sum to infinity"),
         ("1,1", "one weight per bucket"),
         ("1,-1,1", "non-negative"),
         ("0,0,0", "must not sum to 0"),
@@ -191,9 +191,7 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
 
 @pytest.mark.parametrize("drawn", [(512.9, 384), (512.0, 384), ("512", 384)])
 def test_a_strategy_must_return_integers(drawn):
-    """int() would truncate 512.9 to a size that passes the grid check -- the silent rounding
-    these checks exist to stop."""
-    with pytest.raises(ValueError, match="must be integers"):
+    with pytest.raises(TypeError):
         apply_resolution_strategy(
             _args(), [Sample()], {}, resolution_strategy_fn=lambda args, sample, seed: drawn, seed=0
         )

@@ -147,6 +147,7 @@ def test_a_response_without_an_audio_stream_leaves_the_sample_silent(body):
 
     assert silent.generated_audio is None and silent.audio_sample_rate is None
 
+
 def _body(height: int, width: int) -> dict:
     # a (C, H, W) image the way _normalize_generated_output receives it
     return {"generated_output": torch.zeros(3, height, width)}
@@ -204,6 +205,7 @@ def test_generated_output_hw_reads_both_layouts():
     assert generated_output_hw((3, 384, 672)) == (384, 672)  # CHW
     assert generated_output_hw((384, 672, 3)) == (384, 672)  # HWC
     assert generated_output_hw((3, 1, 384, 672)) == (384, 672)  # CFHW
+    assert generated_output_hw((8, 384, 672, 3)) == (384, 672)  # FHWC
 
 
 def _engine_response_bodies(*, extra_stream_rolled_out: bool) -> tuple[list[dict], dict]:
