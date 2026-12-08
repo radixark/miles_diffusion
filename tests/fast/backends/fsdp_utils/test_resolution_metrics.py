@@ -55,6 +55,7 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
             diffusion_log_prob_weight=None,
             diffusion_score_centering=False,
             diffusion_resolution_bucket_list=tuple(declared),
+            diffusion_num_frames_bucket_list=(),
         ),
         sde_backends={STREAM: _FixedLogProbBackend()},
         models={"transformer": None},

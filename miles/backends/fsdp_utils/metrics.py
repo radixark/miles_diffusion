@@ -89,12 +89,28 @@ def sigma_bucket_key(stream_name: str, bucket: int, num_buckets: int) -> str:
 
 
 # Each loss measures its replay in its own terms: Flow-GRPO the log-prob, DMD2 the x0.
-RESOLUTION_DRIFT_KEYS = ("log_prob_mean_abs_diff", "x0_mean_abs_diff")
+SHAPE_DRIFT_KEYS = ("log_prob_mean_abs_diff", "x0_mean_abs_diff")
 
 
 def resolution_metric_key(prefix: str, resolution: tuple[int, int]) -> str:
     height, width = resolution
     return f"{prefix}_res_{height}x{width}"
+
+
+def num_frames_metric_key(prefix: str, num_frames: int) -> str:
+    return f"{prefix}_frames_{num_frames}"
+
+
+def shape_metric_keys(
+    prefix: str, pair: dict, *, resolutions: Collection[tuple[int, int]], num_frames: Collection[int]
+) -> list[str]:
+    """The per-bucket keys a train pair feeds: its resolution's and its frame count's, each one a run declared."""
+    keys = []
+    if pair.get("resolution") in resolutions:
+        keys.append(resolution_metric_key(prefix, pair["resolution"]))
+    if pair.get("num_frames") in num_frames:
+        keys.append(num_frames_metric_key(prefix, pair["num_frames"]))
+    return keys
 
 
 def new_metric_buffer(
@@ -105,6 +121,7 @@ def new_metric_buffer(
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
+    num_frames: Collection[int] = (),
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
@@ -129,8 +146,11 @@ def new_metric_buffer(
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
     for resolution in resolutions:
-        for prefix in RESOLUTION_DRIFT_KEYS:
+        for prefix in SHAPE_DRIFT_KEYS:
             schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN
+    for frames in num_frames:
+        for prefix in SHAPE_DRIFT_KEYS:
+            schema[num_frames_metric_key(prefix, frames)] = MetricReduce.MEAN
     return MetricBuffer(group=group, device=device, schema=schema)
 
 

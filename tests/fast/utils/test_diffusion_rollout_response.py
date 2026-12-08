@@ -153,7 +153,7 @@ def _body(height: int, width: int) -> dict:
     return {"generated_output": torch.zeros(3, height, width)}
 
 
-def test_resolution_strategy_request_is_checked_against_the_returned_media():
+def test_shape_strategy_request_is_checked_against_the_returned_media():
     sample = Sample(height=384, width=672)
 
     apply_rollout_image_response(sample, _body(384, 672), deserialize_func=lambda value: value)
@@ -169,7 +169,7 @@ def test_a_resolution_the_request_did_not_ask_for_is_rejected():
 
 
 def test_a_fixed_resolution_sample_is_not_checked():
-    # height/width stay None without --diffusion-resolution-strategy-path; families whose
+    # height/width stay None without --diffusion-shape-strategy-path; families whose
     # request geometry is indirect (H3's aspect ratio) must not trip over this.
     sample = Sample()
 

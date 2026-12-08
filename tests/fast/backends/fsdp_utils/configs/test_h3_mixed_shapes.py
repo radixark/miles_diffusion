@@ -1,9 +1,13 @@
-"""H3 takes a mixed-resolution rollout by aspect ratio and short edge, not by height and width.
+"""H3 takes a mixed-resolution rollout by aspect ratio and short edge, not by height and width, and a mixed-length
+one by target.duration_seconds.
 
     a drawn canvas an aspect ratio renders ──► target.aspect_ratio / short_edge on that group's request
     off the six MiniMax verifies           ──► accepted, one warning per canvas
     any other size                         ──► rejected: at startup for a bucket, before the request for a custom strategy
     the request's height / width           ──► stay dropped (apply_rollout_sampling_params), the shared target untouched
+
+    a drawn frame count of 4 to 15 s       ──► target.duration_seconds on that group's request, n / 24
+    the decoded video                      ──► n snapped up to sgl-d's 17n+5 grid (rendered_num_frames)
 
 test_h3_rollout_shape pins the canvas arithmetic to sgl-d's resolver and covers the run's own canvas.
 """
@@ -23,7 +27,7 @@ from miles.backends.fsdp_utils.configs.h3 import (
     H3TrainPipelineConfig,
     _warn_unverified_canvas,
 )
-from miles.rollout.sglang_diffusion_rollout import apply_resolution_strategy
+from miles.rollout.sglang_diffusion_rollout import apply_shape_strategy
 from miles.utils.types import Sample
 
 
@@ -109,16 +113,16 @@ def test_a_group_draw_writes_the_target_and_labels_its_samples():
     shared = _h3_sampling_params()
     group_params = shared.copy()
 
-    drawn = apply_resolution_strategy(
+    drawn = apply_shape_strategy(
         Namespace(),
         group,
         group_params,
-        resolution_strategy_fn=lambda args, sample, seed: (768, 768),
+        shape_strategy_fn=lambda args, sample, seed: (768, 768),
         train_pipeline_config_cls=H3TrainPipelineConfig,
         seed=0,
     )
 
-    assert drawn == (768, 768)
+    assert drawn == (768, 768, None)
     assert group_params["extra_sampling_params"]["target"]["aspect_ratio"] == "1:1"
     assert shared["extra_sampling_params"]["target"]["aspect_ratio"] == "16:9"
     assert [(sample.height, sample.width) for sample in group] == [(768, 768)] * 3
@@ -128,13 +132,60 @@ def test_a_strategy_off_the_h3_canvases_is_rejected_before_the_request():
     group = [Sample(index=0, prompt="p")]
     group_params = _h3_sampling_params()
     with pytest.raises(ValueError, match="no H3 aspect ratio renders it"):
-        apply_resolution_strategy(
+        apply_shape_strategy(
             Namespace(),
             group,
             group_params,
-            resolution_strategy_fn=lambda args, sample, seed: (1344, 800),
+            shape_strategy_fn=lambda args, sample, seed: (1344, 800),
             train_pipeline_config_cls=H3TrainPipelineConfig,
             seed=0,
         )
     assert group[0].height is None
     assert group_params["extra_sampling_params"]["target"]["aspect_ratio"] == "16:9"
+
+
+# ---------------------------------------------------------------------------
+# Mixed length
+# ---------------------------------------------------------------------------
+
+
+def test_h3_declares_mixed_length():
+    assert H3TrainPipelineConfig.supports_mixed_num_frames
+
+
+@pytest.mark.parametrize("num_frames", [96, 120, 192, 360])
+def test_a_length_of_4_to_15_s_is_accepted(num_frames):
+    H3TrainPipelineConfig.check_rollout_num_frames(num_frames, source="test")
+
+
+@pytest.mark.parametrize("num_frames", [95, 361])
+def test_a_length_outside_4_to_15_s_is_rejected(num_frames):
+    with pytest.raises(ValueError, match=f"test {num_frames} is .* s at 24 fps; an H3 rollout renders 4 to 15 s"):
+        H3TrainPipelineConfig.check_rollout_num_frames(num_frames, source="test")
+
+
+def test_a_drawn_length_and_canvas_both_reach_the_request():
+    shared = _h3_sampling_params()
+    group_params = shared.copy()
+
+    H3TrainPipelineConfig.apply_rollout_resolution(group_params, 1344, 768)
+    H3TrainPipelineConfig.apply_rollout_num_frames(group_params, 192)
+
+    assert group_params["extra_sampling_params"]["target"] == {
+        "short_edge": 768,
+        "aspect_ratio": "9:16",
+        "duration_seconds": 8.0,
+    }
+    assert "num_frames" not in group_params
+    # every other group's request still reads the run's 5 s
+    assert shared["extra_sampling_params"]["target"]["duration_seconds"] == 5.0
+
+
+def test_the_rendered_length_matches_the_engines_frame_grid():
+    time_request = pytest.importorskip(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request"
+    )
+    for num_frames in range(96, 361):
+        # sgl-d renders round(duration_seconds * 24) frames, snapped up to its grid
+        engine = time_request.minimax_h3_align_frame_count(round(num_frames / 24 * 24))
+        assert H3TrainPipelineConfig.rendered_num_frames(num_frames) == engine

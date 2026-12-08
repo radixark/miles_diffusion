@@ -78,7 +78,7 @@ def _checked_rollout_target(height: int, width: int, *, source: str) -> tuple[st
 
 @functools.cache
 def _warn_unverified_canvas(height: int, width: int, aspect_ratio: str, short_edge: int) -> None:
-    # once per canvas: a resolution strategy's draws are checked group by group
+    # once per canvas: a shape strategy's draws are checked group by group
     logger.warning(
         f"{height}x{width} is not an H3 canvas MiniMax verifies; the rollout renders {aspect_ratio} at short edge "
         f"{short_edge}"
@@ -118,6 +118,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     supports_mixed_resolution = True
     # sgl-d's canvas grid: 16x VAE downsample x 2x2 patch
     resolution_granularity = H3_CANVAS_MULTIPLE
+    # The packed layout carries each sample's video and audio length too.
+    supports_mixed_num_frames = True
 
     lora_target_modules = [
         "attn.to_q",
@@ -154,12 +156,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                 f"--diffusion-height / --diffusion-width gives {height}x{width}, not an H3 canvas MiniMax verifies; "
                 f"the rollout renders {target[0]} at short edge {target[1]}"
             )
-        duration = args.diffusion_output_num_frames / H3_FPS
-        if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
-            raise ValueError(
-                f"--diffusion-output-num-frames {args.diffusion_output_num_frames} is {duration:g} s at {H3_FPS} fps; "
-                f"an H3 rollout renders {H3_MIN_DURATION_SECONDS:g} to {H3_MAX_DURATION_SECONDS:g} s"
-            )
+        cls.check_rollout_num_frames(args.diffusion_output_num_frames, source="--diffusion-output-num-frames")
         # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
         if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
             raise ValueError(
@@ -248,6 +245,28 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             **extra,
             "target": {**extra["target"], "aspect_ratio": aspect_ratio, "short_edge": short_edge},
         }
+
+    @classmethod
+    def check_rollout_num_frames(cls, num_frames: int, *, source: str) -> None:
+        duration = num_frames / H3_FPS
+        if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
+            raise ValueError(
+                f"{source} {num_frames} is {duration:g} s at {H3_FPS} fps; an H3 rollout renders "
+                f"{H3_MIN_DURATION_SECONDS:g} to {H3_MAX_DURATION_SECONDS:g} s"
+            )
+
+    @classmethod
+    def apply_rollout_num_frames(cls, sampling_params: dict, num_frames: int) -> None:
+        extra = sampling_params["extra_sampling_params"]
+        sampling_params["extra_sampling_params"] = {
+            **extra,
+            "target": {**extra["target"], "duration_seconds": num_frames / H3_FPS},
+        }
+
+    @classmethod
+    def rendered_num_frames(cls, num_frames: int) -> int:
+        # sgl-d renders round(duration_seconds * 24) frames snapped up to its 17n+5 grid (minimax_h3_align_frame_count)
+        return num_frames + (5 - num_frames) % 17
 
     @classmethod
     def rollout_sample_params(cls, args: Namespace, sample) -> dict:

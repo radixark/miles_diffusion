@@ -44,7 +44,7 @@ from miles.backends.fsdp_utils.ema import EMAOptimizer, reshard_model
 from miles.backends.fsdp_utils.input_dtype_policy import InputDtypes
 from miles.backends.fsdp_utils.loss_hub.types import PreparedBatch, PreparedBatches
 from miles.backends.fsdp_utils.models.parallel_plan import FSDPParallelPlan
-from miles.utils.train_data_utils import check_single_resolution
+from miles.utils.train_data_utils import check_single_shape
 
 
 class TinyBlock(torch.nn.Module):
@@ -145,7 +145,7 @@ def load_actor_forward_method(reshard_model=reshard_model):
         torch=torch,
         reshard_model=reshard_model,
         PreparedBatches=PreparedBatches,
-        check_single_resolution=check_single_resolution,
+        check_single_shape=check_single_shape,
         DiffusionLossContext=object,
         MetricBuffer=object,
     )

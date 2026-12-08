@@ -61,7 +61,7 @@ def execute(args: ScriptArgs, data_dir: str) -> None:
         # eval resolution, and the fallback for anything the strategy does not cover
         "--diffusion-height 512 "
         "--diffusion-width 512 "
-        "--diffusion-resolution-strategy-path miles.rollout.resolution_strategy_hub.weighted_buckets "
+        "--diffusion-shape-strategy-path miles.rollout.shape_strategy_hub.weighted_resolution "
         "--diffusion-resolution-buckets 512x512,672x384,384x672 "
         "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
         "--diffusion-num-sde-steps 2 "

@@ -100,6 +100,8 @@ class TrainPipelineConfig(abc.ABC):
     supports_mixed_resolution: bool = False
     # Required height/width pixel multiple for mixed-resolution rollouts (e.g. 16 for 8x VAE x 2x2 patch).
     resolution_granularity: int | None = None
+    # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
+    supports_mixed_num_frames: bool = False
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
     cfg_batching: bool = False
     # Model-boundary input dtypes (see input_dtype_policy); families opt into casts explicitly.
@@ -139,12 +141,12 @@ class TrainPipelineConfig(abc.ABC):
 
     @classmethod
     def check_rollout_resolution(cls, height: int, width: int, *, source: str) -> None:
-        """Reject a canvas a resolution strategy asks for that this family's engine would not render as asked.
+        """Reject a canvas a shape strategy asks for that this family's engine would not render as asked.
 
         Default: each side a positive multiple of ``resolution_granularity``, which sgl-d would otherwise floor
         silently. A family whose request names its canvas some other way overrides this with apply_rollout_resolution.
         """
-        from miles.rollout.resolution_strategy_hub import check_resolution
+        from miles.rollout.shape_strategy_hub import check_resolution
 
         check_resolution(height, width, granularity=cls.resolution_granularity, source=source)
 
@@ -158,6 +160,26 @@ class TrainPipelineConfig(abc.ABC):
         """
         sampling_params["height"] = height
         sampling_params["width"] = width
+
+    @classmethod
+    def check_rollout_num_frames(cls, num_frames: int, *, source: str) -> None:
+        """Reject a frame count drawn for a rollout that this family's engine would not render as asked; default
+        accepts any positive count."""
+        if num_frames <= 0:
+            raise ValueError(f"{source} gives {num_frames} frames; a rollout renders a positive frame count")
+
+    @classmethod
+    def apply_rollout_num_frames(cls, sampling_params: dict, num_frames: int) -> None:
+        """Put the frame count drawn for one prompt group on that group's request; default sets its num_frames.
+
+        Same contract as apply_rollout_resolution: replace nested dicts, never mutate them.
+        """
+        sampling_params["num_frames"] = num_frames
+
+    @classmethod
+    def rendered_num_frames(cls, num_frames: int) -> int:
+        """The frame count the engine returns for a request of ``num_frames``; default the same."""
+        return num_frames
 
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""

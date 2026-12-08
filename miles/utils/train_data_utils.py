@@ -31,21 +31,22 @@ def stack_train_pair_rollout_debug(
     return torch.stack([item["rollout_debug_tensors"][stream_name][key] for item in batch], dim=0)
 
 
-def check_single_resolution(batch: list[dict]) -> None:
-    """Fail if a labeled micro-batch mixes rollout resolutions.
+def check_single_shape(batch: list[dict]) -> None:
+    """Fail if a labeled micro-batch mixes rollout resolutions or frame counts.
 
     Different orientations can share a token count (e.g. 672x384 and 384x672), so their
     latents stack while Qwen-Image builds RoPE from the first sample's grid alone.
     """
-    if not any("resolution" in pair for pair in batch):
-        return
-    first = batch[0]["resolution"]
-    if any(pair["resolution"] != first for pair in batch[1:]):
-        resolutions = sorted({pair["resolution"] for pair in batch})
-        raise ValueError(
-            f"train micro-batch mixes rollout resolutions {resolutions}; pick --micro-batch-size so a "
-            "micro-batch stays inside one prompt group on a rank, or use 1"
-        )
+    for label, plural in (("resolution", "resolutions"), ("num_frames", "frame counts")):
+        # A pair without the label keeps the run's value (a fixed run, or a group metadata_shape left unset). None
+        # counts as a value of its own: unlabeled pairs share a micro-batch with each other, never with a labeled
+        # one, even one that names the run's own value.
+        values = {pair.get(label) for pair in batch}
+        if len(values) > 1:
+            raise ValueError(
+                f"train micro-batch mixes rollout {plural} {sorted(values, key=str)}; pick --micro-batch-size so a "
+                "micro-batch stays inside one prompt group on a rank, or use 1"
+            )
 
 
 class TrainDataDPSplitter:

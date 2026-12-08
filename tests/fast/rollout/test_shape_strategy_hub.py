@@ -1,10 +1,10 @@
-"""A resolution strategy draws one resolution per prompt group, and the whole group
+"""A shape strategy draws one resolution per prompt group, and the whole group
 -- every microgroup of it -- renders at that resolution.
 
     --diffusion-resolution-buckets 512x512,672x384  ─► parsed once, height first
     --diffusion-resolution-weights 2,1              ─► normalized draw weights
-    weighted_buckets(args, group[0], seed_base)     ─► reproducible from the group's seed
-    apply_resolution_strategy(...)                  ─► request body + every sample in the group
+    weighted_resolution(args, group[0], seed_base)     ─► reproducible from the group's seed
+    apply_shape_strategy(...)                  ─► request body + every sample in the group
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -20,16 +20,18 @@ import pytest
 
 import miles.rollout.sglang_diffusion_rollout as rollout_module
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
-from miles.rollout.resolution_strategy_hub import parse_resolution_buckets, parse_resolution_weights, weighted_buckets
-from miles.rollout.sglang_diffusion_rollout import apply_resolution_strategy
+from miles.rollout.sglang_diffusion_rollout import apply_shape_strategy
+from miles.rollout.shape_strategy_hub import parse_resolution_buckets, parse_resolution_weights, weighted_resolution
 from miles.utils.types import Sample
 
 
 class _Grid16(TrainPipelineConfig):
+    supports_mixed_resolution = True
     resolution_granularity = 16
 
 
 class _Grid32(TrainPipelineConfig):
+    supports_mixed_resolution = True
     resolution_granularity = 32
 
 
@@ -49,6 +51,11 @@ def test_buckets_parse_height_first():
     assert parse_resolution_buckets(" 512x512, 672x384 ", granularity=16) == [(512, 512), (672, 384)]
 
 
+def test_a_repeated_bucket_parses_as_listed():
+    # whether a canvas may repeat is the strategy's to say: a paired one may list it in several pairs
+    assert parse_resolution_buckets("512x512,672x384,512x512", granularity=16) == [(512, 512), (672, 384), (512, 512)]
+
+
 @pytest.mark.parametrize(
     "raw, match",
     [
@@ -58,7 +65,6 @@ def test_buckets_parse_height_first():
         ("512xfoo", "integers"),
         ("512x500", "multiple of 16"),
         ("512x0", "multiple of 16"),
-        ("512x512,512x512", "repeats a bucket"),
     ],
 )
 def test_malformed_buckets_are_rejected(raw, match):
@@ -97,22 +103,22 @@ def test_malformed_weights_are_rejected(raw, match):
 
 
 # ---------------------------------------------------------------------------
-# weighted_buckets
+# weighted_resolution
 # ---------------------------------------------------------------------------
 
 
 def test_draw_is_a_bucket_and_reproducible_from_the_seed():
     args = _args()
-    drawn = weighted_buckets(args, Sample(), seed=7)
+    drawn = weighted_resolution(args, Sample(), seed=7)
 
     assert drawn in args.diffusion_resolution_bucket_list
-    assert weighted_buckets(args, Sample(), seed=7) == drawn
+    assert weighted_resolution(args, Sample(), seed=7) == drawn
 
 
 def test_a_zero_weight_bucket_is_never_drawn():
     args = _args(weights=(1.0, 0.0, 0.0))
 
-    assert {weighted_buckets(args, Sample(), seed=seed) for seed in range(32)} == {(512, 512)}
+    assert {weighted_resolution(args, Sample(), seed=seed) for seed in range(32)} == {(512, 512)}
 
 
 # ---------------------------------------------------------------------------
@@ -124,16 +130,17 @@ def test_group_shares_one_resolution_on_request_and_samples():
     group = [Sample(prompt="p") for _ in range(4)]
     sampling_params = {"height": 512, "width": 512}
 
-    height, width = apply_resolution_strategy(
+    height, width, num_frames = apply_shape_strategy(
         _args(),
         group,
         sampling_params,
-        resolution_strategy_fn=lambda args, sample, seed: (384, 672),
+        shape_strategy_fn=lambda args, sample, seed: (384, 672),
         train_pipeline_config_cls=_Grid16,
         seed=11,
     )
 
-    assert (height, width) == (384, 672)
+    # a (height, width) strategy keeps the run's length
+    assert (height, width, num_frames) == (384, 672, None)
     # every microgroup copies this body, so one draw covers the group
     assert (sampling_params["height"], sampling_params["width"]) == (384, 672)
     assert [(s.height, s.width) for s in group] == [(384, 672)] * 4
@@ -145,11 +152,11 @@ def test_an_off_grid_custom_strategy_is_rejected_before_the_request():
     sampling_params = {"height": 512, "width": 512}
 
     with pytest.raises(ValueError, match="multiple of 32"):
-        apply_resolution_strategy(
+        apply_shape_strategy(
             _args(),
             group,
             sampling_params,
-            resolution_strategy_fn=lambda args, sample, seed: (512, 496),
+            shape_strategy_fn=lambda args, sample, seed: (512, 496),
             train_pipeline_config_cls=_Grid32,
             seed=0,
         )
@@ -187,7 +194,7 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
     state = SimpleNamespace(
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=contextlib.nullcontext,
-        resolution_strategy_fn=strategy,
+        shape_strategy_fn=strategy,
         train_pipeline_config_cls=_Grid16,
     )
     monkeypatch.setattr(rollout_module, "GenerateState", lambda args: state)
@@ -210,11 +217,11 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
 @pytest.mark.parametrize("drawn", [(512.9, 384), (512.0, 384), ("512", 384)])
 def test_a_strategy_must_return_integers(drawn):
     with pytest.raises(TypeError):
-        apply_resolution_strategy(
+        apply_shape_strategy(
             _args(),
             [Sample()],
             {},
-            resolution_strategy_fn=lambda args, sample, seed: drawn,
+            shape_strategy_fn=lambda args, sample, seed: drawn,
             train_pipeline_config_cls=_Grid16,
             seed=0,
         )
@@ -224,12 +231,12 @@ def test_numpy_integers_are_fine():
     # what a sampling strategy naturally returns
     import numpy as np
 
-    drawn = apply_resolution_strategy(
+    drawn = apply_shape_strategy(
         _args(),
         [Sample()],
         {},
-        resolution_strategy_fn=lambda args, sample, seed: (np.int64(672), np.int64(384)),
+        shape_strategy_fn=lambda args, sample, seed: (np.int64(672), np.int64(384)),
         train_pipeline_config_cls=_Grid16,
         seed=0,
     )
-    assert drawn == (672, 384)
+    assert drawn == (672, 384, None)

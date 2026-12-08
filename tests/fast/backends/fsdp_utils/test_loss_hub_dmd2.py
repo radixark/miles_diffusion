@@ -157,6 +157,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_critic_scoring="reuse-critic-step",
             dmd2_pdmd=False,
             diffusion_resolution_bucket_list=(),
+            diffusion_num_frames_bucket_list=(),
         ),
         forward_dtype=torch.float32,
         device=torch.device("cpu"),
@@ -1033,6 +1034,42 @@ def test_either_mode_scores_the_last_step_once(critic_scoring):
         before_training = dmd2._is_scored_before_training(ctx, step)
         assert by_training_forward + before_training == (step == CRITIC_STEPS - 1)
     assert dmd2._is_scored_before_training(ctx, CRITIC_STEPS - 1) == (critic_scoring == "original")
+
+
+def test_rollout_parity_is_split_by_frame_count():
+    """A length the trainer replays wrong shows under its own key, like a canvas."""
+    frame_buckets = (120, 192)
+    ctx = _ctx()
+    ctx.args.diffusion_num_frames_bucket_list = frame_buckets
+    pairs = _generator_pairs(3)
+    for pair, num_frames, offset in zip(pairs, [120, 192, 120], [0.25, 0.5, 0.75], strict=True):
+        pair["num_frames"] = num_frames
+        pair["x0"] = {"visual": torch.full(LATENT_SHAPE, offset)}
+    ctx = dataclasses.replace(
+        ctx, external_data={"critic": _scores(pairs, torch.zeros(3, *LATENT_SHAPE), torch.zeros(3, *LATENT_SHAPE))}
+    )
+    prepared = dmd2.generator_batch(ctx, pairs, microbatch_id=0, optim_step_idx=0)
+    sigmas = prepared.extras["sigmas"]["visual"].view(-1, 1, 1, 1)
+    new_pred = {"visual": prepared.latents["visual"] / sigmas}
+    metrics = new_metric_buffer(
+        None, torch.device("cpu"), ["transformer"], num_rollout_steps=4, num_frames=frame_buckets
+    )
+
+    dmd2.dmd2_loss_formula(
+        ctx,
+        pairs,
+        prepared,
+        new_pred=new_pred,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+    reduced = metrics.reduce()
+
+    assert reduced["x0_mean_abs_diff_frames_120"] == pytest.approx((0.25 + 0.75) / 2, abs=1e-5)
+    assert reduced["x0_mean_abs_diff_frames_192"] == pytest.approx(0.5, abs=1e-5)
 
 
 def test_rollout_parity_is_split_by_resolution():
