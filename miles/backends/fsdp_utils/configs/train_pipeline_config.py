@@ -96,6 +96,10 @@ class TrainPipelineConfig(abc.ABC):
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
     hf_ckpt_name_patterns: tuple[str, ...] = ()
     supports_cfg_training: bool = True
+    # Opt-in: train forward must take each sample's grid from rollout cond rather than global height/width.
+    supports_mixed_resolution: bool = False
+    # Required height/width pixel multiple for mixed-resolution rollouts (e.g. 16 for 8x VAE x 2x2 patch).
+    resolution_granularity: int | None = None
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
     cfg_batching: bool = False
     # Model-boundary input dtypes (see input_dtype_policy); families opt into casts explicitly.

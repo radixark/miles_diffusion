@@ -118,6 +118,9 @@ class Sample:
     target: dict[str, Any] = field(default_factory=dict)
     # reproducibility
     seed: int | None = None
+    # Per-group resolution set by --diffusion-resolution-strategy-path; None when fixed.
+    height: int | None = field(default=None, kw_only=True)
+    width: int | None = field(default=None, kw_only=True)
     # Eager tensor on CPU. Image rollout shape: ``[C, T, H, W]`` (``T==1`` typical).
     # With --use-output-store, a StoredTensor from generation until its reward, then None (or a tensor kept for media).
     generated_output: torch.Tensor | None = None
