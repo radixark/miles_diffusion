@@ -51,7 +51,9 @@ def transition():
         diffusion_noise_level={STREAM: NOISE_LEVEL},
         sde_step_backend_path={STREAM: "a backend"},
         diffusion_kl_beta={STREAM: 0.0},
+        diffusion_log_prob_weight=None,
         diffusion_score_centering=True,
+        diffusion_resolution_bucket_list=(),
     )
     ctx = SimpleNamespace(
         args=args, sde_backends={STREAM: backend}, models={"dit": object()}, device=torch.device("cpu")

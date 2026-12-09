@@ -81,6 +81,10 @@ def parse_stream_kl_betas(value: str) -> dict[str | None, float]:
     return _parse_per_stream(value, float)
 
 
+def parse_stream_log_prob_weights(value: str) -> dict[str | None, float]:
+    return _parse_per_stream(value, float)
+
+
 def _resolve_per_stream(flag: str, values: dict[str | None, Any], streams: tuple[str, ...]) -> dict[str, Any]:
     if set(values) == {None}:
         return dict.fromkeys(streams, values[None])
@@ -412,7 +416,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-output-num-frames",
                 type=int,
                 default=1,
-                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP uses 1.",
+                help="Frame count of the trained media: decoded rollout frames, SFT encode frames per clip. Wan2.2 MVP "
+                "uses 1. An H3 rollout renders at 24 fps for 4 to 15 s.",
             )
             parser.add_argument(
                 "--diffusion-guidance-scale",
@@ -440,25 +445,23 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--diffusion-height",
                 type=int,
                 default=512,
-                help="Height of the trained media: rollout output height; SFT target media must already have it.",
+                help="Height of the trained media: rollout output height; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases at short edge 768, or, with a warning, a canvas an "
+                "aspect-ratio preset renders at its own short edge.",
             )
             parser.add_argument(
                 "--diffusion-width",
                 type=int,
                 default=512,
-                help="Width of the trained media: rollout output width; SFT target media must already have it.",
+                help="Width of the trained media: rollout output width; SFT target media must already have it. "
+                "An H3 rollout takes one of its canvases; see --diffusion-height.",
             )
             parser.add_argument(
-                "--diffusion-h3-aspect-ratio",
+                "--diffusion-h3-reference-resize-mode",
                 type=str,
-                default="16:9",
-                help="MiniMax H3 target aspect_ratio: one of 21:9, 16:9, 4:3, 1:1, 3:4, 9:16.",
-            )
-            parser.add_argument(
-                "--diffusion-h3-duration-seconds",
-                type=float,
-                default=5.0,
-                help="MiniMax H3 target duration_seconds for rollout (4.0-15.0).",
+                default="diffusers",
+                help="MiniMax H3 reference_resize_mode (diffusers, max or match) sent with every rollout and eval "
+                "request; diffusers is sgl-d's default.",
             )
             parser.add_argument(
                 "--diffusion-audio-flow-shift",
@@ -537,6 +540,30 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="Dotted path to `fn(args, sample, num_steps, seed) -> (sde_step_indices, "
                 "returned_latent_indices, stop_step_index)`, called per engine request. The built-ins in "
                 "miles.rollout.step_strategy_hub read --diffusion-num-sde-steps.",
+            )
+            parser.add_argument(
+                "--diffusion-resolution-strategy-path",
+                type=str,
+                default=None,
+                help="Dotted path to `fn(args, sample, seed) -> (height, width)`, called once per "
+                "prompt group so every request of that group renders at one resolution. Unset, the "
+                "run stays at --diffusion-height / --diffusion-width. The built-ins live in "
+                "miles.rollout.resolution_strategy_hub; eval keeps the fixed resolution.",
+            )
+            parser.add_argument(
+                "--diffusion-resolution-buckets",
+                type=str,
+                default=None,
+                help="Candidate resolutions for miles.rollout.resolution_strategy_hub.weighted_buckets, "
+                "'HxW[,HxW...]' with height first, e.g. '512x512,672x384,384x672'. Each side must be a "
+                "positive multiple of the model family's resolution_granularity (e.g. 16 for qwen_image).",
+            )
+            parser.add_argument(
+                "--diffusion-resolution-weights",
+                type=str,
+                default=None,
+                help="Optional draw weights for --diffusion-resolution-buckets, e.g. '2,1,1'; "
+                "one per bucket, normalized to probabilities. Unset draws uniformly.",
             )
             parser.add_argument(
                 "--diffusion-log-prob-no-const",
@@ -943,9 +970,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "How rollout train pairs are dealt to DP ranks. contiguous gives each rank an "
                     "adjacent block, so a micro-batch can reproduce a rollout microgroup exactly. "
-                    "stride deals them round-robin, reproducing the miles-core dispatch that strides "
-                    "for sequence-length balance -- diffusion samples are equal-sized, so stride is "
-                    "only useful for the legacy parity check."
+                    "stride deals samples round-robin, which balances the ranks when the samples of "
+                    "different prompts differ in cost."
                 ),
             )
             parser.add_argument(
@@ -1289,6 +1315,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--diffusion-log-prob-weight",
+                type=parse_stream_log_prob_weights,
+                default=None,
+                help=(
+                    "Weight of each scored stream's per-element mean log-prob in the Flow-GRPO ratio, applied as "
+                    'typed: one value for every scored stream, or one per scored stream, e.g. "visual=0.5,audio=0.5". '
+                    "Unset: each stream's share of the pair's latent elements (with sde, the per-element mean of the "
+                    "joint log-density). Other weights change what the PPO clip bounds."
+                ),
+            )
+            parser.add_argument(
                 "--ref-mode",
                 type=str,
                 choices=["none", "lora_base", "ref"],
@@ -1617,7 +1654,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1824,6 +1861,42 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default="laion/larger_clap_general",
                 help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
+            )
+            parser.add_argument(
+                "--dover-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray DOVER actors used when --rm-type dover.",
+            )
+            parser.add_argument(
+                "--dover-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per DOVER actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--dover-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat DOVER actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--dover-batch-size",
+                type=int,
+                default=1,
+                help="Videos per DOVER actor call; each video produces three technical clips and one aesthetic clip.",
+            )
+            parser.add_argument(
+                "--dover-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local DOVER or DOVER++ checkpoint path; otherwise download teowu/DOVER's DOVER.pth.",
+            )
+            parser.add_argument(
+                "--dover-score-type",
+                choices=["overall", "aesthetic", "technical"],
+                default="overall",
+                help="DOVER quality score to optimize, using the official [0, 1] calibration.",
             )
 
             parser.add_argument(
@@ -2246,6 +2319,21 @@ def validate_kl_beta_forms(args) -> None:
         )
 
 
+def resolve_log_prob_weights(args) -> dict[str, float] | None:
+    """The scored streams' weights in the Flow-GRPO ratio; None keeps each stream's share of the elements."""
+    weights = args.diffusion_log_prob_weight
+    if weights is None:
+        return None
+    if not _uses_flow_grpo_formula(args):
+        raise ValueError(
+            f"--diffusion-log-prob-weight weighs the streams of the Flow-GRPO ratio; --loss-type {args.loss_type} "
+            "has no Flow-GRPO ratio"
+        )
+    # An ode stream has no log-prob, so the weights name the scored streams, each of them: one left out would not train.
+    scored = tuple(stream_name for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode")
+    return _resolve_per_stream("--diffusion-log-prob-weight", weights, scored)
+
+
 def validate_loss_hook_paths(args) -> None:
     if args.loss_type == "custom_loss":
         return
@@ -2320,6 +2408,110 @@ def validate_dmd2_args(args) -> None:
             f"shards of the {args.global_batch_size} samples per rollout into whole --micro-batch-size "
             f"{args.micro_batch_size} micro-batches"
         )
+
+
+def _known_pairs_per_sample(args, conversion_fn) -> int | None:
+    from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+    from miles.rollout.step_strategy_hub import epoch_global_random_choice, sde_window
+    from miles.utils.misc import load_function
+
+    if conversion_fn is not expand_samples_to_train_pairs or not args.diffusion_step_strategy_path:
+        return None
+    step_fn = load_function(args.diffusion_step_strategy_path)
+    num_sde_steps = args.diffusion_num_sde_steps
+    if num_sde_steps <= 0:
+        return None
+    if step_fn is sde_window:
+        return num_sde_steps
+    if step_fn is epoch_global_random_choice and args.diffusion_sde_candidate_steps is not None:
+        return min(num_sde_steps, len(args.diffusion_sde_candidate_steps.split(",")))
+    return None
+
+
+def _validate_mixed_resolution_microbatch(args, conversion_fn) -> None:
+    if args.rollout_batch_size <= 1:
+        return
+    dp_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.sequence_parallel_size
+    group_samples = (
+        (args.n_samples_per_prompt // dp_size if args.n_samples_per_prompt % dp_size == 0 else 1)
+        if args.train_dp_split_mode == "stride"
+        else args.n_samples_per_prompt
+    )
+    if args.micro_batch_size_sample is not None:
+        if args.micro_batch_size_sample <= 1:
+            return
+        samples_per_rank = (args.rollout_batch_size * args.n_samples_per_prompt) // dp_size
+        samples_per_step = samples_per_rank // args.num_steps_per_rollout
+        aligned_samples = math.gcd(group_samples, samples_per_rank, samples_per_step)
+        eff_sample = min(args.micro_batch_size_sample, samples_per_step)
+        if aligned_samples % eff_sample != 0:
+            raise ValueError(
+                f"mixed-resolution training requires --micro-batch-size-sample ({args.micro_batch_size_sample}) "
+                f"to divide the {aligned_samples} samples per prompt group on each DP rank"
+            )
+        return
+
+    if args.micro_batch_size <= 1:
+        return
+    pairs_per_sample = _known_pairs_per_sample(args, conversion_fn)
+    if pairs_per_sample is None:
+        return
+    group_pairs = group_samples * pairs_per_sample
+    pairs_per_rank = (args.rollout_batch_size * args.n_samples_per_prompt * pairs_per_sample) // dp_size
+    pairs_per_step = pairs_per_rank // args.num_steps_per_rollout
+    aligned_pairs = math.gcd(group_pairs, pairs_per_rank, pairs_per_step)
+    if aligned_pairs % args.micro_batch_size != 0:
+        raise ValueError(
+            f"mixed-resolution training requires --micro-batch-size ({args.micro_batch_size}) "
+            f"to divide the {aligned_pairs} train pairs per prompt group on each DP rank"
+        )
+
+
+def validate_resolution_strategy(args, cfg_cls) -> None:
+    """Validate mixed-resolution args and derive ``diffusion_resolution_bucket_list`` / ``_weights``."""
+    args.diffusion_resolution_bucket_list = ()
+    args.diffusion_resolution_bucket_weights = None
+    if args.diffusion_resolution_strategy_path is None:
+        return
+
+    from miles.ray.data_conversion_hub import conversion_labels_rollout_resolution, resolve_conversion
+    from miles.rollout.resolution_strategy_hub import (
+        parse_resolution_buckets,
+        parse_resolution_weights,
+        weighted_buckets,
+    )
+    from miles.utils.misc import load_function
+
+    if not cfg_cls.supports_mixed_resolution:
+        raise ValueError(
+            f"{cfg_cls.__name__} trains at one resolution (supports_mixed_resolution=False); "
+            "drop --diffusion-resolution-strategy-path and set --diffusion-height / --diffusion-width."
+        )
+    granularity = cfg_cls.resolution_granularity
+    if granularity is None or granularity <= 0:
+        raise ValueError(
+            f"{cfg_cls.__name__} sets supports_mixed_resolution=True without a positive resolution_granularity"
+        )
+
+    conversion = resolve_conversion(args)
+    if not conversion_labels_rollout_resolution(conversion.fn):
+        raise ValueError(
+            f"--diffusion-resolution-strategy-path has no effect through {conversion.where}: it does not "
+            "label train pairs with the resolution their sample was rendered at. Declare labelling with "
+            "@miles.ray.data_conversion_hub.labels_rollout_resolution."
+        )
+
+    _validate_mixed_resolution_microbatch(args, conversion.fn)
+
+    if args.diffusion_resolution_buckets is not None:
+        buckets = parse_resolution_buckets(args.diffusion_resolution_buckets, granularity=granularity)
+        weights = parse_resolution_weights(args.diffusion_resolution_weights, len(buckets))
+        args.diffusion_resolution_bucket_list = tuple(buckets)
+        args.diffusion_resolution_bucket_weights = None if weights is None else tuple(weights)
+    elif load_function(args.diffusion_resolution_strategy_path) is weighted_buckets:
+        raise ValueError("miles.rollout.resolution_strategy_hub.weighted_buckets needs --diffusion-resolution-buckets")
+    elif args.diffusion_resolution_weights is not None:
+        raise ValueError("--diffusion-resolution-weights weights --diffusion-resolution-buckets, which is unset")
 
 
 def miles_validate_args(args):
@@ -2436,6 +2628,7 @@ def miles_validate_args(args):
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
     args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
+    args.diffusion_log_prob_weight = resolve_log_prob_weights(args)
     validate_score_centering_args(args)
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
@@ -2615,6 +2808,12 @@ def miles_validate_args(args):
         raise ValueError(f"--clap-batch-size must be positive, got {args.clap_batch_size}")
     if args.clap_num_gpus_per_worker < 0:
         raise ValueError(f"--clap-num-gpus-per-worker must be non-negative, got {args.clap_num_gpus_per_worker}")
+    if args.dover_num_workers <= 0:
+        raise ValueError(f"--dover-num-workers must be positive, got {args.dover_num_workers}")
+    if args.dover_batch_size <= 0:
+        raise ValueError(f"--dover-batch-size must be positive, got {args.dover_batch_size}")
+    if args.dover_num_gpus_per_worker < 0:
+        raise ValueError(f"--dover-num-gpus-per-worker must be non-negative, got {args.dover_num_gpus_per_worker}")
 
     colocated_reward_workers = {
         name: num_workers
@@ -2623,6 +2822,7 @@ def miles_validate_args(args):
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
+            ("dover", args.dover_reward_colocate, args.dover_num_workers),
         )
         if colocate
     }
@@ -2717,6 +2917,7 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
+    validate_resolution_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:
         args.grpo_std_normalization = False

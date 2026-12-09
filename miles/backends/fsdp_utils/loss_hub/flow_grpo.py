@@ -10,7 +10,11 @@ import torch
 
 from miles.backends.fsdp_utils.loss_hub.score_centering import score_centering_term
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
-from miles.backends.fsdp_utils.metrics import record_prev_mean_diff_over_noise_std, record_rollout_train_abs_diff
+from miles.backends.fsdp_utils.metrics import (
+    record_prev_mean_diff_over_noise_std,
+    record_rollout_train_abs_diff,
+    resolution_metric_key,
+)
 from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
 
@@ -26,7 +30,7 @@ def _stream_weights(latents: dict[str, torch.Tensor]) -> dict[str, float]:
 
 
 def _combine_streams(value_by_stream: dict[str, torch.Tensor], stream_weights: dict[str, float]) -> torch.Tensor:
-    """Weight each stream's value by its share of the elements and add them."""
+    """Weight each stream's value by its weight and add them."""
     # Weight first, then add: multiplying by 1.0 keeps a lone stream's values bit for bit.
     return functools.reduce(
         torch.add, (weight * value_by_stream[stream_name] for stream_name, weight in stream_weights.items())
@@ -58,6 +62,9 @@ def flow_grpo_batch(
     next_sigmas = stack_train_pair_field(batch, "next_sigma", device)
     sigma_max = stack_train_pair_field(batch, "sigma_max", device)
     log_prob_old = stack_train_pair_field(batch, "log_prob_old", device)
+    log_prob_rollout = (
+        stack_train_pair_field(batch, "log_prob_rollout", device) if args.diffusion_resolution_bucket_list else None
+    )
     advantage = torch.tensor(
         [float(pair["advantage"]) for pair in batch],
         device=device,
@@ -129,6 +136,7 @@ def flow_grpo_batch(
             "next_sigmas": next_sigmas,
             "sigma_max": sigma_max,
             "log_prob_old": log_prob_old,
+            "log_prob_rollout": log_prob_rollout,
         },
     )
 
@@ -170,8 +178,9 @@ def flow_grpo_loss_formula(
     """SDE log-prob + PPO-clip (+ optional KL vs ``ref_pred``). Actor owns DiT forward.
 
     One step's action is every scored stream's next latent; given the current latents the streams' transitions are
-    independent, so the action's per-element mean log-prob is the streams' means weighted by element count. An ode
-    stream steps without noise: it conditions the forward and carries no log-prob, so it is not scored.
+    independent, so the action's per-element mean log-prob is the streams' means weighted by element count;
+    --diffusion-log-prob-weight replaces those weights, and the ratio is then no longer the action's. An ode stream
+    steps without noise: it conditions the forward and carries no log-prob, so it is not scored.
     """
     args = ctx.args
     clip_range = args.diffusion_clip_range
@@ -183,7 +192,9 @@ def flow_grpo_loss_formula(
         for stream_name, latents in prepared.latents.items()
         if stream_name in args.sde_step_backend_path
     }
-    stream_weights = _stream_weights(scored_latents)
+    stream_weights = (
+        _stream_weights(scored_latents) if args.diffusion_log_prob_weight is None else args.diffusion_log_prob_weight
+    )
 
     def sde_step_logprob_by_stream(
         pred: dict[str, torch.Tensor], stream_names: Iterable[str]
@@ -297,6 +308,11 @@ def flow_grpo_loss_formula(
                 total=log_prob_abs_diff_sum,
                 count=bsz,
             )
+        # Compare against the original rollout log-prob because recompute can replace log_prob_old.
+        if batch[0].get("resolution") in args.diffusion_resolution_bucket_list:
+            key = resolution_metric_key("log_prob_mean_abs_diff", batch[0]["resolution"])
+            log_prob_rollout = _combine_streams(prepared.extras["log_prob_rollout"], stream_weights)
+            metrics.emit_mean(key, total=torch.abs(log_prob_new - log_prob_rollout).sum(), count=bsz)
 
         # Every stream reports under the same keys: a mean over the streams' pairs or elements, a max over all.
         multi_stream = len(prepared.latents) > 1

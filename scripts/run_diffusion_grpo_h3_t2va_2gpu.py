@@ -1,10 +1,9 @@
 """MiniMax H3 t2va PickScore Flow-GRPO: 2-GPU FSDP train + sglang rollout, reward colocated.
 
-Ported from the verl-omni DanceGRPO task18 recipe. Two of its settings cannot be
-reproduced here and are deliberately different:
-  * Resolution/frames: sglang H3 pins short_edge=768 and duration >= 4s with 17n+5
-    frame alignment at 24 fps, so the smallest legal spec is 1344x768 / 107 frames.
-    verl's 480x864 / 56f (2.33s) is not a valid H3 request.
+Ported from the verl-omni DanceGRPO task18 recipe. Two of its settings are deliberately
+different:
+  * Resolution/frames: 768x1344 / 96 frames (4 s) at short edge 768, the only one MiniMax
+    verifies, not verl's 480x864; verl's 56 frames (2.33 s) fall below H3's 4 s minimum.
   * 2 GPUs instead of 8, so batch x group is smaller than verl's 8x16.
 
 The SDE window starts at step 1, not 0: the flow-SDE diffusion factor carries a
@@ -122,8 +121,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
         "--diffusion-num-sde-steps 2 "
         "--diffusion-sde-window-range 1,4 "
-        "--diffusion-h3-aspect-ratio 16:9 "
-        "--diffusion-h3-duration-seconds 4 "
+        # H3's 16:9 canvas
+        "--diffusion-height 768 --diffusion-width 1344 "
+        # 4 s at H3's 24 fps
+        "--diffusion-output-num-frames 96 "
         "--diffusion-audio-flow-shift 3.0 "
         "--diffusion-flow-shift 12.0 "
     )

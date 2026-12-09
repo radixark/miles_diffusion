@@ -55,6 +55,11 @@ Flow-GRPO scores a step as one action over the streams it scores:
   the noise its step injects as a weight, as each step's does within one stream: a stream whose step injects less
   noise (a lower noise level, or a smaller next sigma on its own grid) counts for less in the ratio. Use `sde` to
   weight the streams by element count alone.
+- `--diffusion-log-prob-weight visual=0.5,audio=0.5` replaces the element-count weights: the step's log-prob is
+  `Σ_s w_s · mean_s`, the streams' per-element means weighted as typed. It names the scored streams only, an
+  exception to naming each stream of the run, since an `ode` stream has no log-prob. Weights other than the element
+  shares make the ratio a weighted mix of the streams' ratios (under `sde`, no longer the joint density), and weights
+  whose sum is not 1 also scale the log of the ratio: both change what the clip range bounds.
 - An `sde` or `cps` stream needs a positive noise level. At zero it samples its own mean and there is nothing to
   score: such a stream is `ode`.
 - An extra stream whose settings differ from the primary stream's is sent its own (`rollout_extra_stream_sde_args`).

@@ -112,7 +112,9 @@ def rollout():
         diffusion_noise_level=dict.fromkeys(STREAM_SPECS, NOISE_LEVEL),
         sde_step_backend_path=dict.fromkeys(STREAM_SPECS, "a backend"),
         diffusion_kl_beta=dict.fromkeys(STREAM_SPECS, 0.0),
+        diffusion_log_prob_weight=None,
         diffusion_score_centering=False,
+        diffusion_resolution_bucket_list=(),
     )
     ctx = SimpleNamespace(
         args=args,
@@ -187,7 +189,12 @@ def _prepare_ctx():
         prepare_cond_kwargs=lambda cond, device: {},
         collate_cond_for_sample_batch=lambda conds, device, pad_to_len=None: {},
     )
-    args = SimpleNamespace(diffusion_adv_clip_max=5.0, diffusion_guidance_scale=1.0, diffusion_true_cfg_scale=None)
+    args = SimpleNamespace(
+        diffusion_adv_clip_max=5.0,
+        diffusion_guidance_scale=1.0,
+        diffusion_true_cfg_scale=None,
+        diffusion_resolution_bucket_list=(),
+    )
     return SimpleNamespace(
         args=args, device=torch.device("cpu"), train_pipeline_config=config, models={"dit": object()}
     )
@@ -441,6 +448,36 @@ def test_two_streams_match_the_mean_over_every_element_of_both(rollout, clip_ran
         torch.cat(old_elements, dim=1).mean(dim=1),
         rollout.advantage,
         clip_range,
+    )
+    oracle_grads = torch.autograd.grad(oracle_loss, list(oracle_pred.values()))
+
+    torch.testing.assert_close(production_loss.double(), oracle_loss, rtol=1e-5, atol=1e-6)
+    for production_grad, oracle_grad in zip(production_grads, oracle_grads, strict=True):
+        assert production_grad.abs().sum().item() > 0.0
+        torch.testing.assert_close(production_grad.double(), oracle_grad, rtol=1e-4, atol=1e-6)
+
+
+def test_two_streams_take_the_typed_log_prob_weights(rollout):
+    """The element shares here are 0.6 / 0.4: keeping them, or swapping the typed weights, changes the loss."""
+    backend = rollout.backend
+    log_prob_weights = {"wide": 0.3, "narrow": 0.7}
+    rollout.ctx.args.diffusion_log_prob_weight = log_prob_weights
+    production_pred = _leaf(rollout.new_pred)
+    production_loss = _loss(rollout, list(STREAM_SPECS), production_pred)
+    production_grads = torch.autograd.grad(production_loss, list(production_pred.values()))
+
+    oracle_pred = _leaf(rollout.new_pred, torch.float64)
+
+    def weighted_mean(pred_of):
+        return sum(
+            weight * _element_log_probs(backend, rollout.streams[stream_name], pred_of(stream_name)).mean(dim=1)
+            for stream_name, weight in log_prob_weights.items()
+        )
+
+    oracle_loss = _clipped_ppo_loss(
+        weighted_mean(lambda stream_name: oracle_pred[stream_name]),
+        weighted_mean(lambda stream_name: rollout.streams[stream_name].rollout_pred.double()),
+        rollout.advantage,
     )
     oracle_grads = torch.autograd.grad(oracle_loss, list(oracle_pred.values()))
 

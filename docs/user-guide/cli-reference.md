@@ -86,6 +86,7 @@ For how these batch arguments relate to each other, see
 | `--diffusion-noise-level` | `0.7` | SDE noise injected during rollout. |
 | `--diffusion-guidance-scale` | `4.0` | CFG scale. |
 | `--diffusion-height` / `--diffusion-width` | `512` | Output resolution. |
+| `--diffusion-resolution-strategy-path` | – | Draw a resolution per prompt group, e.g. `weighted_buckets`. |
 | `--diffusion-output-num-frames` | `1` | Frames — `1` for images. |
 | `--rollout-microgroup-size` | `1` | Samples per prompt sent in one `POST /rollout/generate`. |
 
@@ -186,7 +187,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-flow-shift` | float | – | Generation-schedule shift, sent to the engine. |
 | `--rollout-microgroup-size` | int | `1` | |
 | `--diffusion-fps` | float | – | Video only. Also the fps logged and saved media play at (8 when unset); H3 drops it from the request, so set it to 24 there. |
-| `--diffusion-output-num-frames` | int | `1` | |
+| `--diffusion-output-num-frames` | int | `1` | Rollout frame count; SFT target media must already have it. An H3 rollout renders at 24 fps for 4 to 15 s; the request names it by duration, frames / 24. |
 | `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR and the OpenAI-API reward round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
 | `--diffusion-guidance-scale` | float | `4.0` | |
 | `--diffusion-guidance-scale-2` | float | – | Wan2.2 low-noise expert; **required** when training it. |
@@ -194,9 +195,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-negative-prompt` | str | – | Unset sends none, so the engine's per-model default applies; flow_grpo recipes pass `" "`. |
 | `--diffusion-noise-level` | str | `0.7` | One value, or one per latent stream (`visual=0.7,audio=0.3`); must be positive for an `sde` or `cps` stream, and an `ode` stream ignores it. |
 | `--diffusion-quality` | enum | `exact` | `exact` / `lossless` / `high`: sglang-diffusion request quality level. `exact` is the bit-identical reference path; the looser levels mount rounding-changing fusions. |
-| `--diffusion-height` / `--diffusion-width` | int | `512` | Rollout output size; SFT target media must already be this size. |
-| `--diffusion-h3-aspect-ratio` | str | `16:9` | MiniMax H3 only: `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`. |
-| `--diffusion-h3-duration-seconds` | float | `5.0` | MiniMax H3 only: rollout duration, 4.0–15.0 s. |
+| `--diffusion-height` / `--diffusion-width` | int | `512` | Rollout output size; SFT target media must already be this size. An H3 rollout takes one of its canvases at short edge 768, or, with a warning, a canvas an aspect-ratio preset renders at its own short edge; the request names it by aspect ratio and short edge. |
+| `--diffusion-h3-reference-resize-mode` | str | `diffusers` | MiniMax H3 only: `reference_resize_mode` (`diffusers`, `max` or `match`) sent with every rollout and eval request; `diffusers` is sgl-d's default. |
 | `--diffusion-audio-flow-shift` | float | `3.0` | MiniMax H3 only: audio flow shift for rollout. |
 | `--diffusion-sde-type` | str | `sde` | `sde` / `cps` / `ode`, checked at startup unless `--sde-step-backend-path` is set. Selects the train-side SDE backend too. One value for every stream, or one per stream (`visual=cps,audio=ode`); Flow-GRPO scores the non-`ode` streams, which must be the `--fsdp-supervised-streams` ([SDE Step Backends](../advanced/sde-backend.md)). |
 | `--sde-step-backend-path` | str | – | Custom dynamics. See [SDE backends](#sde-step-backends). |
@@ -204,6 +204,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-sde-window-range` | `"lo,hi"` | – | For `sde_window`. Defaults to `[0, num_inference_steps)`. |
 | `--diffusion-sde-candidate-steps` | `"1,2,3"` | – | Required by `epoch_global_random_choice`. |
 | `--diffusion-step-strategy-path` | str | – | `(args, sample, num_steps, seed) -> (sde, ret, stop)` choosing the SDE, returned and last steps, e.g. `miles.rollout.step_strategy_hub.sde_window`. Flow-GRPO needs one. |
+| `--diffusion-resolution-strategy-path` | str | – | Path to `(args, sample, seed) -> (height, width)`, called once per training prompt group. Eval always uses `--diffusion-height` / `--diffusion-width`, as does training when unset. See [mixed resolution](customization.md#--diffusion-resolution-strategy-path). |
+| `--diffusion-resolution-buckets` | `"HxW,HxW"` | – | Candidate sizes for `weighted_buckets`, height first. Each dimension must be a positive multiple of the model family's `resolution_granularity` (e.g. `16` for `qwen_image`). |
+| `--diffusion-resolution-weights` | `"2,1,1"` | – | Relative sampling weights in bucket order, one per bucket. Omit for uniform sampling. |
 | `--rollout-return-full-trajectory` | flag | off | Ask the engine for the whole denoising trajectory instead of only the steps the step strategy requests. The train tensors are identical; kept for debugging and A/B runs. |
 | `--diffusion-log-prob-no-const` | flag | off | Drop log-prob constants on the engine (pairs with the CPS backend). Forced on for `cps` / `ode`. |
 | `--diffusion-generator-device` | str | `cuda` | |
@@ -238,7 +241,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--micro-batch-size-sample` | int | – | 2D: samples per DiT-forward tile. |
 | `--micro-batch-size-tstep` | int | – | 2D: SDE timesteps per tile. Set with the above. |
 | `--diffusion-train-iter-order` | enum | `sample_major` | `sample_major` / `timestep_major`. Tile visit order; only meaningful with the 2D pair. |
-| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals round-robin. |
+| `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals samples round-robin, which balances the ranks when samples of different prompts differ in cost. |
 | `--num-rollout` | int | – | Required unless `--num-epoch` is set. |
 | `--num-epoch` | int | – | |
 | `--start-rollout-id` | int | – | Resumed from `--load` when unset. |
@@ -274,6 +277,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-recompute-old-log-prob` | flag | off | Recompute old log-probs with the trainer forward instead of trusting the rollout's. `policy_loss` only. |
 | `--diffusion-score-centering` | flag | off | Experimental: cancels the train/rollout drift in the PPO gradient with a closed-form centering term ([SDE Step Backend §5](../advanced/sde-backend.md#5-score-centering-experimental)); needs `--diffusion-sde-type sde` and `--diffusion-debug-mode`, not with `--diffusion-recompute-old-log-prob`. |
 | `--diffusion-kl-beta` | str | `0.0` | Weight of the pull toward the `--ref-mode` model, one value or one per stream (`visual=0,audio=0.0001`). A scored Flow-GRPO stream adds the squared gap of its step means over `2·std²` ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)); an `ode` stream, and every pair under `nft`, adds the velocity MSE `mean((v_θ − v_ref)²)`, which DiffusionNFT's code weights by `1e-4`. |
+| `--diffusion-log-prob-weight` | str | – | Weight of each scored stream's per-element mean log-prob in the Flow-GRPO ratio, applied as typed: one value or one per scored stream (`visual=0.5,audio=0.5`). Unset: each stream's share of the latent elements ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)). |
 | `--ref-mode` | enum | – | KL reference: `none` / `lora_base` (actor with adapters disabled) / `ref` (the model from `--ref-load`). Auto: `lora_base` when any stream's KL > 0. |
 | `--ref-load` | str | – | HF pipeline checkpoint of an independent frozen reference model. Requires `--ref-mode ref`. |
 | `--ref-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--ref-load`, one per `--update-weight-target-module` entry, in order. |
@@ -302,7 +306,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `dover` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -334,6 +338,12 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--clap-reward-colocate` | flag | off | Seats `--clap-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--clap-batch-size` | int | `8` | |
 | `--clap-model-path` | str | `laion/larger_clap_general` | CLAP checkpoint (transformers `ClapModel`) for `--rm-type clap`, which scores the rollout's waveform against its prompt. |
+| `--dover-num-workers` | int | `1` | |
+| `--dover-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--dover-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--dover-batch-size` | int | `1` | Videos per actor call, each with three technical clips and one aesthetic clip. |
+| `--dover-checkpoint-path` | str | – | Local DOVER or DOVER++ checkpoint; unset downloads `teowu/DOVER/DOVER.pth`. |
+| `--dover-score-type` | enum | `overall` | `overall` / `aesthetic` / `technical`, using DOVER's official [0, 1] calibration. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |
 | `--rollout-fetch-in-parser` | flag | off | Parser actors pick the least-loaded engine through the miles router, then fetch and parse its response in place, skipping the router's data plane and the manager's event loop. Requires `--use-miles-router` and at least as many parser workers as concurrency slots. |

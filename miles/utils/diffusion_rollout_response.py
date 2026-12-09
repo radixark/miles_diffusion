@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import msgpack
@@ -24,6 +24,8 @@ from miles.utils.types import (
 
 __all__ = [
     "apply_rollout_image_response",
+    "generated_output_hw",
+    "check_generated_resolution",
     "RolloutImageResponseParserActor",
 ]
 
@@ -54,33 +56,44 @@ def _store_deserialize_func(ref, deserialize_func: Callable[[Any], torch.Tensor 
     return deserialize
 
 
+def generated_output_hw(shape: Sequence[int]) -> tuple[int, int]:
+    """Return ``(height, width)`` for a CHW/HWC or CFHW/FHWC output shape."""
+    _, last_is_channel = _channel_ends(shape)
+    height, width = shape[-3:-1] if last_is_channel else shape[-2:]
+    return int(height), int(width)
+
+
+def _channel_ends(shape: Sequence[int]) -> tuple[bool, bool]:
+    if len(shape) not in (3, 4):
+        raise ValueError(f"generated_output must be CHW/HWC or CFHW/FHWC, got shape {tuple(shape)}")
+    first_is_channel = shape[0] in _IMAGE_CHANNEL_COUNTS
+    last_is_channel = shape[-1] in _IMAGE_CHANNEL_COUNTS
+    if first_is_channel and last_is_channel:
+        raise ValueError(
+            "generated_output layout is ambiguous because both the first and last "
+            f"dimensions look like channels: {tuple(shape)}"
+        )
+    if not (first_is_channel or last_is_channel):
+        raise ValueError(
+            "generated_output has no recognizable channel dimension; expected "
+            f"1, 3, or 4 channels, got shape {tuple(shape)}"
+        )
+    return first_is_channel, last_is_channel
+
+
 def _normalize_generated_output(tensor: torch.Tensor | None) -> torch.Tensor | None:
     """Normalize a per-sample image/video to ``[C, F, H, W]``."""
     if tensor is None:
         return None
-    if tensor.ndim not in (3, 4):
-        raise ValueError("generated_output must be CHW/HWC or CFHW/FHWC, " f"got shape {tuple(tensor.shape)}")
-
-    first_is_channel = tensor.shape[0] in _IMAGE_CHANNEL_COUNTS
-    last_is_channel = tensor.shape[-1] in _IMAGE_CHANNEL_COUNTS
-    if first_is_channel and last_is_channel:
-        raise ValueError(
-            "generated_output layout is ambiguous because both the first and last "
-            f"dimensions look like channels: {tuple(tensor.shape)}"
-        )
+    first_is_channel, _ = _channel_ends(tensor.shape)
 
     # TODO: Move this canonicalization into sglang-diffusion's rollout response
     # builder once it exposes an explicit generated-output layout contract.
     if first_is_channel:
         canonical = tensor.unsqueeze(1) if tensor.ndim == 3 else tensor
-    elif last_is_channel:
+    else:
         fhwc = tensor.unsqueeze(0) if tensor.ndim == 3 else tensor
         canonical = fhwc_to_cfhw(fhwc)
-    else:
-        raise ValueError(
-            "generated_output has no recognizable channel dimension; expected "
-            f"1, 3, or 4 channels, got shape {tuple(tensor.shape)}"
-        )
 
     return canonical.contiguous()
 
@@ -131,7 +144,7 @@ def _parse_cond_kwargs(
             data.get("audio_encoder_hidden_states"),
             deserialize_func=deserialize_func,
         ),
-        # Krea2 emits the text key-padding mask under the generic encoder_hidden_states_mask key.
+        # LTX-2 and Qwen-Image 2.1 emit the text key-padding mask under the generic encoder_hidden_states_mask key.
         encoder_attention_mask=_parse_tensor_or_list(
             data.get("encoder_attention_mask") or data.get("encoder_hidden_states_mask"),
             deserialize_func=deserialize_func,
@@ -151,6 +164,7 @@ def _parse_cond_kwargs(
         h3_reference_visual_timestep=data.get("h3_reference_visual_timestep"),
         h3_reference_audio_timestep=data.get("h3_reference_audio_timestep"),
         pos=deserialize_func(data.get("pos")),
+        mask=deserialize_func(data.get("mask")),
         text_ids=deserialize_func(data.get("text_ids")),
         text_mask=deserialize_func(data.get("text_mask")),
         fps=data.get("fps"),
@@ -226,6 +240,21 @@ def _parse_rollout_debug_tensors(
     )
 
 
+def check_generated_resolution(sample: Sample) -> None:
+    """Fail if the rendered output shape disagrees with a strategy-drawn ``sample.height`` / ``width``."""
+    if sample.height is None or sample.width is None:
+        return
+    output = sample.generated_output
+    if output is None:
+        return
+    height, width = generated_output_hw(output.shape)
+    if (height, width) != (sample.height, sample.width):
+        raise ValueError(
+            f"rollout returned a {height}x{width} sample for a {sample.height}x{sample.width} "
+            f"request (prompt {str(sample.prompt)[:60]!r}); the resolution strategy and the engine disagree"
+        )
+
+
 def _parse_extra_streams(
     data: dict[str, dict[str, Any]] | None,
     *,
@@ -273,6 +302,7 @@ def apply_rollout_image_response(
         if isinstance(generated_output, StoredTensor)
         else _normalize_generated_output(generated_output)
     )
+    check_generated_resolution(sample)
     # The waveform is the audio stream's decoded output; a pipeline without audio sends no such stream.
     audio_stream = (body.get("extra_streams") or {}).get("audio") or {}
     sample.generated_audio = deserialize_func(audio_stream.get("generated_output"))
