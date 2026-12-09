@@ -48,8 +48,8 @@ What each test pins:
                       side is in tests/fast/rollout/test_h3_ref2va_rollout.py
   DMD2 critic shifts  the two --fsdp-flow-shift values pair the clocks as the rollout's two shifts do; a missing
                       --diffusion-flow-shift is an error of its own
-  tiny diffusers H3   real forward/backward through prepare + loss, fp32 and bf16
-  mixed precision     the FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
+  tiny native H3      real forward/backward through prepare + loss, fp32 and bf16
+  mixed precision     each backend's FSDP plan pins exactly the checkpoint's fp32 params, and H3 disables autocast
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -68,7 +68,9 @@ from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
-from miles.backends.fsdp_utils.models.diffusers.h3.parallel_plan import FSDP_PARALLEL_PLAN
+from miles.backends.fsdp_utils.models.diffusers.h3 import parallel_plan as diffusers_parallel_plan
+from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
+from miles.backends.fsdp_utils.models.native.h3.parallel_plan import FSDP_PARALLEL_PLAN
 from miles.utils.types import CondKwargs, DenoisingEnv
 
 
@@ -549,11 +551,10 @@ def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shift
             H3TrainPipelineConfig.validate_args(args)
 
 
-def _tiny_diffusers_h3(forward_dtype):
-    module = pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
+def _tiny_h3(forward_dtype):
     with torch.random.fork_rng():
         torch.manual_seed(7)
-        model = module.MiniMaxH3Transformer3DModel(
+        model = H3Transformer(
             num_attention_heads=2,
             attention_head_dim=16,
             hidden_size=24,
@@ -570,20 +571,19 @@ def _tiny_diffusers_h3(forward_dtype):
             rope_freq_dim=2,
         )
     if forward_dtype == torch.bfloat16:
-        model.to(dtype=forward_dtype)
-        # Match the released mixed checkpoint: input/output projections,
-        # timestep MLP and RoPE stay fp32; attention/refiner/block weights bf16.
-        for name, layer in model.named_modules():
-            if any(fragment in name for fragment in model._keep_in_fp32_modules):
-                layer.float()
+        # Match the released mixed checkpoint: input/output projections and the timestep MLP stay fp32;
+        # attention/refiner/block weights are bf16.
+        for name, parameter in model.named_parameters():
+            if not name.startswith(("proj_in", "audio_proj_in", "time_embedder", "proj_out", "audio_proj_out")):
+                parameter.data = parameter.data.to(forward_dtype)
     return model
 
 
 @pytest.mark.parametrize("forward_dtype", [torch.float32, torch.bfloat16])
-def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
+def test_real_tiny_h3_joint_sft_forward_and_backward(forward_dtype):
     # Exercise the real attention, timestep/modality AdaLN tables, modality
     # projections and both heads. No pretrained weights, CUDA, or encoders.
-    model = _tiny_diffusers_h3(forward_dtype)
+    model = _tiny_h3(forward_dtype)
     config = H3TrainPipelineConfig()
     args = _sft_args()
     H3TrainPipelineConfig.validate_args(args)
@@ -644,9 +644,13 @@ def test_real_tiny_diffusers_h3_joint_sft_forward_and_backward(forward_dtype):
         assert layer.weight.grad.abs().sum() > 0
 
 
-def test_fsdp_plan_and_autocast_keep_the_checkpoint_mixed_precision():
-    model = _tiny_diffusers_h3(torch.bfloat16)
+# The Diffusers class has the same parameter names, so its plan is held to the same parameters.
+@pytest.mark.parametrize(
+    "plan", [FSDP_PARALLEL_PLAN, diffusers_parallel_plan.FSDP_PARALLEL_PLAN], ids=["native", "diffusers-class"]
+)
+def test_fsdp_plan_and_autocast_keep_the_checkpoint_mixed_precision(plan):
+    model = _tiny_h3(torch.bfloat16)
     fp32_params = {name for name, param in model.named_parameters() if param.dtype == torch.float32}
-    pinned = compile_param_dtype_maps(model, [], FSDP_PARALLEL_PLAN.param_dtype_patterns, torch.bfloat16).root_map
+    pinned = compile_param_dtype_maps(model, [], plan.param_dtype_patterns, torch.bfloat16).root_map
     assert set(pinned) == fp32_params and set(pinned.values()) == {torch.float32}
     assert not H3TrainPipelineConfig.enable_autocast

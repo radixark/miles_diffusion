@@ -69,7 +69,7 @@ H3_MAX_DURATION_SECONDS = 15.0
 def _without_padding_tail(layout: dict, token_tags: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Token tags and position ids without the padding tail [cu_seqlens[1], seq_len).
 
-    The engine attends the tail as its own document; the diffusers DiT attends unmasked, so the tail must not reach it.
+    The engine attends the tail as its own document; the trained DiT attends unmasked, so the tail must not reach it.
     """
     used = int(layout["cu_seqlens"][1])
     return token_tags[:used], layout["img_position_ids"][:used]
@@ -81,6 +81,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
     tasks = ("t2va", "ref2va")
     hf_ckpt_name_patterns = ("minimax-h3", "minimax_h3", "/h3")
+    model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
+    model_package = "miles.backends.fsdp_utils.models.native.h3"
     supports_cfg_training = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
