@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `ocr`, `clap`, `dover`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides global `--rm-type` |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -179,6 +179,55 @@ Example, PickScore on the frames plus CLAP on the soundtrack:
 --custom-rm-args "pickscore=1.0,clap=1.0" --reward-key weighted
 ```
 
+### AudioBox Aesthetics (`--rm-type audiobox`)
+
+Implementation: `miles/rollout/rm_hub/audiobox.py`, with the model vendored under
+`miles/rollout/rm_hub/_audiobox/`.
+
+[Meta's Audiobox-Aesthetics](https://arxiv.org/abs/2502.05139) scores the **audio track** of a joint
+audio-video generation (LTX-2.3 `ltx_av`, MiniMax H3 `t2va`) on four perceptual axes:
+
+- `pq` Production Quality — acoustic fidelity / clarity
+- `pc` Production Complexity — how involved the content is
+- `ce` Content Enjoyment — how pleasant the content is
+- `cu` Content Usefulness — how useful the content is
+
+- Checkpoint: `--audiobox-checkpoint-path` (optional; defaults to `facebook/audiobox-aesthetics`)
+- Model: a WavLM encoder plus one 5-layer MLP head per axis, running in fp32
+
+Scoring: the predictor resamples the `[C, L]` waveform to 16 kHz mono, windows it into 10 s chunks
+(a short clip is one chunk), averages the per-chunk scores, and de-normalises each head with the mean/std
+shipped in the checkpoint. The raw scores land near the 1–10 human scale.
+
+It returns a dict per sample `{"pq", "pc", "ce", "cu", "overall"}`, where
+`overall = pq_weight*pq + pc_weight*pc + ce_weight*ce + cu_weight*cu`. `--reward-key` picks the entry
+GRPO trains on; every key also gets its own `rollout/reward/<name>_mean` panel and, on eval,
+`eval/<dataset>/<name>`.
+
+AudioBox is **no-reference**: it scores the audio itself, not its alignment to the prompt. Its actor pool
+requires `audio`, so it only works for recipes whose rollout returns the soundtrack (LTX-2.3 `ltx_av`,
+H3 `t2va`); a silent rollout is an error.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--audiobox-num-workers` | 1 | Ray actor count |
+| `--audiobox-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--audiobox-batch-size` | 8 | Samples scored per actor call |
+| `--audiobox-checkpoint-path` | None | `facebook/audiobox-aesthetics` repo id or local dir |
+| `--audiobox-reward-colocate` | False | Seat the `--audiobox-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+| `--audiobox-pq-weight` | 1.0 | Weight of `pq` in `overall` |
+| `--audiobox-pc-weight` | 1.0 | Weight of `pc` in `overall` |
+| `--audiobox-ce-weight` | 1.0 | Weight of `ce` in `overall` |
+| `--audiobox-cu-weight` | 1.0 | Weight of `cu` in `overall` |
+
+Example from `scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py` (LTX-2.3 AV, trained on PQ):
+
+```bash
+--rm-type audiobox --reward-key pq \
+--audiobox-checkpoint-path /path/to/audiobox-aesthetics \
+--audiobox-batch-size 8 --audiobox-reward-colocate
+```
+
 ### DOVER (`--rm-type dover`)
 
 Implementation: `miles/rollout/rm_hub/dover.py`.
@@ -340,10 +389,11 @@ generate_and_rm_microgroup()
     → all hpsv3?       hpsv3_rm (batched)
     → all clap?        clap_rm (batched, scores the waveform)
     → all dover?       dover_rm (batched video clips)
+    → all audiobox?    audiobox_rm (batched, scores the waveform on four aesthetic axes)
     → all ocr?         ocr_rm (batched, one image per actor call)
     → all custom_api?  custom_api_rm (batched, one request per actor call)
     → all openai_api?  openai_api_rm (batched, one request per actor call)
-    → else             per-sample async_rm → ocr / pickscore / hps / hpsv3 / clap / dover / custom_api / openai_api / NotImplementedError
+    → else             per-sample async_rm → ocr / pickscore / hps / hpsv3 / clap / dover / audiobox / custom_api / openai_api / NotImplementedError
   → sample.reward = score
 
 # after the rollout, in the RolloutManager Ray actor:

@@ -46,6 +46,10 @@ async def async_rm(args, sample: Sample, **kwargs):
         from .dover import dover_rm
 
         return (await dover_rm(args, [sample]))[0]
+    elif rm_type == "audiobox":
+        from .audiobox import audiobox_rm
+
+        return (await audiobox_rm(args, [sample]))[0]
     else:
         raise NotImplementedError(f"Rule-based RM for {rm_type!r} is not implemented.")
 
@@ -73,6 +77,10 @@ def create_colocated_reward_pools(args, placement_group, slots) -> list:
         from .dover import AsyncDOVERPool
 
         pools.append(AsyncDOVERPool(args, placement_group=placement_group, slots=slots))
+    if args.audiobox_reward_colocate:
+        from .audiobox import AsyncAudioboxPool
+
+        pools.append(AsyncAudioboxPool(args, placement_group=placement_group, slots=slots))
     return pools
 
 
@@ -109,6 +117,10 @@ async def batched_async_rm(
             from .dover import dover_rm
 
             return await dover_rm(args, samples)
+        if all(rm_type == "audiobox" for rm_type in rm_types):
+            from .audiobox import audiobox_rm
+
+            return await audiobox_rm(args, samples)
         if all(rm_type == "ocr" for rm_type in rm_types):
             from .ocr import ocr_rm
 
