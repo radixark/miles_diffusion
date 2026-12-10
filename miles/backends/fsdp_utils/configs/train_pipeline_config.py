@@ -128,9 +128,10 @@ class TrainPipelineConfig(abc.ABC):
         """Adjust the ``POST /rollout/generate`` body for this family; default adjusts nothing.
 
         Both dicts are mutated in place: ``sampling_params`` is the request body the
-        generic builder has already filled in, ``extra_sampling_params`` the
-        family-specific passthrough. Families whose sgl-d request schema rejects some
-        of the generic fields drop them here.
+        generic builder has already filled in, ``extra_sampling_params`` the fields only
+        this family's sgl-d ``SamplingParams`` defines. A field the sgl-d request names
+        goes in ``sampling_params``, never in both. Families whose sgl-d sampling params
+        reject some of the generic fields drop them here.
         """
 
     @classmethod
