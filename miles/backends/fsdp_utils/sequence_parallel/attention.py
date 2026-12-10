@@ -134,7 +134,9 @@ def ulysses_output_all_to_all(x, group):
     return x.permute(2, 1, 0, 3, 4).contiguous().reshape(b, s_local, h_global, d)
 
 
-# --fsdp-attention-backend values ring attention honors: aten ops returning LSE with a real backward.
+# --ring-algorithm: how a ring stage's members attend over each other's keys and values, one choice for the run.
+RING_ALGORITHMS = ("rotate", "gather")
+# --fsdp-attention-backend values a rotating ring stage honors: aten ops returning LSE with a real backward.
 RING_KERNELS = {None: "flash", "_native_flash": "flash", "_native_cudnn": "cudnn"}
 
 
@@ -250,17 +252,17 @@ def usp_attention(
     ring_group=None,
     local_attention_fn=None,
     ring_backend=None,
-    gather_key_value=False,
+    ring_algorithm="rotate",
 ):
     """USP self-attention on [B, S_local, H, D] tensors; returns the same layout.
 
-    Ulysses all-to-all temporarily gathers the sequence (sharding heads), ring
-    attention covers the remaining split. Without a ring stage, and in a ring
-    stage that gathers keys and values (``gather_key_value``, or ring members of
-    unequal lengths), the attention is one call to ``local_attention_fn``, the
-    model's configured attention backend; the fallback is plain SDPA. A rotating
-    ring stage uses the kernel ``ring_backend`` picks per ``RING_KERNELS``, so a
-    caller with a ring group passes both.
+    Ulysses all-to-all temporarily gathers the sequence (sharding heads), the ring
+    stage covers the remaining split with the run's ``ring_algorithm``. Without a
+    ring stage, and in one that gathers keys and values, the attention is one call
+    to ``local_attention_fn``, the model's configured attention backend; the
+    fallback is plain SDPA. A rotating ring stage needs members of equal length and
+    uses the kernel ``ring_backend`` picks per ``RING_KERNELS``, so a caller with a
+    ring group passes both.
     """
     if ulysses_group is not None:
         local_length = query.shape[1]
@@ -275,9 +277,14 @@ def usp_attention(
             query, key, value = (x.index_select(1, real_rows) for x in (query, key, value))
 
     ring_lengths = None if ring_group is None else _gather_member_lengths(query, ring_group, 1)
-    if ring_group is not None and (gather_key_value or len(set(ring_lengths)) > 1):
+    if ring_group is not None and ring_algorithm == "gather":
         out = _gathered_key_value_attention(query, key, value, ring_group, ring_lengths, local_attention_fn)
     elif ring_group is not None:
+        if len(set(ring_lengths)) > 1:
+            raise ValueError(
+                f"a rotating ring stage needs members of equal length, got {ring_lengths}; "
+                "--ring-algorithm gather attends any lengths"
+            )
         if ring_backend not in RING_KERNELS:
             raise ValueError(f"ring attention has no kernel for attention backend {ring_backend!r}")
         scale = query.shape[-1] ** -0.5

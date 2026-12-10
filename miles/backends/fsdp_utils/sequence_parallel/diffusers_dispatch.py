@@ -19,6 +19,7 @@ class _USPDispatchConfig:
     def __init__(self, parallel_state):
         self.ulysses_group = parallel_state.ulysses_group
         self.ring_group = parallel_state.ring_group
+        self.ring_algorithm = parallel_state.ring_algorithm
 
 
 def _wrap_dispatch(module):
@@ -70,6 +71,7 @@ def _wrap_dispatch(module):
             parallel_config.ring_group,
             local_attention_fn=local_attention_fn,
             ring_backend=arguments.get("backend"),
+            ring_algorithm=parallel_config.ring_algorithm,
         )
 
     dispatch._miles_usp_wrapped = True

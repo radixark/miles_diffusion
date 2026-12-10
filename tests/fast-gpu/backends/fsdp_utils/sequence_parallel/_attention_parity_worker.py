@@ -28,10 +28,10 @@ DTYPE = torch.bfloat16
 # quantization step for this input band; the bounds leave only a small margin.
 # Pure Ulysses is a lossless permutation around per-head attention, so both its
 # forward and dQ/dK/dV are required to remain bitwise identical.
-# Gathered keys and values (asked for, or forced by ring members of unequal
-# lengths) run one kernel call per member over the whole sequence: the forward
-# and dQ are bitwise identical too, and dK/dV keep the bound, being sums of the
-# members' contributions in the production dtype.
+# Gathered keys and values (--ring-algorithm gather) run one kernel call per
+# member over the whole sequence: the forward and dQ are bitwise identical too,
+# and dK/dV keep the bound, being sums of the members' contributions in the
+# production dtype.
 TOLERANCES = {
     2: {"forward": (8e-3, 1e-3), "backward": (8e-3, 2.5e-4)},
     1: {"forward": (8e-3, 1e-3), "backward": (8e-3, 2.5e-4)},
@@ -83,7 +83,7 @@ def _run_reference(query, key, value, grad_output):
     return output.detach(), (query.grad.detach(), key.grad.detach(), value.grad.detach())
 
 
-def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_backend, gather_key_value):
+def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_backend, ring_algorithm):
     query, key, value = (_local_shard(x).detach().clone().requires_grad_(True) for x in (query, key, value))
     local_grad_output = _local_shard(grad_output)
 
@@ -95,7 +95,7 @@ def _run_usp(query, key, value, grad_output, ulysses_group, ring_group, ring_bac
         ring_group=ring_group,
         local_attention_fn=_sdpa,
         ring_backend=ring_backend,
-        gather_key_value=gather_key_value,
+        ring_algorithm=ring_algorithm,
     )
     output.backward(local_grad_output)
     return output.detach(), (query.grad.detach(), key.grad.detach(), value.grad.detach())
@@ -141,7 +141,7 @@ def _assert_close(name, actual, expected, *, rtol, atol):
 
 
 def _fail_on_gathering(*_):
-    raise AssertionError("an evenly divided ring stage gathered its keys and values")
+    raise AssertionError("a rotating ring stage gathered its keys and values")
 
 
 def _enable_deterministic_mode():
@@ -158,11 +158,11 @@ def main():
     parser.add_argument("--deterministic", action="store_true")
     # A length the four ranks cannot split evenly: the first shards hold one more row.
     parser.add_argument("--sequence-length", type=int, default=SHAPE[1])
-    parser.add_argument("--gather-key-value", action="store_true")
+    parser.add_argument("--ring-algorithm", choices=attention.RING_ALGORITHMS, default="rotate")
     args = parser.parse_args()
-    gathered = args.ulysses_degree < SP_SIZE and (args.gather_key_value or args.sequence_length % SP_SIZE != 0)
+    ring_stage = args.ulysses_degree < SP_SIZE
+    gathered = ring_stage and args.ring_algorithm == "gather"
     if not gathered:
-        # an even split keeps the rotating ring stage it had
         attention._gathered_key_value_attention = _fail_on_gathering
 
     if args.deterministic:
@@ -179,9 +179,23 @@ def main():
 
     ulysses_group, ring_group = _create_usp_groups(args.ulysses_degree)
     full_inputs = _make_full_inputs(device, args.sequence_length)
-    usp_args = (ulysses_group, ring_group, args.ring_backend, args.gather_key_value)
+    usp_args = (ulysses_group, ring_group, args.ring_backend, args.ring_algorithm)
     kernel_tag = "" if args.ring_backend is None else "-cudnn"
     topology = f"sp4-u{args.ulysses_degree}r{SP_SIZE // args.ulysses_degree}{kernel_tag}"
+
+    if ring_stage and not gathered and args.sequence_length % SP_SIZE:
+        # the run chose to rotate, so members of unequal length are refused, on every rank
+        try:
+            _run_usp(*full_inputs, *usp_args)
+        except ValueError as error:
+            assert "--ring-algorithm gather" in str(error), error
+        else:
+            raise AssertionError("a rotating ring stage attended members of unequal length")
+        dist.barrier()
+        if dist.get_rank() == 0:
+            print(f"{topology} refuses unequal lengths: PASS", flush=True)
+        dist.destroy_process_group()
+        return
 
     if args.deterministic:
         output_1, grads_1 = _run_usp(*full_inputs, *usp_args)
