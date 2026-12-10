@@ -48,7 +48,5 @@ def sequence_parallel_plan(model: torch.nn.Module) -> SequenceParallelPlan:
 
 
 def install_sequence_parallel_attention(model: torch.nn.Module, parallel_state) -> None:
-    if parallel_state.ring_group is not None and parallel_state.ring_algorithm != "gather":
-        raise ValueError("H3 attends a ring stage over gathered keys and values: pass --ring-algorithm gather")
     for block in model.transformer_blocks:
         block.attn.sequence_parallel_groups = (parallel_state.ulysses_group, parallel_state.ring_group)

@@ -114,7 +114,6 @@ def main():
         ulysses_degree=args.ulysses_degree,
         ulysses_group=ulysses_group,
         ring_group=ring_group,
-        ring_algorithm="gather",
     )
 
     whole = _model(dtype, device)
