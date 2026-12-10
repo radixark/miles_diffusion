@@ -18,7 +18,7 @@ from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
 from miles.backends.fsdp_utils.parallel import build_sp_groups
 from miles.backends.fsdp_utils.sequence_parallel.plan import apply_sequence_parallel
 
-# 8 heads, so every Ulysses degree up to 8 divides them; the release has 56.
+# 8 heads, which the Ulysses degrees 1, 2, 4 and 8 divide; the release has 56.
 TINY = dict(
     num_attention_heads=8,
     attention_head_dim=16,
