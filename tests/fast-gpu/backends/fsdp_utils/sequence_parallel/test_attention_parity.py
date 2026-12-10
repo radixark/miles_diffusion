@@ -57,11 +57,11 @@ def test_usp_forward_backward_matches_full_sequence_sdpa(ulysses_degree, ring_ba
     ("ulysses_degree", "extra"),
     [
         (4, ["--sequence-length", "131"]),
-        (2, ["--sequence-length", "131"]),
-        (1, ["--sequence-length", "131"]),
         # only a ring stage has keys and values to gather
-        (2, ["--gather-key-value"]),
-        (1, ["--gather-key-value"]),
+        (2, ["--sequence-length", "131", "--ring-algorithm", "gather"]),
+        (1, ["--sequence-length", "131", "--ring-algorithm", "gather"]),
+        (2, ["--ring-algorithm", "gather"]),
+        (1, ["--ring-algorithm", "gather"]),
     ],
     ids=[
         "length-131-sp4-u4r1",
@@ -72,8 +72,13 @@ def test_usp_forward_backward_matches_full_sequence_sdpa(ulysses_degree, ring_ba
     ],
 )
 def test_usp_matches_full_sequence_sdpa_on_uneven_shards_and_gathered_keys(ulysses_degree, extra):
-    """131 rows over four ranks are shards of 33, 33, 33 and 32; the ring stage then gathers keys and values."""
+    """131 rows over four ranks are shards of 33, 33, 33 and 32; only a ring stage that gathers attends them."""
     _run_worker(ulysses_degree, extra=extra)
+
+
+def test_a_rotating_ring_stage_refuses_members_of_unequal_length():
+    """The run's ring algorithm holds for every call: a length that does not divide is an error, not a switch."""
+    _run_worker(2, extra=["--sequence-length", "131"])
 
 
 @pytest.mark.parametrize(
@@ -81,7 +86,9 @@ def test_usp_matches_full_sequence_sdpa_on_uneven_shards_and_gathered_keys(ulyss
     [4, 2, 1],
     ids=["sp4-u4r1", "sp4-u2r2", "sp4-u1r4"],
 )
-@pytest.mark.parametrize("extra", [[], ["--sequence-length", "131"]], ids=["length-128", "length-131"])
+@pytest.mark.parametrize(
+    "extra", [[], ["--sequence-length", "131", "--ring-algorithm", "gather"]], ids=["length-128", "length-131"]
+)
 def test_usp_forward_backward_is_bitwise_repeatable_in_deterministic_mode(ulysses_degree, extra):
     _run_worker(ulysses_degree, deterministic=True, extra=extra)
 

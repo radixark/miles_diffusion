@@ -79,6 +79,7 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
         ring_degree=ring_degree,
         ulysses_group=ulysses_group,
         ring_group=ring_group,
+        ring_algorithm=args.ring_algorithm,
         dp_sp_rank=meshes["world"].get_local_rank(),
         dp_sp_size=meshes["world"].size(),
         dp_sp_group_gloo=get_gloo_group(),
