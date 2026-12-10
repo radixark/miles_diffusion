@@ -112,7 +112,7 @@ class Attention(nn.Module):
                 value,
                 *self.sequence_parallel_groups,
                 local_attention_fn=self.attend,
-                gather_key_value=True,
+                ring_algorithm="gather",
             )
         return self.to_out[0](out.flatten(2, 3).type_as(query))
 

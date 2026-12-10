@@ -225,7 +225,7 @@ def test_sequence_parallel_attention_runs_the_selected_kernel(monkeypatch):
     under SP without a word."""
     received = []
 
-    def usp_attention(query, key, value, ulysses_group, ring_group, local_attention_fn, gather_key_value):
+    def usp_attention(query, key, value, ulysses_group, ring_group, local_attention_fn, ring_algorithm):
         received.append(local_attention_fn)
         return local_attention_fn(query, key, value)
 
