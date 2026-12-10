@@ -16,7 +16,8 @@ FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree, released at step 10
     score_timestep_shift 2.4 on its own clock, documented as FastGen's shift 5 (12 / 5 = 2.4);
   * one rollout = 5 critic steps of 64 samples + 1 student step on the last 64 (FastH3's
     generator_update_interval 5 at global batch 64), so 1000 FastH3 steps = 200 rollouts.
-Deviations: 768p 16:9 only (FastH3 mixes shapes). Both streams are distilled: the critic and the
+Deviations: 768p 16:9, 5 s only unless --resolution-buckets / --num-frames-buckets draw each sample's canvas
+and length, crossed or, with --pair-buckets, paired (FastH3 mixes shapes). Both streams are distilled: the critic and the
 teacher score the audio on its own grid, shift 1.25, which pairs the two clocks as the rollout does
 (12 : 3 = 5 : 1.25), and the two streams' losses add with equal weight. The audio side has no
 reference recipe to follow and is not validated -- listen to the media.
@@ -110,10 +111,49 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora: bool = False
     # 5 s at H3's 24 fps
     num_frames: int = 120
+    # H3 canvases to draw one per sample, height first, e.g. "768x1344,1344x768,768x768" for 16:9, 9:16 and 1:1 at
+    # the verified short edge 768; empty renders every sample at 16:9. Eval stays at the recipe's 16:9 canvas.
+    resolution_buckets: str = ""
+    # Frame counts at 24 fps to draw one per sample, e.g. "96,120,192" for 4, 5 and 8 s; empty renders every sample
+    # at --num-frames, as eval does. With --resolution-buckets too, every canvas meets every length
+    # (weighted_product). A sample's tokens grow with its length.
+    num_frames_buckets: str = ""
+    # Pair the i-th canvas of --resolution-buckets with the i-th length of --num-frames-buckets instead
+    # (weighted_paired), e.g. to keep a long video on a small canvas.
+    pair_buckets: bool = False
+    # Take every bucket once per cycle of prompt groups, in a shuffled order, instead of drawing them at random
+    # (balanced_*).
+    balanced_buckets: bool = False
     data_dir: str = "/root/datasets"
     # "teacher" or "fasth3": render the eval prompts with that model instead of training.
     reference: str = ""
     extra_args: str = ""
+
+
+def _shape_args(args: ScriptArgs) -> str:
+    """The shape strategy that picks from the buckets given: a canvas, a length, or both."""
+    if args.pair_buckets and not (args.resolution_buckets and args.num_frames_buckets):
+        raise ValueError("--pair-buckets pairs --resolution-buckets with --num-frames-buckets; give both")
+    if args.balanced_buckets and not (args.resolution_buckets or args.num_frames_buckets):
+        raise ValueError(
+            "--balanced-buckets takes every bucket of --resolution-buckets / --num-frames-buckets once per cycle; "
+            "give at least one"
+        )
+    if args.resolution_buckets and args.num_frames_buckets:
+        picks = "paired" if args.pair_buckets else "product"
+    elif args.resolution_buckets:
+        picks = "resolution"
+    elif args.num_frames_buckets:
+        picks = "num_frames"
+    else:
+        return ""
+    strategy = f"{'balanced' if args.balanced_buckets else 'weighted'}_{picks}"
+    bucket_args = "".join(
+        f"--diffusion-{flag}-buckets {value} "
+        for flag, value in (("resolution", args.resolution_buckets), ("num-frames", args.num_frames_buckets))
+        if value
+    )
+    return f"--diffusion-shape-strategy-path miles.rollout.shape_strategy_hub.{strategy} {bucket_args}"
 
 
 def _sha256(path: Path) -> str:
@@ -232,6 +272,11 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     )
 
     if args.reference:
+        if args.resolution_buckets or args.num_frames_buckets or args.pair_buckets or args.balanced_buckets:
+            raise ValueError(
+                "--reference renders the eval prompts, which stay at the recipe's 16:9 canvas and --num-frames; drop "
+                "--resolution-buckets / --num-frames-buckets / --pair-buckets / --balanced-buckets"
+            )
         if args.reference == "teacher":
             checkpoint, eval_steps = MODEL, 50
         elif args.reference == "fasth3":
@@ -264,9 +309,11 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             )
         else:
             params_args = "--lr 2e-6 --critic-lr 2e-6 --fsdp-master-dtype fp32 --fsdp-reduce-dtype fp32 "
+        shape_args = _shape_args(args)
         mode_args = (
             f"--hf-checkpoint {MODEL} "
             f"{save_args}"
+            f"{shape_args}"
             f"--num-rollout {args.num_rollout} "
             f"{f'--eval-interval {args.eval_interval} ' if args.eval_interval > 0 else ''}"
             "--loss-type dmd2 "

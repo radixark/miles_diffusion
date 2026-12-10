@@ -14,7 +14,12 @@ import torch
 
 from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
-from miles.backends.fsdp_utils.metrics import STEP_SCHEMA, record_rollout_train_abs_diff, step_metric_key
+from miles.backends.fsdp_utils.metrics import (
+    STEP_SCHEMA,
+    record_rollout_train_abs_diff,
+    shape_metric_keys,
+    step_metric_key,
+)
 from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import stack_train_pair_field
 
@@ -359,7 +364,14 @@ def dmd2_loss_formula(
         )
     with torch.no_grad():
         metrics.emit_mean("loss", total=loss_sum, count=len(batch))
-    _record_rollout_parity(metrics, batch, x0_by_stream, rollout_x0_by_stream)
+    _record_rollout_parity(
+        metrics,
+        batch,
+        x0_by_stream,
+        rollout_x0_by_stream,
+        resolutions=ctx.args.diffusion_resolution_bucket_list,
+        num_frames=ctx.args.diffusion_num_frames_bucket_list,
+    )
     return loss_sum
 
 
@@ -409,9 +421,13 @@ def _record_rollout_parity(
     batch: list[dict],
     x0_by_stream: dict[str, torch.Tensor],
     rollout_x0_by_stream: dict[str, torch.Tensor],
+    resolutions: tuple[tuple[int, int], ...],
+    num_frames: tuple[int, ...],
 ) -> None:
     """The trainer's replay of the rollout step against the rollout's x0, for every stream the forward predicts,
-    distilled or not; several streams also log each one's own ``x0_mean_abs_diff_<stream>``."""
+    distilled or not; several streams also log each one's own ``x0_mean_abs_diff_<stream>``, and a pair rendered at
+    one of ``resolutions`` / ``num_frames`` (the declared buckets) also feeds ``x0_mean_abs_diff_res_<HxW>`` /
+    ``x0_mean_abs_diff_frames_<F>``."""
     # Both keys weight a stream by its share of the elements; a lone stream's share is exactly 1.
     num_elements = sum(x0[0].numel() for x0 in x0_by_stream.values())
     per_pair_diff = 0.0
@@ -424,3 +440,5 @@ def _record_rollout_parity(
         per_pair_diff = per_pair_diff + (x0[0].numel() / num_elements) * stream_diff
     for index, pair in enumerate(batch):
         metrics.emit_mean(step_metric_key("x0_mean_abs_diff", pair["step_index"]), total=per_pair_diff[index], count=1)
+        for key in shape_metric_keys("x0_mean_abs_diff", pair, resolutions=resolutions, num_frames=num_frames):
+            metrics.emit_mean(key, total=per_pair_diff[index], count=1)

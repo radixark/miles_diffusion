@@ -54,6 +54,7 @@ def transition():
         diffusion_log_prob_weight=None,
         diffusion_score_centering=True,
         diffusion_resolution_bucket_list=(),
+        diffusion_num_frames_bucket_list=(),
     )
     ctx = SimpleNamespace(
         args=args, sde_backends={STREAM: backend}, models={"dit": object()}, device=torch.device("cpu")

@@ -115,6 +115,7 @@ def rollout():
         diffusion_log_prob_weight=None,
         diffusion_score_centering=False,
         diffusion_resolution_bucket_list=(),
+        diffusion_num_frames_bucket_list=(),
     )
     ctx = SimpleNamespace(
         args=args,
@@ -194,6 +195,7 @@ def _prepare_ctx():
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,
         diffusion_resolution_bucket_list=(),
+        diffusion_num_frames_bucket_list=(),
     )
     return SimpleNamespace(
         args=args, device=torch.device("cpu"), train_pipeline_config=config, models={"dit": object()}

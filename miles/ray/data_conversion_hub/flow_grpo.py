@@ -4,12 +4,12 @@ from typing import Any
 
 import torch
 
-from miles.ray.data_conversion_hub import labels_rollout_resolution
+from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
 from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
 from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
-@labels_rollout_resolution
+@labels_rollout_shape
 def expand_samples_to_train_pairs(
     args,
     samples: list[Sample],
@@ -93,16 +93,8 @@ def _build_per_sample_features(
         "prompt": sample.prompt,
         "raw_reward": float(raw_reward),
     }
-    resolution = _sample_resolution(sample)
-    if resolution is not None:
-        features["resolution"] = resolution
+    features.update(rollout_shape_labels(sample))
     return features
-
-
-def _sample_resolution(sample: Sample) -> tuple[int, int] | None:
-    if sample.height is None or sample.width is None:
-        return None
-    return (sample.height, sample.width)
 
 
 def _build_per_timestep_features(
@@ -150,7 +142,7 @@ def _build_per_timestep_features(
         "sigma_max": sigmas[1].expand(len(idx)),
         "log_prob_old": rollout_log_probs[idx],
     }
-    if _sample_resolution(sample) is not None:
+    if rollout_shape_labels(sample):
         # Recompute reassigns log_prob_old, so this alias keeps the original rollout value.
         features["log_prob_rollout"] = features["log_prob_old"]
     return features, idx

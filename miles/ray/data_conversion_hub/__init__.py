@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-_LABELS_RESOLUTION = "_labels_rollout_resolution"
+_LABELS_SHAPE = "_labels_rollout_shape"
 
 
 class Conversion(NamedTuple):
@@ -28,12 +28,31 @@ def resolve_conversion(args: Any) -> Conversion:
     return Conversion("pairs", "the Flow-GRPO conversion", expand_samples_to_train_pairs)
 
 
-def labels_rollout_resolution(convert: Callable[..., Any]) -> Callable[..., Any]:
-    """Mark a converter that writes ``resolution`` and per-stream ``log_prob_rollout`` on labeled pairs."""
-    setattr(convert, _LABELS_RESOLUTION, True)
+def rollout_resolution(sample: Any) -> tuple[int, int] | None:
+    """The (height, width) a shape strategy drew for ``sample``'s group, or None when none drew."""
+    if sample.height is None or sample.width is None:
+        return None
+    return (sample.height, sample.width)
+
+
+def rollout_shape_labels(sample: Any) -> dict[str, Any]:
+    """What a drawn sample's train pairs carry: ``resolution`` and ``num_frames``, each only when one was drawn."""
+    labels: dict[str, Any] = {}
+    resolution = rollout_resolution(sample)
+    if resolution is not None:
+        labels["resolution"] = resolution
+    if sample.num_frames is not None:
+        labels["num_frames"] = sample.num_frames
+    return labels
+
+
+def labels_rollout_shape(convert: Callable[..., Any]) -> Callable[..., Any]:
+    """Mark a converter that writes rollout_shape_labels on labeled pairs; Flow-GRPO's also writes
+    ``log_prob_rollout``."""
+    setattr(convert, _LABELS_SHAPE, True)
     return convert
 
 
-def conversion_labels_rollout_resolution(convert: Callable[..., Any]) -> bool:
-    """Whether ``convert`` declared itself with :func:`labels_rollout_resolution`."""
-    return bool(getattr(convert, _LABELS_RESOLUTION, False))
+def conversion_labels_rollout_shape(convert: Callable[..., Any]) -> bool:
+    """Whether ``convert`` declared itself with :func:`labels_rollout_shape`."""
+    return bool(getattr(convert, _LABELS_SHAPE, False))

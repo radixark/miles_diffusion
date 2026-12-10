@@ -542,21 +542,23 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "miles.rollout.step_strategy_hub read --diffusion-num-sde-steps.",
             )
             parser.add_argument(
-                "--diffusion-resolution-strategy-path",
+                "--diffusion-shape-strategy-path",
                 type=str,
                 default=None,
-                help="Dotted path to `fn(args, sample, seed) -> (height, width)`, called once per "
-                "prompt group so every request of that group renders at one resolution. Unset, the "
-                "run stays at --diffusion-height / --diffusion-width. The built-ins live in "
-                "miles.rollout.resolution_strategy_hub; eval keeps the fixed resolution.",
+                help="Dotted path to `fn(args, sample, seed) -> (height, width)`, or `(height, width, num_frames)` "
+                "to set a video's length too, called once per prompt group so every request of that group renders "
+                "at one shape. Unset, the run stays at --diffusion-height / --diffusion-width and "
+                "--diffusion-output-num-frames. The built-ins live in miles.rollout.shape_strategy_hub; eval "
+                "keeps the fixed shape.",
             )
             parser.add_argument(
                 "--diffusion-resolution-buckets",
                 type=str,
                 default=None,
-                help="Candidate resolutions for miles.rollout.resolution_strategy_hub.weighted_buckets, "
+                help="Candidate resolutions for the shape strategies that pick a canvas, "
                 "'HxW[,HxW...]' with height first, e.g. '512x512,672x384,384x672'. Each side must be a "
-                "positive multiple of the model family's resolution_granularity (e.g. 16 for qwen_image).",
+                "positive multiple of the model family's resolution_granularity (16 for qwen_image, 32 for h3); "
+                "an h3 canvas must also be one its aspect-ratio presets render (see docs/models/h3/h3.md).",
             )
             parser.add_argument(
                 "--diffusion-resolution-weights",
@@ -564,6 +566,21 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help="Optional draw weights for --diffusion-resolution-buckets, e.g. '2,1,1'; "
                 "one per bucket, normalized to probabilities. Unset draws uniformly.",
+            )
+            parser.add_argument(
+                "--diffusion-num-frames-buckets",
+                type=str,
+                default=None,
+                help="Candidate video frame counts, e.g. '96,120,192', for the shape strategies that pick a "
+                "length (the num_frames, product and paired ones in miles.rollout.shape_strategy_hub). The "
+                "model family checks each (h3: 4 to 15 s at 24 fps).",
+            )
+            parser.add_argument(
+                "--diffusion-num-frames-weights",
+                type=str,
+                default=None,
+                help="Optional draw weights for --diffusion-num-frames-buckets, e.g. '2,1,1'; one per bucket, "
+                "normalized to probabilities. Unset draws uniformly.",
             )
             parser.add_argument(
                 "--diffusion-log-prob-no-const",
@@ -2411,10 +2428,13 @@ def validate_dmd2_args(args) -> None:
 
 
 def _known_pairs_per_sample(args, conversion_fn) -> int | None:
+    from miles.ray.data_conversion_hub import dmd2
     from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
     from miles.rollout.step_strategy_hub import epoch_global_random_choice, sde_window
     from miles.utils.misc import load_function
 
+    if conversion_fn is dmd2.expand_samples_to_train_pairs:
+        return 1
     if conversion_fn is not expand_samples_to_train_pairs or not args.diffusion_step_strategy_path:
         return None
     step_fn = load_function(args.diffusion_step_strategy_path)
@@ -2428,7 +2448,7 @@ def _known_pairs_per_sample(args, conversion_fn) -> int | None:
     return None
 
 
-def _validate_mixed_resolution_microbatch(args, conversion_fn) -> None:
+def _validate_mixed_shape_microbatch(args, conversion_fn) -> None:
     if args.rollout_batch_size <= 1:
         return
     dp_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.sequence_parallel_size
@@ -2446,8 +2466,9 @@ def _validate_mixed_resolution_microbatch(args, conversion_fn) -> None:
         eff_sample = min(args.micro_batch_size_sample, samples_per_step)
         if aligned_samples % eff_sample != 0:
             raise ValueError(
-                f"mixed-resolution training requires --micro-batch-size-sample ({args.micro_batch_size_sample}) "
-                f"to divide the {aligned_samples} samples per prompt group on each DP rank"
+                f"--diffusion-shape-strategy-path needs --micro-batch-size-sample ({args.micro_batch_size_sample}) "
+                f"to divide the {aligned_samples} samples per prompt group on each DP rank, so that no micro-batch "
+                "mixes shapes"
             )
         return
 
@@ -2462,56 +2483,199 @@ def _validate_mixed_resolution_microbatch(args, conversion_fn) -> None:
     aligned_pairs = math.gcd(group_pairs, pairs_per_rank, pairs_per_step)
     if aligned_pairs % args.micro_batch_size != 0:
         raise ValueError(
-            f"mixed-resolution training requires --micro-batch-size ({args.micro_batch_size}) "
-            f"to divide the {aligned_pairs} train pairs per prompt group on each DP rank"
+            f"--diffusion-shape-strategy-path needs --micro-batch-size ({args.micro_batch_size}) "
+            f"to divide the {aligned_pairs} train pairs per prompt group on each DP rank, so that no micro-batch "
+            "mixes shapes"
         )
 
 
-def validate_resolution_strategy(args, cfg_cls) -> None:
-    """Validate mixed-resolution args and derive ``diffusion_resolution_bucket_list`` / ``_weights``."""
+def validate_shape_strategy(args, cfg_cls) -> None:
+    """Validate mixed-shape args and derive ``diffusion_resolution_bucket_list`` / ``_weights`` and
+    ``diffusion_num_frames_bucket_list`` / ``_weights``."""
     args.diffusion_resolution_bucket_list = ()
     args.diffusion_resolution_bucket_weights = None
-    if args.diffusion_resolution_strategy_path is None:
+    args.diffusion_num_frames_bucket_list = ()
+    args.diffusion_num_frames_bucket_weights = None
+    if args.diffusion_shape_strategy_path is None:
+        # Only a strategy reads the buckets: without one they would be dropped without a word.
+        canvas_flags = [
+            flag
+            for flag, value in (
+                ("--diffusion-resolution-buckets", args.diffusion_resolution_buckets),
+                ("--diffusion-resolution-weights", args.diffusion_resolution_weights),
+            )
+            if value is not None
+        ]
+        length_flags = [
+            flag
+            for flag, value in (
+                ("--diffusion-num-frames-buckets", args.diffusion_num_frames_buckets),
+                ("--diffusion-num-frames-weights", args.diffusion_num_frames_weights),
+            )
+            if value is not None
+        ]
+        if canvas_flags or length_flags:
+            picks = "product" if canvas_flags and length_flags else "resolution" if canvas_flags else "num_frames"
+            flags = canvas_flags + length_flags
+            raise ValueError(
+                f"{' / '.join(flags)} {'is' if len(flags) == 1 else 'are'} read by a shape strategy: add "
+                f"--diffusion-shape-strategy-path, e.g. miles.rollout.shape_strategy_hub.weighted_{picks}"
+            )
         return
 
-    from miles.ray.data_conversion_hub import conversion_labels_rollout_resolution, resolve_conversion
-    from miles.rollout.resolution_strategy_hub import (
+    from miles.ray.data_conversion_hub import conversion_labels_rollout_shape, resolve_conversion
+    from miles.rollout.shape_strategy_hub import (
+        parse_num_frames_buckets,
+        parse_num_frames_weights,
         parse_resolution_buckets,
         parse_resolution_weights,
-        weighted_buckets,
     )
     from miles.utils.misc import load_function
 
-    if not cfg_cls.supports_mixed_resolution:
+    # Each axis needs its own capability; a family with lengths alone keeps the run's canvas (apply_shape_strategy).
+    if not (cfg_cls.supports_mixed_resolution or cfg_cls.supports_mixed_num_frames):
         raise ValueError(
-            f"{cfg_cls.__name__} trains at one resolution (supports_mixed_resolution=False); "
-            "drop --diffusion-resolution-strategy-path and set --diffusion-height / --diffusion-width."
+            f"{cfg_cls.__name__} trains at one shape (supports_mixed_resolution=False, "
+            "supports_mixed_num_frames=False); drop --diffusion-shape-strategy-path and set --diffusion-height / "
+            "--diffusion-width / --diffusion-output-num-frames."
         )
     granularity = cfg_cls.resolution_granularity
-    if granularity is None or granularity <= 0:
+    if cfg_cls.supports_mixed_resolution and (granularity is None or granularity <= 0):
         raise ValueError(
             f"{cfg_cls.__name__} sets supports_mixed_resolution=True without a positive resolution_granularity"
         )
 
     conversion = resolve_conversion(args)
-    if not conversion_labels_rollout_resolution(conversion.fn):
+    if not conversion_labels_rollout_shape(conversion.fn):
         raise ValueError(
-            f"--diffusion-resolution-strategy-path has no effect through {conversion.where}: it does not "
-            "label train pairs with the resolution their sample was rendered at. Declare labelling with "
-            "@miles.ray.data_conversion_hub.labels_rollout_resolution."
+            f"--diffusion-shape-strategy-path has no effect through {conversion.where}: it does not "
+            "label train pairs with the shape (resolution and frame count) their sample was drawn at. Declare "
+            "labelling with @miles.ray.data_conversion_hub.labels_rollout_shape."
         )
 
-    _validate_mixed_resolution_microbatch(args, conversion.fn)
+    _validate_mixed_shape_microbatch(args, conversion.fn)
 
     if args.diffusion_resolution_buckets is not None:
+        if not cfg_cls.supports_mixed_resolution:
+            raise ValueError(
+                f"{cfg_cls.__name__} trains at one resolution (supports_mixed_resolution=False); "
+                "drop --diffusion-resolution-buckets and set --diffusion-height / --diffusion-width."
+            )
         buckets = parse_resolution_buckets(args.diffusion_resolution_buckets, granularity=granularity)
+        # The family decides which canvases its engine renders as asked (H3: by aspect ratio and short edge).
+        for height, width in buckets:
+            cfg_cls.check_rollout_resolution(height, width, source=f"--diffusion-resolution-buckets {height}x{width}")
         weights = parse_resolution_weights(args.diffusion_resolution_weights, len(buckets))
         args.diffusion_resolution_bucket_list = tuple(buckets)
         args.diffusion_resolution_bucket_weights = None if weights is None else tuple(weights)
-    elif load_function(args.diffusion_resolution_strategy_path) is weighted_buckets:
-        raise ValueError("miles.rollout.resolution_strategy_hub.weighted_buckets needs --diffusion-resolution-buckets")
     elif args.diffusion_resolution_weights is not None:
         raise ValueError("--diffusion-resolution-weights weights --diffusion-resolution-buckets, which is unset")
+
+    if args.diffusion_num_frames_buckets is not None:
+        if not cfg_cls.supports_mixed_num_frames:
+            raise ValueError(
+                f"{cfg_cls.__name__} trains at one frame count (supports_mixed_num_frames=False); "
+                "drop --diffusion-num-frames-buckets and set --diffusion-output-num-frames."
+            )
+        frame_buckets = parse_num_frames_buckets(args.diffusion_num_frames_buckets)
+        for num_frames in frame_buckets:
+            cfg_cls.check_rollout_num_frames(num_frames, source="--diffusion-num-frames-buckets")
+        frame_weights = parse_num_frames_weights(args.diffusion_num_frames_weights, len(frame_buckets))
+        args.diffusion_num_frames_bucket_list = tuple(frame_buckets)
+        args.diffusion_num_frames_bucket_weights = None if frame_weights is None else tuple(frame_weights)
+    elif args.diffusion_num_frames_weights is not None:
+        raise ValueError("--diffusion-num-frames-weights weights --diffusion-num-frames-buckets, which is unset")
+
+    _validate_builtin_shape_strategy(args, load_function(args.diffusion_shape_strategy_path))
+
+
+def _validate_builtin_shape_strategy(args, strategy) -> None:
+    """A built-in strategy reads exactly the buckets it picks from; a custom one, or metadata_shape, may name any
+    buckets, which then only declare per-bucket metrics."""
+    from miles.rollout import shape_strategy_hub as hub
+
+    reads = {
+        hub.weighted_resolution: ("resolution",),
+        hub.balanced_resolution: ("resolution",),
+        hub.weighted_num_frames: ("num_frames",),
+        hub.balanced_num_frames: ("num_frames",),
+        hub.weighted_product: ("resolution", "num_frames"),
+        hub.balanced_product: ("resolution", "num_frames"),
+        hub.weighted_paired: ("resolution", "num_frames"),
+        hub.balanced_paired: ("resolution", "num_frames"),
+    }.get(strategy)
+    if reads is None:
+        return
+    name = f"miles.rollout.shape_strategy_hub.{strategy.__name__}"
+    for axis, flag, value in (
+        ("resolution", "--diffusion-resolution-buckets", args.diffusion_resolution_buckets),
+        ("num_frames", "--diffusion-num-frames-buckets", args.diffusion_num_frames_buckets),
+    ):
+        given = value is not None
+        if axis in reads and not given:
+            raise ValueError(f"{name} needs {flag}")
+        if axis not in reads and given:
+            raise ValueError(
+                f"{name} does not read {flag}; pick a canvas and a length with the product or paired strategies "
+                "of miles.rollout.shape_strategy_hub"
+            )
+    weights = [
+        flag
+        for flag, value in (
+            ("--diffusion-resolution-weights", args.diffusion_resolution_weights),
+            ("--diffusion-num-frames-weights", args.diffusion_num_frames_weights),
+        )
+        if value is not None
+    ]
+    if strategy.__name__.startswith("balanced_") and weights:
+        raise ValueError(
+            f"{name} takes every bucket once per cycle, so it reads no weights; drop {' and '.join(weights)}"
+        )
+    canvases = [f"{height}x{width}" for height, width in args.diffusion_resolution_bucket_list]
+    lengths = [str(num_frames) for num_frames in args.diffusion_num_frames_bucket_list]
+    if strategy in (hub.weighted_paired, hub.balanced_paired):
+        if len(canvases) != len(lengths):
+            raise ValueError(
+                f"{name} pairs the i-th canvas with the i-th length, but --diffusion-resolution-buckets has "
+                f"{len(canvases)} and --diffusion-num-frames-buckets {len(lengths)}"
+            )
+        if args.diffusion_num_frames_weights is not None:
+            raise ValueError(
+                f"{name} picks a pair by --diffusion-resolution-weights; drop --diffusion-num-frames-weights"
+            )
+        picks = [
+            (
+                "pair",
+                "--diffusion-resolution-buckets / --diffusion-num-frames-buckets",
+                "--diffusion-resolution-weights",
+                [f"{canvas} at {num_frames} frames" for canvas, num_frames in zip(canvases, lengths, strict=True)],
+            )
+        ]
+    else:
+        picks = [
+            ("bucket", flag, weights_flag, buckets)
+            for axis, flag, weights_flag, buckets in (
+                ("resolution", "--diffusion-resolution-buckets", "--diffusion-resolution-weights", canvases),
+                ("num_frames", "--diffusion-num-frames-buckets", "--diffusion-num-frames-weights", lengths),
+            )
+            if axis in reads
+        ]
+    # What a built-in picks must be listed once: a repeat would weight it out of sight (weighted_*) or take it more
+    # than once per cycle (balanced_*). A paired one picks (canvas, length) pairs, so a canvas or a length may come
+    # back in several pairs, e.g. one length for every canvas but a square one that runs longer.
+    for what, flag, weights_flag, buckets in picks:
+        repeated = next((bucket for index, bucket in enumerate(buckets) if bucket in buckets[:index]), None)
+        if repeated is None:
+            continue
+        if strategy.__name__.startswith("weighted_"):
+            how, fix = f"draws each {what} by {weights_flag}", "list it once and weight it there"
+        else:
+            twin = strategy.__name__.replace("balanced_", "weighted_", 1)
+            how, fix = (
+                f"takes each {what} once per cycle",
+                f"list it once, or weight it with {twin} and {weights_flag}",
+            )
+        raise ValueError(f"{name} {how}, but {repeated} comes more than once in {flag}; {fix}")
 
 
 def miles_validate_args(args):
@@ -2917,7 +3081,7 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
-    validate_resolution_strategy(args, cfg_cls)
+    validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:
         args.grpo_std_normalization = False

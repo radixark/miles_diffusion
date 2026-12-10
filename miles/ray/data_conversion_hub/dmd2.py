@@ -3,10 +3,12 @@
 from argparse import Namespace
 from typing import Any
 
+from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
 from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
 from miles.utils.types import DiTTrajectory, Sample
 
 
+@labels_rollout_shape
 def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
@@ -16,6 +18,7 @@ def expand_samples_to_train_pairs(
     """One pair per sample: per stream, the student's input ``x_i`` at the stop step ``i`` and its x0 prediction there.
 
     ``latent``, ``x0``, ``timestep`` and ``sigma`` are keyed by latent stream name, like a Flow-GRPO pair's fields.
+    A pair whose sample drew its shape also carries ``resolution`` / ``num_frames`` (rollout_shape_labels).
     """
     train_data: list[dict[str, Any]] = []
     for sample in samples:
@@ -41,6 +44,7 @@ def expand_samples_to_train_pairs(
         if len(set(stop_steps.values())) != 1:
             raise ValueError(f"sample {sample.index} stopped its streams at different steps: {stop_steps}")
         pair["step_index"] = step_index
+        pair.update(rollout_shape_labels(sample))
         train_data.append(pair)
     return {"train_data": train_data}
 

@@ -128,51 +128,94 @@ DiffusionNFT picks the timesteps it trains on with a separate hook,
 `--diffusion-nft-timestep-strategy-path`: `(args, num_steps, generator) -> list[int]`, built in
 `drop_random_steps` (default) and `drop_final_steps` in `miles/ray/data_conversion_hub/nft.py`.
 
-### `--diffusion-resolution-strategy-path`
+### `--diffusion-shape-strategy-path`
 
-Draw the output resolution of each prompt group during training. With no strategy
-set, training uses `--diffusion-height` and `--diffusion-width`. Built-in strategies
-live in `miles/rollout/resolution_strategy_hub.py`.
+Draw the output shape of each prompt group during training: its resolution and, for a
+video, its length. With no strategy set, training uses `--diffusion-height` /
+`--diffusion-width` and `--diffusion-output-num-frames`. Built-in strategies live in
+`miles/rollout/shape_strategy_hub.py`. The `weighted_*` ones draw from the buckets
+below at random by their weights; the `balanced_*` ones take every bucket once per cycle
+of prompt groups, in an order shuffled per cycle (seeded by `--rollout-seed`), so each is
+trained equally often without the order lining up with the train layout (no weights).
+
+| Strategy | Picks | Reads |
+|---|---|---|
+| `weighted_resolution` / `balanced_resolution` | a resolution; the length stays fixed | `--diffusion-resolution-buckets` |
+| `weighted_num_frames` / `balanced_num_frames` | a length; the resolution stays fixed | `--diffusion-num-frames-buckets` |
+| `weighted_product` / `balanced_product` | a resolution and a length: every resolution meets every length (`weighted_product` draws them independently) | both |
+| `weighted_paired` / `balanced_paired` | the i-th resolution with the i-th length (`weighted_paired` by `--diffusion-resolution-weights`) | both, of equal length; a resolution or a length may come back in several pairs |
+| `metadata_shape` | the `height` / `width` / `num_frames` a dataset row names in its `metadata`; a missing one keeps the run's | buckets, if given, only name per-bucket metrics |
 
 ```bash
---diffusion-resolution-strategy-path miles.rollout.resolution_strategy_hub.weighted_buckets \
+--diffusion-shape-strategy-path miles.rollout.shape_strategy_hub.weighted_resolution \
 --diffusion-resolution-buckets 512x512,672x384,384x672 \
 --diffusion-resolution-weights 2,1,1    # optional; omit this line to draw buckets uniformly
+
+# a video: three canvases crossed with 4, 5 and 8 s at 24 fps
+--diffusion-shape-strategy-path miles.rollout.shape_strategy_hub.weighted_product \
+--diffusion-resolution-buckets 768x1344,1344x768,768x768 \
+--diffusion-num-frames-buckets 96,120,192 \
+--diffusion-num-frames-weights 2,1,1    # optional; a shape's probability is its two weights' product
 ```
 
-Buckets use `height x width`. Each side must be a positive multiple of the model
-family's `resolution_granularity` (e.g. `16` for `qwen_image`).
+Resolution buckets use `height x width`. Each side must be a positive multiple of the
+model family's `resolution_granularity` (`16` for `qwen_image`, `32` for `h3`). H3 names a
+canvas by aspect ratio and short edge, so it also takes only a canvas one of its presets
+renders: `672x1536` (21:9), `768x1344` (16:9), `768x1024` (4:3), `768x768` (1:1),
+`1024x768` (3:4) and `1344x768` (9:16) at short edge 768 are the ones MiniMax verifies,
+and any other warns. Frame-count buckets are checked by the family too (`h3`: 4 to 15 s
+at 24 fps). A built-in strategy takes exactly the buckets it reads, each listed once (a
+paired one each pair once), and a `balanced_*` one no weights; a bucket or a weight with
+no strategy, or one the strategy does not read, fails at startup.
 
 ```python
-def strategy(args, sample, seed) -> tuple[int, int]:
-    # Return (height, width) for every request in this prompt group.
+def strategy(args, sample, seed) -> tuple[int, int] | tuple[int, int, int]:
+    # Return (height, width), or (height, width, num_frames) to set the length too, for
+    # every request in this prompt group; RolloutShape names the fields. One function can
+    # trade the two off, e.g. let a square canvas run longer than a wide one.
     ...
 ```
 
 The strategy receives the group's first `Sample` and can use `seed` for a reproducible
-draw, or read the size from `sample.metadata` if your data source puts one there. All
-samples in the group share one resolution so GRPO compares their rewards at the same
-size. Periodic evaluation during training uses a single resolution set by
-`--diffusion-height` and `--diffusion-width`.
+draw, or read the shape from `sample.metadata` if your data source puts one there. All
+samples in the group share one shape so GRPO compares their rewards at the same size
+and length. A custom strategy's draw is checked against the family before its request.
+Periodic evaluation during training uses the fixed shape.
 
 **Training requirements**
 
-- The built-in combination is `qwen_image` with Flow-GRPO. A model family must
-  set `supports_mixed_resolution = True` and a positive `resolution_granularity`.
-  A custom train-pair converter must provide `resolution` and per-stream
-  `log_prob_rollout` (keyed like `log_prob_old`) on each pair and declare
-  `@miles.ray.data_conversion_hub.labels_rollout_resolution`.
-- Each training micro-batch must contain a single resolution because Qwen-Image
+- The built-in combinations are `qwen_image` with Flow-GRPO, and `h3` with Flow-GRPO
+  or DMD2. Drawing a canvas needs a model family with `supports_mixed_resolution = True`
+  and a positive `resolution_granularity`; its `check_rollout_resolution` /
+  `apply_rollout_resolution` say which canvases it accepts and how a request names one
+  (height and width by default, `target` for H3). Drawing a length needs
+  `supports_mixed_num_frames = True`; `check_rollout_num_frames` /
+  `apply_rollout_num_frames` / `rendered_num_frames` say which lengths it accepts, how a
+  request names one (`num_frames` by default, `target.duration_seconds` for H3) and how
+  many frames the engine returns (H3 snaps up to 17n+5), which the rollout checks on
+  decoded media. A family with lengths alone keeps the run's canvas: its strategy
+  returns `--diffusion-height` / `--diffusion-width`, as the `*_num_frames` built-ins do,
+  and that canvas is then neither checked, written nor labeled; any other fails. A
+  custom train-pair converter must provide `resolution` and `num_frames` on each pair
+  (`miles.ray.data_conversion_hub.rollout_shape_labels`) and declare
+  `@miles.ray.data_conversion_hub.labels_rollout_shape`; a Flow-GRPO one also
+  provides per-stream `log_prob_rollout` (keyed like `log_prob_old`).
+- Each training micro-batch must contain a single shape because Qwen-Image
   uses the first sample's grid for the whole batch. Choose `--micro-batch-size`
   (or `--micro-batch-size-sample` for tiled schedules) so it divides a prompt
-  group's pairs/samples on each DP rank.
+  group's pairs/samples on each DP rank. DMD2 trains one pair per sample, so with
+  `--n-samples-per-prompt 1` that means `--micro-batch-size 1` (H3 takes one sample
+  per micro-batch anyway).
+- A video's tokens, and so memory and step time, grow with its length.
 
 **Metrics**
 
-- `rollout/resolution/<HxW>_reward_mean` reports mean reward at each sampled size.
-- `train/log_prob_mean_abs_diff_res_<HxW>` reports the mean absolute difference
-  between rollout and training log-probabilities for sizes listed in
-  `--diffusion-resolution-buckets`.
+- `rollout/resolution/<HxW>_reward_mean` and `rollout/num_frames/<F>_reward_mean`
+  report mean reward at each sampled size and length.
+- `train/log_prob_mean_abs_diff_res_<HxW>` / `_frames_<F>` (Flow-GRPO) and
+  `train/x0_mean_abs_diff_res_<HxW>` / `_frames_<F>` (DMD2) report how far the training
+  forward is from the rollout's log-probability or x0 at each size and length listed in
+  the buckets.
 
 ***
 

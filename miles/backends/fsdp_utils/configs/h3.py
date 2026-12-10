@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from argparse import Namespace
@@ -60,6 +61,30 @@ def _rollout_target(height: int, width: int) -> tuple[str, int] | None:
     return None
 
 
+def _checked_rollout_target(height: int, width: int, *, source: str) -> tuple[str, int]:
+    """``_rollout_target`` of a canvas an H3 rollout can render as asked; raises for any other."""
+    if height % H3_CANVAS_MULTIPLE or width % H3_CANVAS_MULTIPLE:
+        raise ValueError(
+            f"{source} gives {height}x{width}; each side of an H3 canvas is a multiple of {H3_CANVAS_MULTIPLE}"
+        )
+    target = _rollout_target(height, width)
+    if target is None:
+        raise ValueError(
+            f"{source} gives {height}x{width}; no H3 aspect ratio renders it at short edge {min(height, width)} within "
+            "sgl-d's area cap"
+        )
+    return target
+
+
+@functools.cache
+def _warn_unverified_canvas(height: int, width: int, aspect_ratio: str, short_edge: int) -> None:
+    # once per canvas: a shape strategy's draws are checked group by group
+    logger.warning(
+        f"{height}x{width} is not an H3 canvas MiniMax verifies; the rollout renders {aspect_ratio} at short edge "
+        f"{short_edge}"
+    )
+
+
 # sgl-d's MINIMAX_H3_SUPPORTED_FPS and MINIMAX_H3_MIN/MAX_DURATION_SECONDS
 H3_FPS = 24
 H3_MIN_DURATION_SECONDS = 4.0
@@ -90,6 +115,13 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     # regularizes it, so its LoRA may hold no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
     enable_autocast = False
+    # The train forward reads each sample's grid off its own rollout (the packed layout in its denoising env), and a
+    # micro-batch holds one packed sequence, so samples of different canvases never share a forward.
+    supports_mixed_resolution = True
+    # sgl-d's canvas grid: 16x VAE downsample x 2x2 patch
+    resolution_granularity = H3_CANVAS_MULTIPLE
+    # The packed layout carries each sample's video and audio length too.
+    supports_mixed_num_frames = True
 
     lora_target_modules = [
         "attn.to_q",
@@ -120,28 +152,13 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             return
         # SFT's encoder checks these against its target media instead
         height, width = args.diffusion_height, args.diffusion_width
-        if height % H3_CANVAS_MULTIPLE or width % H3_CANVAS_MULTIPLE:
-            raise ValueError(
-                f"--diffusion-height / --diffusion-width gives {height}x{width}; each side of an H3 canvas is a "
-                f"multiple of {H3_CANVAS_MULTIPLE}"
-            )
-        target = _rollout_target(height, width)
-        if target is None:
-            raise ValueError(
-                f"--diffusion-height / --diffusion-width gives {height}x{width}; no H3 aspect ratio renders it at "
-                f"short edge {min(height, width)} within sgl-d's area cap"
-            )
+        target = _checked_rollout_target(height, width, source="--diffusion-height / --diffusion-width")
         if (height, width) not in H3_ROLLOUT_CANVASES:
             logger.warning(
                 f"--diffusion-height / --diffusion-width gives {height}x{width}, not an H3 canvas MiniMax verifies; "
                 f"the rollout renders {target[0]} at short edge {target[1]}"
             )
-        duration = args.diffusion_output_num_frames / H3_FPS
-        if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
-            raise ValueError(
-                f"--diffusion-output-num-frames {args.diffusion_output_num_frames} is {duration:g} s at {H3_FPS} fps; "
-                f"an H3 rollout renders {H3_MIN_DURATION_SECONDS:g} to {H3_MAX_DURATION_SECONDS:g} s"
-            )
+        cls.check_rollout_num_frames(args.diffusion_output_num_frames, source="--diffusion-output-num-frames")
         # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
         if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
             raise ValueError(
@@ -215,6 +232,43 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             "fps",
         ):
             sampling_params.pop(key, None)
+
+    @classmethod
+    def check_rollout_resolution(cls, height: int, width: int, *, source: str) -> None:
+        aspect_ratio, short_edge = _checked_rollout_target(height, width, source=source)
+        if (height, width) not in H3_ROLLOUT_CANVASES:
+            _warn_unverified_canvas(height, width, aspect_ratio, short_edge)
+
+    @classmethod
+    def apply_rollout_resolution(cls, sampling_params: dict, height: int, width: int) -> None:
+        aspect_ratio, short_edge = _rollout_target(height, width)
+        extra = sampling_params["extra_sampling_params"]
+        sampling_params["extra_sampling_params"] = {
+            **extra,
+            "target": {**extra["target"], "aspect_ratio": aspect_ratio, "short_edge": short_edge},
+        }
+
+    @classmethod
+    def check_rollout_num_frames(cls, num_frames: int, *, source: str) -> None:
+        duration = num_frames / H3_FPS
+        if not H3_MIN_DURATION_SECONDS <= duration <= H3_MAX_DURATION_SECONDS:
+            raise ValueError(
+                f"{source} {num_frames} is {duration:g} s at {H3_FPS} fps; an H3 rollout renders "
+                f"{H3_MIN_DURATION_SECONDS:g} to {H3_MAX_DURATION_SECONDS:g} s"
+            )
+
+    @classmethod
+    def apply_rollout_num_frames(cls, sampling_params: dict, num_frames: int) -> None:
+        extra = sampling_params["extra_sampling_params"]
+        sampling_params["extra_sampling_params"] = {
+            **extra,
+            "target": {**extra["target"], "duration_seconds": num_frames / H3_FPS},
+        }
+
+    @classmethod
+    def rendered_num_frames(cls, num_frames: int) -> int:
+        # sgl-d renders round(duration_seconds * 24) frames snapped up to its 17n+5 grid (minimax_h3_align_frame_count)
+        return num_frames + (5 - num_frames) % 17
 
     @classmethod
     def rollout_sample_params(cls, args: Namespace, sample) -> dict:

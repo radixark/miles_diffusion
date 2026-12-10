@@ -17,10 +17,14 @@ from tqdm import tqdm
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.resolution_strategy_hub import check_resolution
+from miles.rollout.shape_strategy_hub import RolloutShape
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
-from miles.utils.diffusion_rollout_response import RolloutImageResponseParserActor, read_generated_outputs
+from miles.utils.diffusion_rollout_response import (
+    RolloutImageResponseParserActor,
+    generated_output_num_frames,
+    read_generated_outputs,
+)
 from miles.utils.eval_config import EvalDatasetConfig
 from miles.utils.hash_utils import stable_hash
 from miles.utils.http_utils import post
@@ -128,8 +132,8 @@ class GenerateState(metaclass=SingletonMeta):
         self.step_strategy_fn = (
             load_function(args.diffusion_step_strategy_path) if args.diffusion_step_strategy_path else None
         )
-        self.resolution_strategy_fn = (
-            load_function(args.diffusion_resolution_strategy_path) if args.diffusion_resolution_strategy_path else None
+        self.shape_strategy_fn = (
+            load_function(args.diffusion_shape_strategy_path) if args.diffusion_shape_strategy_path else None
         )
         self.train_pipeline_config_cls = (
             load_function(args.train_pipeline_config_path) if args.train_pipeline_config_path else None
@@ -373,6 +377,8 @@ async def generate_and_rm_microgroup(
                     microgroup = await custom_generate_func(args, microgroup, sampling_params)
             else:
                 microgroup = await generate_microgroup(args, microgroup, sampling_params, evaluation=evaluation)
+    # Before any reward releases the decoded media; an engine that skips the decode leaves nothing to check.
+    check_generated_num_frames(microgroup, state.train_pipeline_config_cls)
 
     # for the rm that need the whole group, we will not do the rm here
     if args.group_rm:
@@ -390,31 +396,71 @@ async def generate_and_rm_microgroup(
     return microgroup
 
 
-def apply_resolution_strategy(
+def apply_shape_strategy(
     args: Namespace,
     group: list[Sample],
     sampling_params: dict[str, Any],
     *,
-    resolution_strategy_fn: Callable[[Namespace, Sample, int], tuple[int, int]],
-    granularity: int,
+    shape_strategy_fn: Callable[[Namespace, Sample, int], tuple[int, ...]],
+    train_pipeline_config_cls: type,
     seed: int,
-) -> tuple[int, int]:
-    """Draw one ``(height, width)`` for the prompt group and apply it to ``sampling_params`` and every sample."""
-    drawn = resolution_strategy_fn(args, group[0], seed)
-    # operator.index rejects floats like 512.9 while accepting numpy integers.
-    height, width = (operator.index(side) for side in drawn)
-    check_resolution(
-        height,
-        width,
-        granularity=granularity,
-        source=f"resolution strategy {resolution_strategy_fn.__name__}",
-    )
-    sampling_params["height"] = height
-    sampling_params["width"] = width
+) -> RolloutShape:
+    """Draw one shape for the prompt group and apply it to ``sampling_params`` and every sample.
+
+    The strategy returns ``(height, width)``, or ``(height, width, num_frames)`` to set a video's length too. The
+    family's config checks each and writes it onto the request: ``check_rollout_resolution`` /
+    ``apply_rollout_resolution`` (height and width by default, H3's ``target``), ``check_rollout_num_frames`` /
+    ``apply_rollout_num_frames`` (num_frames by default, H3's ``target.duration_seconds``). A family that trains at
+    one resolution may still draw lengths: the run's own canvas is then no draw, neither checked, written nor labeled,
+    and any other canvas fails.
+    """
+    source = f"shape strategy {shape_strategy_fn.__name__}"
+    drawn = tuple(shape_strategy_fn(args, group[0], seed))
+    if len(drawn) not in (2, 3):
+        raise ValueError(f"{source} returned {drawn!r}; a shape is (height, width) or (height, width, num_frames)")
+    # operator.index rejects floats like 512.9 while accepting numpy integers; a None length keeps the run's.
+    height, width = (operator.index(side) for side in drawn[:2])
+    num_frames = None if len(drawn) == 2 or drawn[2] is None else operator.index(drawn[2])
+    shape = RolloutShape(height, width, num_frames)
+    draws_canvas = train_pipeline_config_cls.supports_mixed_resolution
+    # Both checks before either write, so a rejected draw leaves the request as it was.
+    if draws_canvas:
+        train_pipeline_config_cls.check_rollout_resolution(height, width, source=source)
+    elif (height, width) != (args.diffusion_height, args.diffusion_width):
+        raise ValueError(
+            f"{source} returned {height}x{width}, but {train_pipeline_config_cls.__name__} trains at the run's "
+            f"{args.diffusion_height}x{args.diffusion_width} (supports_mixed_resolution=False)"
+        )
+    if num_frames is not None:
+        if not train_pipeline_config_cls.supports_mixed_num_frames:
+            raise ValueError(
+                f"{source} returned {num_frames} frames, but {train_pipeline_config_cls.__name__} trains at one "
+                "frame count (supports_mixed_num_frames=False)"
+            )
+        train_pipeline_config_cls.check_rollout_num_frames(num_frames, source=source)
+    if draws_canvas:
+        train_pipeline_config_cls.apply_rollout_resolution(sampling_params, height, width)
+    if num_frames is not None:
+        train_pipeline_config_cls.apply_rollout_num_frames(sampling_params, num_frames)
+    labeled_canvas = (height, width) if draws_canvas else (None, None)
     for sample in group:
-        sample.height = height
-        sample.width = width
-    return height, width
+        sample.height, sample.width = labeled_canvas
+        sample.num_frames = num_frames
+    return shape
+
+
+def check_generated_num_frames(microgroup: list[Sample], train_pipeline_config_cls: type) -> None:
+    """Fail if a sample came back with another frame count than its drawn ``num_frames`` renders to."""
+    for sample in microgroup:
+        if sample.num_frames is None or sample.generated_output is None:
+            continue
+        expected = train_pipeline_config_cls.rendered_num_frames(sample.num_frames)
+        rendered = generated_output_num_frames(sample.generated_output.shape)
+        if rendered != expected:
+            raise ValueError(
+                f"rollout returned {rendered} frames for a {sample.num_frames}-frame request, which renders "
+                f"{expected} (prompt {str(sample.prompt)[:60]!r}); the shape strategy and the engine disagree"
+            )
 
 
 async def generate_and_rm_group(
@@ -430,13 +476,14 @@ async def generate_and_rm_group(
 
     # Before the per-microgroup copies below, so every microgroup of this group agrees.
     # A separate seed, so the resolution draw is independent of the SDE window.
-    if not evaluation and state.resolution_strategy_fn is not None:
-        apply_resolution_strategy(
+    if not evaluation and state.shape_strategy_fn is not None:
+        apply_shape_strategy(
             args,
             group,
             sampling_params,
-            resolution_strategy_fn=state.resolution_strategy_fn,
-            granularity=state.train_pipeline_config_cls.resolution_granularity,
+            shape_strategy_fn=state.shape_strategy_fn,
+            train_pipeline_config_cls=state.train_pipeline_config_cls,
+            # #390's salt, kept so that weighted_resolution draws what its weighted_buckets drew
             seed=stable_hash("resolution", seed_base),
         )
 

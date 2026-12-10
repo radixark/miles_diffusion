@@ -21,7 +21,7 @@ from miles.utils.timer import Timer, inverse_timer, timer
 from miles.utils.tracking_utils import init_tracking
 from miles.utils.train_data_utils import (
     build_microbatch_schedule,
-    check_single_resolution,
+    check_single_shape,
     validate_same_microbatch_counts_across_train_ranks,
     validate_sample_aligned_windows,
 )
@@ -448,6 +448,7 @@ class FSDPTrainRayActor(TrainRayActor):
                     num_rollout_steps=self.args.diffusion_num_steps,
                     streams=(self.args.primary_stream, *self.args.forward_extra_streams),
                     resolutions=self.args.diffusion_resolution_bucket_list,
+                    num_frames=self.args.diffusion_num_frames_bucket_list,
                 )
 
                 for pair_lo, pair_hi in microbatch_ranges:
@@ -525,7 +526,7 @@ class FSDPTrainRayActor(TrainRayActor):
     ) -> torch.Tensor | None:
         """Run one prepared diffusion micro-batch: number ``microbatch_id`` of the rollout, in optimizer step
         ``optim_step_idx``."""
-        check_single_resolution(batch)
+        check_single_shape(batch)
         prepared_batches = self.loss_hooks.prepare(
             ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
         )
