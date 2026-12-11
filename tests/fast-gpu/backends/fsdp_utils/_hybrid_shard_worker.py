@@ -132,6 +132,7 @@ def main():
     parser.add_argument("--dp-replicate-size", type=int, default=1)
     parser.add_argument("--sequence-parallel-size", type=int, default=1)
     parser.add_argument("--ulysses-degree", type=int, default=0)
+    parser.add_argument("--ring-algorithm", default="rotate")
     args = parser.parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])

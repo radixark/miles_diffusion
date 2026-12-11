@@ -31,7 +31,7 @@ class FSDPArgs:
     adam_eps: float = 1e-8
 
     # A diffusers set_attention_backend value; None keeps the default. On the diffusers backend _flash_3 and _flash_4
-    # are md's own names (see models/diffusers/installed_flash_attn.py). Ring attention accepts the RING_KERNELS subset.
+    # are md's own names (see models/diffusers/installed_flash_attn.py). A rotating ring stage accepts the RING_KERNELS subset.
     fsdp_attention_backend: str | None = None
 
     # Logging
@@ -56,10 +56,13 @@ class FSDPArgs:
 
     # Sequence Parallelism (USP = Ulysses x Ring)
     sequence_parallel_size: int = 1
-    # 0=auto: ulysses fills sp; ring = sp // ulysses. Ring degrees > 1 run on
-    # torch's experimental (private) ring-attention implementation and require
-    # torch >= 2.11 (the CI image's pin).
+    # 0=auto: ulysses fills sp; ring = sp // ulysses.
     ulysses_degree: int = 0
+    # How a ring stage attends, in every call of the run. rotate: torch's experimental (private)
+    # ring-attention implementation, which requires torch >= 2.11 (the CI image's pin), a RING_KERNELS
+    # backend and ring members of equal length. gather: each member gathers the others' keys and
+    # values and attends once on the model's own backend, whatever the lengths.
+    ring_algorithm: str = "rotate"
 
     # YAML bookkeeping
     config: str | None = None
@@ -165,22 +168,24 @@ def validate_sp_args(args) -> None:
     Model-instance constraints such as ``_cp_plan`` availability and attention
     dispatch compatibility are checked later, after the model is loaded.
     """
-    from .sequence_parallel.attention import RING_KERNELS
+    from .sequence_parallel.attention import RING_ALGORITHMS, RING_KERNELS
 
     validate_sp_config(
         args.actor_num_gpus_per_node * args.actor_num_nodes,
         args.sequence_parallel_size,
         args.ulysses_degree,
     )
+    if args.ring_algorithm not in RING_ALGORITHMS:
+        raise ValueError(f"--ring-algorithm must be one of {RING_ALGORITHMS}, got {args.ring_algorithm!r}")
     if args.sequence_parallel_size == 1:
         return
     # ulysses SP by default
     ulysses_degree = args.ulysses_degree or args.sequence_parallel_size
     ring_degree = args.sequence_parallel_size // ulysses_degree
-    if ring_degree > 1 and args.fsdp_attention_backend not in RING_KERNELS:
+    if ring_degree > 1 and args.ring_algorithm == "rotate" and args.fsdp_attention_backend not in RING_KERNELS:
         raise ValueError(
-            f"--fsdp-attention-backend {args.fsdp_attention_backend!r} cannot drive ring attention; "
-            f"supported: {sorted(k for k in RING_KERNELS if k is not None)}"
+            f"--fsdp-attention-backend {args.fsdp_attention_backend!r} cannot drive a rotating ring stage; "
+            f"supported: {sorted(k for k in RING_KERNELS if k is not None)}, or --ring-algorithm gather"
         )
 
 

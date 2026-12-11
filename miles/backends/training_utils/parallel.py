@@ -22,6 +22,7 @@ class ParallelState:
     ring_degree: int
     ulysses_group: dist.ProcessGroup | None
     ring_group: dist.ProcessGroup | None
+    ring_algorithm: str
     # dp x sp spans every training rank
     dp_sp_rank: int
     dp_sp_size: int
