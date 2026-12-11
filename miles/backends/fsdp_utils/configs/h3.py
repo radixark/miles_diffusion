@@ -139,6 +139,11 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
             raise ValueError("H3 SFT requires --fsdp-flow-shift visual=...,audio=...")
+        # The package attends a ring stage over gathered keys and values and has no rotating form.
+        if 0 < args.ulysses_degree < args.sequence_parallel_size and args.ring_algorithm != "gather":
+            raise ValueError(
+                "H3 runs a ring stage (--ulysses-degree below the SP size) only with --ring-algorithm gather"
+            )
         # The checkpoint keeps the Ref2VA DiT in a component of its own; an engine serves either one as transformer.
         ref2va = args.diffusion_task == "ref2va"
         component = "transformer_ref" if ref2va else "transformer"

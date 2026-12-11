@@ -140,6 +140,7 @@ def _rollout_args(**overrides):
         custom_generate_function_path=None,
         debug_rollout_only=False,
         micro_batch_size=1,
+        ulysses_degree=0,
         diffusion_height=768,
         diffusion_width=1344,
         diffusion_output_num_frames=96,

@@ -494,6 +494,7 @@ def _sft_args(**overrides):
                 "train_only": True,
                 "hf_checkpoint_components": {"transformer": "transformer_ref"},
                 "micro_batch_size": 1,
+                "ulysses_degree": 0,
                 "fsdp_flow_shift": {"visual": 8.0, "audio": 3.0},
                 "seed": 42,
                 "log_loss_sigma_bucket": 5,
@@ -517,6 +518,16 @@ def test_ref2va_validation_rejects_incompatible_training_settings(overrides, mes
         H3TrainPipelineConfig.validate_args(_sft_args(**overrides))
 
 
+def test_a_ring_stage_needs_the_gather_ring_algorithm():
+    """The package only gathers a ring stage's keys and values; under the default `rotate` the run's flag would lie."""
+    ring_stage = {"sequence_parallel_size": 4, "ulysses_degree": 2}
+    H3TrainPipelineConfig.validate_args(_sft_args(**ring_stage, ring_algorithm="gather"))
+    # Ulysses alone has no ring stage to choose an algorithm for
+    H3TrainPipelineConfig.validate_args(_sft_args(sequence_parallel_size=4, ulysses_degree=4, ring_algorithm="rotate"))
+    with pytest.raises(ValueError, match="--ring-algorithm gather"):
+        H3TrainPipelineConfig.validate_args(_sft_args(**ring_stage, ring_algorithm="rotate"))
+
+
 @pytest.mark.parametrize(
     ("critic_shifts", "rollout_shift", "message"),
     [
@@ -533,6 +544,7 @@ def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shift
         diffusion_task="t2va",
         hf_checkpoint_components={"transformer": "transformer"},
         micro_batch_size=1,
+        ulysses_degree=0,
         fsdp_flow_shift=critic_shifts,
         diffusion_flow_shift=rollout_shift,
         diffusion_audio_flow_shift=3.0,
