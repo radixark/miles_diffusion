@@ -58,7 +58,8 @@ The image ships with:
 
 - PyTorch 2.11.0 and the sglang base image's CUDA stack
 - sglang built from the `sglang-miles` branch (`/sgl-workspace/sglang`, editable) with `sglang.multimodal_gen`
-- FlashAttention-3 (`flash_attn_interface`), `sglang-kernel==0.4.5`, `torch_memory_saver==0.0.9`
+- FlashAttention-3 (`flash_attn_interface`, Hopper), FlashAttention-4 (`flash-attn-4==4.0.0b15`, Hopper and
+  Blackwell), `sglang-kernel==0.4.5`, `torch_memory_saver==0.0.9.post1`
 - `sgl_fa3`, a one-line module that re-exports `sglang-kernel`'s FlashAttention-3 kernels: sglang loads them
   under that name, and the `sgl-fa3` wheel itself needs torch 2.14
 - `diffusers`, `peft`, `transformers`, `ray`, `wandb`, and `ltx-core` from `requirements.txt`

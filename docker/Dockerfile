@@ -53,6 +53,9 @@ RUN cd /sgl-workspace/sglang && \
     python3 -c "import radix_transfer_plugins.stashes.token_output"
 # sgl main's FA3 wrappers need sglang-kernel 0.4.5 (only_qv kwarg); the base image ships 0.4.2.
 RUN pip install --no-deps "sglang-kernel==0.4.5+cu129" --extra-index-url https://docs.sglang.io/whl/cu129
+# FlashAttention-4 backs --fsdp-attention-backend _flash_4. The base ships 4.0.0b13, whose arch check rejects SM 10.3
+# (B300 / GB300); 4.0.0b15 accepts the whole SM 10.x family.
+RUN pip install --no-deps flash-attn-4==4.0.0b15
 # sglang 1.0 loads FlashAttention-3 from the sgl-fa3 wheel, published for torch 2.14.1 and 2.15.0 only. This image is on
 # torch 2.11, where the sglang-kernel pinned above carries the same kernels: expose them under that name. Drop this
 # with the move to torch 2.14 and install sgl-fa3 instead.
@@ -62,8 +65,9 @@ RUN cd /sgl-workspace/sglang && \
     kernels lock python && \
     mkdir -p /root/.cache/sglang && \
     mv python/kernels.lock /root/.cache/sglang/
-# torch_memory_saver backs release/resume_memory_occupation; pin the validated version.
-RUN pip install torch_memory_saver==0.0.9
+# torch_memory_saver backs release/resume_memory_occupation. 0.0.9.post1 is what the sglang base requires; it ships
+# the CUDA 12 and CUDA 13 hook libraries (0.0.9 links only libcudart.so.12) and has aarch64 wheels.
+RUN pip install torch_memory_saver==0.0.9.post1
 # The output store's read-only clients mount no segment (size 0), which Mooncake accepts from 0.3.12;
 # the base image ships an older one that rejects it.
 RUN pip install mooncake-transfer-engine==0.3.13.post1
