@@ -23,12 +23,21 @@ RUN git clone https://github.com/NVIDIA/nccl-tests.git /tmp/nccl-tests && \
 # ====================================== Python dependencies ============================================
 
 # Install Miles' prebuilt Hopper FA3 wheel, including the upstream ``flash_attn_interface`` module.
-# cu13 builds: pass --build-arg SGLANG_IMAGE_TAG=v0.5.14-cu130 --build-arg FA3_WHEELS_TAG=cu130-x86_64
-# (recipe previously carried by docker/justfile; version file: docker/version-cu13.txt).
+# The defaults build the cu129 amd64 image; docker/build.py's VARIANTS hold the cu13 values (amd64 + arm64).
+ARG TARGETARCH
 ARG MILES_WHEELS_REPO=yueming-yuan/miles-wheels
 ARG FA3_WHEELS_TAG=cu129-x86_64
-RUN mkdir -p /tmp/fa3-wheel && \
-    curl -sL "https://api.github.com/repos/${MILES_WHEELS_REPO}/releases/tags/${FA3_WHEELS_TAG}" \
+ARG FA3_WHEELS_TAG_ARM64=
+# github_token (docker/build.py's BUILD_GITHUB_TOKEN) authenticates the API lookup; builds without it go anonymous.
+RUN --mount=type=secret,id=github_token \
+    case "${TARGETARCH}" in \
+      amd64) FA3_TAG="${FA3_WHEELS_TAG}" ;; \
+      arm64) FA3_TAG="${FA3_WHEELS_TAG_ARM64}" ;; \
+    esac && \
+    if [ -s /run/secrets/github_token ]; then set -- -H "Authorization: Bearer $(cat /run/secrets/github_token)"; \
+    else set --; fi && \
+    mkdir -p /tmp/fa3-wheel && \
+    curl -fsSL "$@" "https://api.github.com/repos/${MILES_WHEELS_REPO}/releases/tags/${FA3_TAG}" \
     | python3 -c "import json,os,subprocess,sys; assets=[a for a in json.load(sys.stdin).get('assets',[]) if a['name'].startswith('flash_attn_3-') and a['name'].endswith('.whl')]; assert len(assets) == 1, f'expected one FA3 wheel, found {len(assets)}'; a=assets[0]; subprocess.run(['curl','-fSL','-o',os.path.join('/tmp/fa3-wheel',a['name']),a['browser_download_url']],check=True)" && \
     pip install --no-deps /tmp/fa3-wheel/flash_attn_3-*.whl && \
     python -c "import flash_attn_interface" && \
@@ -52,7 +61,8 @@ RUN cd /sgl-workspace/sglang && \
     pip install -e radix_transfer_plugins --no-deps && \
     python3 -c "import radix_transfer_plugins.stashes.token_output"
 # sgl main's FA3 wrappers need sglang-kernel 0.4.5 (only_qv kwarg); the base image ships 0.4.2.
-RUN pip install --no-deps "sglang-kernel==0.4.5+cu129" --extra-index-url https://docs.sglang.io/whl/cu129
+ARG CUDA_TAG=cu129
+RUN pip install --no-deps "sglang-kernel==0.4.5+${CUDA_TAG}" --extra-index-url https://docs.sglang.io/whl/${CUDA_TAG}
 # FlashAttention-4 backs --fsdp-attention-backend _flash_4. The base ships 4.0.0b13, whose arch check rejects SM 10.3
 # (B300 / GB300); 4.0.0b15 accepts the whole SM 10.x family.
 RUN pip install --no-deps flash-attn-4==4.0.0b15
@@ -69,8 +79,9 @@ RUN cd /sgl-workspace/sglang && \
 # the CUDA 12 and CUDA 13 hook libraries (0.0.9 links only libcudart.so.12) and has aarch64 wheels.
 RUN pip install torch_memory_saver==0.0.9.post1
 # The output store's read-only clients mount no segment (size 0), which Mooncake accepts from 0.3.12;
-# the base image ships an older one that rejects it.
-RUN pip install mooncake-transfer-engine==0.3.13.post1
+# the base image ships an older one that rejects it. CUDA 13 bases need the -cuda13 build of the same release.
+ARG MOONCAKE_PACKAGE=mooncake-transfer-engine
+RUN pip install "${MOONCAKE_PACKAGE}==0.3.13.post1"
 
 COPY requirements.txt /tmp/requirements.txt
 # Pre-seed a pip-managed PyJWT so requirements upgrades don't trip on the

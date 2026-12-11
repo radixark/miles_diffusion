@@ -1,0 +1,67 @@
+name: Docker Build & Push (cu13)
+
+# The cu13 variant of docker/build.py (amd64 + arm64, one manifest). Kept out of docker-build.yml so a failed cu13
+# build never marks the cu129 run, which release-branch-cut.yml reads, failed. Versioned releases stay cu129-only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_repo:
+        description: 'Docker Hub repository to push to'
+        required: false
+        default: 'radixark/miles_diffusion'
+        type: string
+      tag:
+        description: 'Image tag (empty = dev-cu130-sglang-main-<YYYYMMDD>)'
+        required: false
+        default: ''
+        type: string
+      update_latest:
+        description: 'Also move the latest-cu13 tag'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+    paths:
+      - 'docker/Dockerfile'
+      - 'docker/build.py'
+      - 'requirements.txt'
+
+concurrency:
+  group: docker-build-cu13
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    # A non-GPU builder: the arm64 half runs under QEMU for most of an hour, which must not hold a GPU runner.
+    runs-on: ["docker-build"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
+          IMAGE_REPO: ${{ inputs.image_repo || 'radixark/miles_diffusion' }}
+          IMAGE_TAG: ${{ inputs.tag }}
+          UPDATE_LATEST: ${{ github.event_name == 'push' || inputs.update_latest }}
+        run: |
+          python3 docker/build.py --variant cu13 --image-repo "${IMAGE_REPO}" \
+            ${IMAGE_TAG:+--tag "${IMAGE_TAG}"} \
+            $([ "${UPDATE_LATEST}" = "true" ] && echo --latest)

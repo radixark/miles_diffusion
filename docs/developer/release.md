@@ -76,13 +76,13 @@ runs; merge it. Do not cut until `main` contains the base version.
 
 The cut freezes the newest `radixark/miles_diffusion:dev-cu129-sglang-main-<YYYYMMDD>` image
 and refuses unless that tag was pushed by the newest **successful** `docker-build.yml` run on
-`main` whose `docker/Dockerfile` and `requirements.txt` equal the cut point's. Check before
+`main` whose `docker/Dockerfile`, `docker/build.py` and `requirements.txt` equal the cut point's. Check before
 dispatching:
 
 ```bash
 gh run list --workflow docker-build.yml --status success --limit 1 \
   --json headSha,headBranch,createdAt,updatedAt,url
-git log --oneline -1 origin/main -- docker/Dockerfile requirements.txt
+git log --oneline -1 origin/main -- docker/Dockerfile docker/build.py requirements.txt
 ```
 
 If the last image-layer commit is newer than that run's `headSha` (a push build was cancelled,
@@ -131,9 +131,9 @@ gh workflow run bot-cherry-pick.yml -f pr_number=PR_NUMBER -f target_branch="${R
 gh workflow run bot-cherry-pick.yml -f commit_sha=FULL_MAIN_SHA -f target_branch="${RELEASE_BRANCH}"
 ```
 
-The workflow rejects commits that touch `docker/Dockerfile` or `requirements.txt`: release CI
+The workflow rejects commits that touch `docker/Dockerfile`, `docker/build.py` or `requirements.txt`: release CI
 keeps running inside the frozen image, and the GPU suites use the image's installed
-requirements, so neither change can be represented without a rebuild. Such a fix needs a new
+requirements, so none of these changes can be represented without a rebuild. Such a fix needs a new
 base version and a fresh cut. A fix that re-records an e2e standard carries the standard in the
 same `main` commit, so the pick brings it along.
 

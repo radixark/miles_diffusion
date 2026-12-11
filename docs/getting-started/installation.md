@@ -16,13 +16,14 @@ Use Docker unless you have a reason not to.
 docker pull radixark/miles_diffusion:latest
 ```
 
-`latest` carries the `sglang-miles` tip as of its last build, and is rebuilt when `docker/Dockerfile` or
-`requirements.txt` changes on main (or on a manual dispatch); dated tags
+`latest` carries the `sglang-miles` tip as of its last build, and is rebuilt when `docker/Dockerfile`,
+`docker/build.py` or `requirements.txt` changes on main (or on a manual dispatch); dated tags
 (`dev-cu129-sglang-main-YYYYMMDD`) pin a specific build. Versioned tags (`v<version>`, e.g.
 `v0.2.0`) are built from a git tag of the same name with the sglang commit and the base image
-pinned in that tag's `release-lock.json`, and never move. CUDA 12.9 is the only supported
-build — the Dockerfile carries a CUDA 13 recipe in a comment, but its `sglang-kernel` pin is
-hardcoded to cu129 and no CI covers it.
+pinned in that tag's `release-lock.json`, and never move. These are the CUDA 12.9 amd64 image that
+CI runs in. `latest-cu13` (dated `dev-cu130-sglang-main-YYYYMMDD`) is the same stack on CUDA 13 with
+amd64 and arm64 (GB200 / GB300) in one manifest; it is rebuilt alongside `latest`, has no versioned
+tags, and no CI suite runs in it yet. Both images run torch 2.11.
 
 ### Build it yourself
 
@@ -32,6 +33,10 @@ cd miles_diffusion
 docker build -f docker/Dockerfile -t miles-diffusion:$(cat docker/version.txt) .
 ```
 
+This builds the cu129 image (amd64). The cu13 image is built and pushed with
+`python docker/build.py --variant cu13 --image-repo <your-repo>` (a multi-arch build must push);
+`docker/build.py` holds each variant's build args.
+
 Useful build args:
 
 | Arg | Default | What it does |
@@ -39,7 +44,9 @@ Useful build args:
 | `SGLANG_IMAGE_TAG` | `v0.5.12-cu129` | Base `lmsysorg/sglang` image. |
 | `SGLANG_DIFFUSION_BRANCH` | `sglang-miles` | sglang branch the rollout engine is built from; carries upstream `main` plus the diffusion rollouts this repo needs ahead of it. |
 | `SGLANG_DIFFUSION_COMMIT` | `none` | Pin a sglang sha; `none` follows the branch tip. |
-| `FA3_WHEELS_TAG` | `cu129-x86_64` | Which prebuilt FlashAttention-3 wheel to pull. |
+| `FA3_WHEELS_TAG` / `FA3_WHEELS_TAG_ARM64` | `cu129-x86_64` / empty | Which prebuilt FlashAttention-3 wheels release to pull on amd64 / arm64. |
+| `CUDA_TAG` | `cu129` | CUDA flavor of the `sglang-kernel` wheel. |
+| `MOONCAKE_PACKAGE` | `mooncake-transfer-engine` | Mooncake build; CUDA 13 bases need `mooncake-transfer-engine-cuda13`. |
 | `MILES_DIFFUSION_COMMIT` | `main` | Ref of miles_diffusion baked into the image. |
 
 ### Run
@@ -168,7 +175,7 @@ so the floor is set by whichever of the two needs more memory, not by their sum.
 |---|---|
 | `HF_TOKEN` | Gated checkpoints (SD3.5): required to download them. Keep it set on cached runs too — the engine re-fetches `model_index.json` from the Hub at startup and, without access, falls back to the cached copy with a warning that it may be out of date. |
 | `WANDB_API_KEY` | Without it the launch scripts drop all wandb flags (`--use-wandb` included) and only print a one-line notice. |
-| `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` | Set by most RL launch scripts (the Wan2.2 and Cosmos3 recipes set `expandable_segments:False`; the SFT scripts leave it unset); reduces fragmentation OOMs. |
+| `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` | Set by most RL launch scripts (the Wan2.2 and Cosmos3 recipes set `expandable_segments:False`; the SFT scripts leave it unset); reduces fragmentation OOMs. On GB200 / GB300, colocated runs must turn it off with `--extra-env-vars '{"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"}'`: there torch 2.11 shares expandable segments as fabric handles, which a process that has not initialised CUDA reads as a file descriptor (`pidfd_getfd: Bad file descriptor`). |
 | `MILES_DIFFUSION_MODEL_FAMILY` | Escape hatch when `--diffusion-model-family` is unset. It overrides checkpoint-name auto-detection, but an explicit CLI family takes precedence. |
 
 ## Next
