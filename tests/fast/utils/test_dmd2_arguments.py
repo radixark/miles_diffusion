@@ -45,6 +45,7 @@ def _args(**overrides):
         actor_num_gpus_per_node=4,
         actor_num_nodes=1,
         sequence_parallel_size=2,
+        dmd2_backward_simulation="engine",
     )
     values.update(overrides)
     return Namespace(**values)
@@ -78,10 +79,17 @@ def test_dmd2_critic_defaults_to_the_teacher_and_the_actor_lr(user, expected):
         ("critic_load", "critic-init", "configure the critic group of --loss-type dmd2"),
         ("critic_lr", 8e-6, "configure the critic group of --loss-type dmd2"),
         ("dmd2_pdmd", True, "projects the student update of --loss-type dmd2"),
+        ("dmd2_backward_simulation", "trainer", "picks who samples the student of --loss-type dmd2"),
     ],
 )
 def test_dmd2_flags_without_dmd2_are_rejected(flag, value, message):
-    unset = {"loss_type": "nft", "critic_load": None, "critic_lr": None, "dmd2_pdmd": False}
+    unset = {
+        "loss_type": "nft",
+        "critic_load": None,
+        "critic_lr": None,
+        "dmd2_pdmd": False,
+        "dmd2_backward_simulation": "engine",
+    }
     with pytest.raises(ValueError, match=message):
         validate_dmd2_args(Namespace(**{**unset, flag: value}))
     validate_dmd2_args(Namespace(**unset))
@@ -114,8 +122,9 @@ def test_dmd2_fills_the_expand_path_and_touches_no_hook_path():
     }
 
 
-def test_valid_dmd2_args_pass_unchanged():
-    args = _args()
+@pytest.mark.parametrize("backward_simulation", ["engine", "trainer"])
+def test_valid_dmd2_args_pass_unchanged(backward_simulation):
+    args = _args(dmd2_backward_simulation=backward_simulation)
     original = vars(args).copy()
     validate_dmd2_args(args)
     assert vars(args) == original
@@ -178,6 +187,8 @@ def test_flow_shifts_that_cannot_noise_the_streams_are_rejected(overrides, messa
         ({"dmd2_critic_steps_per_rollout": 3}, "split each of the 2 DP shards"),
         # 20 per shard over 5 critic steps = 4 per step, which micro-batches of 8 cannot split.
         ({"micro_batch_size": 8}, "whole --micro-batch-size 8 micro-batches"),
+        # The simulation steps one sample per forward, so a two-sample micro-batch would not replay it.
+        ({"dmd2_backward_simulation": "trainer", "micro_batch_size": 2}, "set --micro-batch-size 1, got 2"),
     ],
 )
 def test_unsupported_dmd2_args_are_rejected(overrides, message):

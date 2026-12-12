@@ -40,9 +40,11 @@ def _load_train_core(new_metric_buffer=lambda *args, **kwargs: SimpleNamespace(r
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.ClassDef) and node.name == "FSDPTrainRayActor"
     )
-    method = next(
-        node for node in actor_class.body if isinstance(node, ast.FunctionDef) and node.name == "_train_core"
-    )
+    methods = [
+        node
+        for node in actor_class.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_train_core", "_loss_context")
+    ]
     namespace = dict(
         Any=Any,
         dataclasses=dataclasses,
@@ -53,8 +55,16 @@ def _load_train_core(new_metric_buffer=lambda *args, **kwargs: SimpleNamespace(r
         timer=lambda name: nullcontext(),
         new_metric_buffer=new_metric_buffer,
     )
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace["_train_core"]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), namespace)
+
+    def train_core(actor, **kwargs):
+        # The production context builder, bound to the fake actor.
+        actor._loss_context = lambda rollout_id, external_data: namespace["_loss_context"](
+            actor, rollout_id, external_data
+        )
+        return namespace["_train_core"](actor, **kwargs)
+
+    return train_core
 
 
 def _actor(train_input, train_output, forwarded, **args):

@@ -1,11 +1,13 @@
 """--loss-type and the trainer role select a group's hooks from the loss hub; only custom_loss reads --custom-*-path.
 
-    (loss_type, role) ──► LossHooks(prepare, formula, train_input, train_output)
+    (loss_type, role) ──► LossHooks(prepare, formula, train_input, train_output, simulate)
       policy_loss / actor   Flow-GRPO prepare + formula, no input / output hook
       nft / actor           NFT prepare + formula
       sft_loss / actor      SFT prepare + formula
-      dmd2 / actor          generator prepare + DMD2 formula, train_input = select_scored_pairs
-      dmd2 / critic         critic prepare + critic formula, train_output = score_last_step_samples
+      dmd2 / actor          generator prepare + DMD2 formula, train_input = select_scored_pairs,
+                            simulate = simulate_backward
+      dmd2 / critic         critic prepare + critic formula, train_input = take_simulated_samples,
+                            train_output = score_last_step_samples
     custom_loss / actor     each --custom-*-path loaded; unset prepare / formula fall back to Flow-GRPO's
     no such (loss_type, role) ──► KeyError
 
@@ -42,10 +44,12 @@ HOOK_PATHS_BY_LOSS_TYPE_AND_ROLE = {
         prepare="miles.backends.fsdp_utils.loss_hub.dmd2.prepare_generator_batch",
         formula="miles.backends.fsdp_utils.loss_hub.dmd2.dmd2_loss_formula",
         train_input="miles.backends.fsdp_utils.loss_hub.dmd2.select_scored_pairs",
+        simulate="miles.backends.fsdp_utils.loss_hub.dmd2.simulate_backward",
     ),
     ("dmd2", "critic"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.dmd2.prepare_critic_batch",
         formula="miles.backends.fsdp_utils.loss_hub.dmd2.critic_loss_formula",
+        train_input="miles.backends.fsdp_utils.loss_hub.dmd2.take_simulated_samples",
         train_output="miles.backends.fsdp_utils.loss_hub.dmd2.score_last_step_samples",
     ),
 }
@@ -72,6 +76,7 @@ def test_builtin_hooks_are_the_functions_the_paths_named(loss_type, role):
         formula=load_function(paths["formula"]),
         train_input=load_function(paths.get("train_input")),
         train_output=load_function(paths.get("train_output")),
+        simulate=load_function(paths.get("simulate")),
     )
 
 

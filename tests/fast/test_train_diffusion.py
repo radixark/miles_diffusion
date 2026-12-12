@@ -2,6 +2,9 @@
 outputs, then releases the rollout.
 
 With --offload-train a group saves and sleeps right after its train, before the next group wakes.
+
+Under --dmd2-backward-simulation trainer the actor first simulates the student on the rollout, and every group then
+receives that simulation next to the earlier groups' outputs; with --offload-train the actor sleeps after it.
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -38,6 +41,10 @@ class _FakeTrainGroup:
         self._role = role
         self._events = events
 
+    def async_simulate(self, rollout_id, rollout_data_ref):
+        self._events.append(("simulate_start", self._role, rollout_id, rollout_data_ref))
+        return [_Ref("simulation", rollout_id)]
+
     def async_train(self, rollout_id, rollout_data_ref, external_data):
         received = {role: [(ref.role, ref.rollout_id) for ref in refs] for role, refs in external_data.items()}
         self._events.append(("train_start", self._role, rollout_id, rollout_data_ref, received))
@@ -67,9 +74,7 @@ def _fake_ray_get(events):
     return get
 
 
-@pytest.mark.parametrize("roles", [["actor"], ["critic", "actor"]])
-@pytest.mark.parametrize("offload_train", [True, False])
-def test_every_trainer_group_trains_each_rollout_in_order(monkeypatch, roles, offload_train):
+def _train(monkeypatch, roles, **args):
     events = []
     monkeypatch.setattr(train_diffusion, "configure_logger", lambda: None)
     monkeypatch.setattr(train_diffusion, "init_tracking", lambda args: None)
@@ -83,31 +88,60 @@ def test_every_trainer_group_trains_each_rollout_in_order(monkeypatch, roles, of
         lambda args, pgs, rollout_manager: {role: _FakeTrainGroup(role, events) for role in roles},
     )
     monkeypatch.setattr(train_diffusion.ray, "get", _fake_ray_get(events))
-    args = Namespace(
+    defaults = dict(
         start_rollout_id=0,
         num_rollout=2,
         offload_rollout=False,
-        offload_train=offload_train,
         eval_interval=None,
         save_interval=1,
         rollout_global_dataset=False,
+        dmd2_backward_simulation="engine",
     )
+    train_diffusion.train(Namespace(**{**defaults, **args}))
+    return events
 
-    train_diffusion.train(args)
 
+def _expected(roles, offload_train, simulation):
     expected = [("update_weights", "actor")]
     for rollout_id in range(2):
-        for i, role in enumerate(roles):
-            received = {earlier: [(earlier, rollout_id)] for earlier in roles[:i]}
+        received = {}
+        if simulation:
             expected += [
-                ("train_start", role, rollout_id, ("rollout_data", rollout_id), received),
+                ("simulate_start", "actor", rollout_id, ("rollout_data", rollout_id)),
+                ("train_done", "simulation", rollout_id),
+            ]
+            if offload_train:
+                expected += [("offload", "actor")]
+            received["simulation"] = [("simulation", rollout_id)]
+        for role in roles:
+            expected += [
+                ("train_start", role, rollout_id, ("rollout_data", rollout_id), dict(received)),
                 ("train_done", role, rollout_id),
                 ("save_model", role, rollout_id),
             ]
             if offload_train:
                 expected += [("offload", role)]
+            received[role] = [(role, rollout_id)]
         expected += [("release", rollout_id)]
         if not offload_train:
             expected += [("clear_memory", role) for role in roles]
         expected += [("update_weights", "actor")]
-    assert events == expected
+    return expected
+
+
+@pytest.mark.parametrize(("roles", "loss_type"), [(["actor"], "nft"), (["critic", "actor"], "dmd2")])
+@pytest.mark.parametrize("offload_train", [True, False])
+def test_every_trainer_group_trains_each_rollout_in_order(monkeypatch, roles, loss_type, offload_train):
+    events = _train(monkeypatch, roles, loss_type=loss_type, offload_train=offload_train)
+
+    assert events == _expected(roles, offload_train, simulation=False)
+
+
+@pytest.mark.parametrize("offload_train", [True, False])
+def test_the_actor_simulates_the_student_before_every_group_trains(monkeypatch, offload_train):
+    roles = ["critic", "actor"]
+    events = _train(
+        monkeypatch, roles, loss_type="dmd2", offload_train=offload_train, dmd2_backward_simulation="trainer"
+    )
+
+    assert events == _expected(roles, offload_train, simulation=True)
