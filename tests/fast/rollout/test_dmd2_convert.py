@@ -11,6 +11,11 @@
       denoising_env, sample_index, prompt; rewards are ignored
     A trajectory that did not stop at its first returned step is rejected, and so are streams stopped at
     different steps.
+
+    --dmd2-backward-simulation trainer: the request also returns step 0, so latents are [x_0, x_i, x0_i] at
+    [0, i, i+1] ([x_0, x0_0] at [0, 1] when i = 0); the pair carries the engine's x_i and x0_i as engine_latent and
+    engine_x0, the initial noise as initial_latent and the timesteps and sigmas of steps 0..i as
+    trajectory_timesteps and trajectory_sigmas, and no latent or x0, which the student's simulation fills.
     Under a shape strategy a pair carries its sample's (height, width) as resolution, under
     --diffusion-num-frames-buckets its frame count as num_frames; otherwise neither.
 """
@@ -34,8 +39,13 @@ FULL_TIMESTEPS = [1000.0, 750.0, 500.0, 250.0]
 AUDIO_SIGMAS = [1.0, 0.6, 0.3, 0.1, 0.0]
 AUDIO_TIMESTEPS = [1000.0, 600.0, 300.0, 100.0]
 
-VISUAL_ONLY = Namespace(primary_stream="visual", forward_extra_streams=[])
-VISUAL_AND_AUDIO = Namespace(primary_stream="visual", forward_extra_streams=["audio"])
+VISUAL_ONLY = Namespace(primary_stream="visual", forward_extra_streams=[], dmd2_backward_simulation="engine")
+VISUAL_AND_AUDIO = Namespace(
+    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="engine"
+)
+TRAINER_SIMULATION = Namespace(
+    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="trainer"
+)
 
 
 def _stopped_trajectory(value, step, sigmas=FULL_SIGMAS, timesteps=FULL_TIMESTEPS, shape=(2, 3)):
@@ -104,7 +114,7 @@ def test_full_trajectory_is_rejected():
 def test_trajectory_that_runs_past_its_returned_step_is_rejected():
     sample = _stopped_sample(10, 1)
     sample.dit_trajectory.sigmas = torch.tensor(FULL_SIGMAS)
-    with pytest.raises(ValueError, match="stopped at its first returned step"):
+    with pytest.raises(ValueError, match="needs a rollout stopped at its step i"):
         expand_samples_to_train_pairs(VISUAL_ONLY, [sample], [0.0], [0.0])
 
 
@@ -131,3 +141,65 @@ def test_a_pair_carries_its_drawn_frame_count():
 
 def test_the_conversion_declares_that_it_labels_its_pairs():
     assert conversion_labels_rollout_shape(expand_samples_to_train_pairs)
+
+
+def _trajectory_from_noise(value, step, sigmas=FULL_SIGMAS, timesteps=FULL_TIMESTEPS, shape=(2, 3)):
+    """latents: the noise -value - 1000, then x_i = value and x0_i = -value; step 0's x_i is the noise itself."""
+    noise, x_i, x0 = (torch.full(shape, float(v)) for v in (-value - 1000, value, -value))
+    returned = [0, step + 1] if step == 0 else [0, step, step + 1]
+    return DiTTrajectory(
+        latents=torch.stack([noise, x0] if step == 0 else [noise, x_i, x0]),
+        timesteps=torch.tensor(timesteps[: step + 1] + [0.0]),
+        sigmas=torch.tensor(sigmas[: step + 1] + [0.0]),
+        latent_step_indices=torch.tensor(returned),
+    )
+
+
+def _sample_from_noise(index, step):
+    sample = Sample(
+        index=index,
+        prompt=f"prompt {index}",
+        denoising_env=DenoisingEnv(),
+        dit_trajectory=_trajectory_from_noise(index, step),
+    )
+    audio = _trajectory_from_noise(100 + index, step, AUDIO_SIGMAS, AUDIO_TIMESTEPS, shape=(5,))
+    sample.extra_streams = {"audio": RolloutStreamData(dit_trajectory=audio)}
+    return sample
+
+
+def test_trainer_simulation_pairs_carry_the_noise_and_the_trajectory_up_to_step_i():
+    pairs = expand_samples_to_train_pairs(
+        TRAINER_SIMULATION, [_sample_from_noise(10, 0), _sample_from_noise(11, 2)], [0.0, 0.0], [0.0, 0.0]
+    )["train_data"]
+
+    stopped_at_0, stopped_at_2 = pairs
+    assert [pair["step_index"] for pair in pairs] == [0, 2]
+    assert torch.equal(stopped_at_2["initial_latent"]["visual"], torch.full((2, 3), -1011.0))
+    assert torch.equal(stopped_at_2["initial_latent"]["audio"], torch.full((5,), -1111.0))
+    assert torch.equal(stopped_at_2["engine_latent"]["visual"], torch.full((2, 3), 11.0))
+    assert torch.equal(stopped_at_2["engine_x0"]["audio"], torch.full((5,), -111.0))
+    assert stopped_at_2["trajectory_timesteps"]["visual"].tolist() == [1000.0, 750.0, 500.0]
+    assert stopped_at_2["trajectory_sigmas"]["audio"].tolist() == pytest.approx([1.0, 0.6, 0.3])
+    assert stopped_at_2["timestep"] == {"visual": torch.tensor(500.0), "audio": torch.tensor(300.0)}
+    assert stopped_at_2["sigma"]["visual"] == torch.tensor(0.5)
+    # Stopped at step 0, x_i is the noise.
+    assert torch.equal(stopped_at_0["engine_latent"]["visual"], stopped_at_0["initial_latent"]["visual"])
+    assert torch.equal(stopped_at_0["engine_x0"]["visual"], torch.full((2, 3), -10.0))
+    assert stopped_at_0["trajectory_sigmas"]["visual"].tolist() == [1.0]
+    # The student's simulation fills these.
+    assert not {"latent", "x0"} & (set(stopped_at_0) | set(stopped_at_2))
+
+
+@pytest.mark.parametrize(
+    ("args", "make_sample", "message"),
+    [
+        # an engine-simulation response under trainer simulation: no initial noise
+        (TRAINER_SIMULATION, lambda: _stopped_sample(10, 2, audio_step=2), r"returns the initial noise"),
+        # a trainer-simulation response under engine simulation
+        (VISUAL_AND_AUDIO, lambda: _sample_from_noise(10, 2), r"steps \[2, 3\]"),
+    ],
+)
+def test_a_response_of_the_other_simulation_is_rejected(args, make_sample, message):
+    with pytest.raises(ValueError, match=message):
+        expand_samples_to_train_pairs(args, [make_sample()], [0.0], [0.0])
+

@@ -68,6 +68,16 @@ scoring range, as the teacher's and the critic's actor-forward input; the formul
   test_the_scoring_batch_is_the_reuse_last_step_batch_at_its_own_draw
   test_under_original_the_formula_keeps_the_x0_of_the_actor_forward_batch
   test_either_mode_scores_the_last_step_once             by its training forward or before it, never both or neither
+
+--dmd2-backward-simulation trainer: before any group trains, the actor's simulate hook steps the student from the
+rollout's initial noise; both groups' train-input hooks swap in its x_i and x0:
+  test_the_student_steps_euler_from_the_noise_on_each_stream_own_grid   x_{k+1} = x_k + (sigma_{k+1} - sigma_k) v_k
+                                                         up to the stop step, then x0 = x_i - sigma_i v_i
+  test_the_student_replays_its_simulated_x0_bit_for_bit  its one-sample training forward on the simulated x_i
+  test_replay_parity_is_exact_and_the_engine_drift_is_logged_per_step   x0_max_abs_diff is 0; engine_* by step
+  test_samples_the_actor_did_not_simulate_are_rejected   a broken rank pairing fails instead of training on nothing
+  test_engine_simulation_leaves_the_pairs_alone          the default trains on the engine's samples as before
+  test_the_hooks_wire_the_simulation_to_both_groups      the actor simulates; the critic and the actor read it
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -156,6 +166,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_critic_loss_space="velocity",
             dmd2_critic_scoring="reuse-critic-step",
             dmd2_pdmd=False,
+            dmd2_backward_simulation="engine",
             diffusion_resolution_bucket_list=(),
             diffusion_num_frames_bucket_list=(),
         ),
@@ -1110,3 +1121,147 @@ def test_rollout_parity_is_split_by_resolution():
     # Flow-GRPO's per-bucket key is declared too, but nothing fed it
     assert "log_prob_mean_abs_diff_res_768x1344" not in reduced
     assert reduced["x0_mean_abs_diff"] == pytest.approx((0.25 + 0.5 + 2.0) / 3, abs=1e-5)
+
+
+VISUAL_GRID = ([1000.0, 750.0, 500.0, 250.0], [1.0, 0.75, 0.5, 0.25])
+AUDIO_GRID = ([1000.0, 600.0, 300.0, 100.0], [1.0, 0.6, 0.3, 0.1])
+GRIDS = {"visual": VISUAL_GRID, "audio": AUDIO_GRID}
+SHAPES = {"visual": LATENT_SHAPE, "audio": AUDIO_SHAPE}
+
+
+def _stream_velocity(model, prepared):
+    """v = x_s + t / 1000 per stream, so a step's velocity depends on its own input and its own stream's time."""
+    return {
+        name: x_s + (prepared.timesteps_for_model[name] / 1000).view(-1, *([1] * (x_s.ndim - 1)))
+        for name, x_s in prepared.latents.items()
+    }
+
+
+def _simulation_pairs(stop_steps):
+    """Pairs as the conversion ships them under trainer simulation: noise, steps 0..i of each grid, the engine's
+    x_i and x0 (zeros here), and no latent or x0."""
+    pairs = []
+    for n, stop in enumerate(stop_steps):
+        pair = {
+            "denoising_env": DenoisingEnv(pos_cond_kwargs=_cond(1.0 + n), neg_cond_kwargs=None),
+            "sample_index": 100 + n,
+            "step_index": stop,
+        }
+        for name, (timesteps, sigmas) in GRIDS.items():
+            noise = torch.randn(SHAPES[name], generator=torch.Generator().manual_seed(10 * n + len(name)))
+            for key, value in (
+                ("initial_latent", noise.to(torch.bfloat16)),
+                ("trajectory_timesteps", torch.tensor(timesteps[: stop + 1])),
+                ("trajectory_sigmas", torch.tensor(sigmas[: stop + 1])),
+                ("timestep", torch.tensor(timesteps[stop])),
+                ("sigma", torch.tensor(sigmas[stop])),
+                ("engine_latent", torch.zeros(SHAPES[name])),
+                ("engine_x0", torch.zeros(SHAPES[name])),
+            ):
+                pair.setdefault(key, {})[name] = value
+        pairs.append(pair)
+    return pairs
+
+
+def _simulation_ctx():
+    ctx = _two_stream_ctx(["visual", "audio"])
+    ctx.args.dmd2_backward_simulation = "trainer"
+    return ctx
+
+
+def test_the_student_steps_euler_from_the_noise_on_each_stream_own_grid():
+    ctx = _simulation_ctx()
+    pairs = _simulation_pairs([0, 3])
+
+    simulated = dmd2.simulate_backward(ctx, pairs, _stream_velocity)
+
+    for pair in pairs:
+        stop = pair["step_index"]
+        for name, (timesteps, sigmas) in GRIDS.items():
+            x = pair["initial_latent"][name].float()
+            for step in range(stop):
+                x = x + (sigmas[step + 1] - sigmas[step]) * (x + timesteps[step] / 1000)
+            x0 = x - sigmas[stop] * (x + timesteps[stop] / 1000)
+            torch.testing.assert_close(simulated[pair["sample_index"]]["latent"][name].float(), x)
+            torch.testing.assert_close(simulated[pair["sample_index"]]["x0"][name], x0)
+
+
+def test_the_student_replays_its_simulated_x0_bit_for_bit():
+    ctx = _simulation_ctx()
+    pairs = _simulation_pairs([0, 1, 2, 3])
+    ctx = dataclasses.replace(ctx, external_data={"simulation": dmd2.simulate_backward(ctx, pairs, _stream_velocity)})
+
+    for pair in dmd2.take_simulated_samples(ctx, pairs):
+        prepared = dmd2.generator_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0)
+        replayed = dmd2._x0_from_velocity(prepared, _stream_velocity(prepared.model, prepared))
+        for name in GRIDS:
+            assert torch.equal(replayed[name][0], pair["x0"][name])
+
+
+def test_replay_parity_is_exact_and_the_engine_drift_is_logged_per_step():
+    ctx = _simulation_ctx()
+    pairs = _simulation_pairs([0, 2])
+    simulated = dmd2.simulate_backward(ctx, pairs, _stream_velocity)
+    # The engine's x0 sits 0.5 off the simulation's; its x_i 0.25 off, except at step 0, where both are the noise.
+    for pair in pairs:
+        sample = simulated[pair["sample_index"]]
+        latent_drift = 0.0 if pair["step_index"] == 0 else 0.25
+        pair["engine_latent"] = {name: values.float() + latent_drift for name, values in sample["latent"].items()}
+        pair["engine_x0"] = {name: values + 0.5 for name, values in sample["x0"].items()}
+    scores = {
+        pair["sample_index"]: {
+            "x0_real": {name: torch.zeros(SHAPES[name]) for name in GRIDS},
+            "x0_fake": {name: torch.ones(SHAPES[name]) for name in GRIDS},
+        }
+        for pair in pairs
+    }
+    ctx = dataclasses.replace(ctx, external_data={"simulation": simulated, "critic": scores})
+    metrics = _metrics(streams=("visual", "audio"))
+
+    for pair in dmd2.select_scored_pairs(ctx, pairs):
+        prepared = dmd2.generator_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0)
+        dmd2.dmd2_loss_formula(
+            ctx,
+            [pair],
+            prepared,
+            new_pred=_stream_velocity(prepared.model, prepared),
+            old_pred=None,
+            ref_pred=None,
+            metrics=metrics,
+            optim_step_idx=0,
+            train_output_inputs=[],
+        )
+
+    reduced = metrics.reduce()
+    assert reduced["x0_max_abs_diff"] == 0.0
+    assert reduced["engine_x0_mean_abs_diff"] == pytest.approx(0.5)
+    assert reduced["engine_x0_mean_abs_diff_audio"] == pytest.approx(0.5)
+    assert reduced["engine_latent_mean_abs_diff"] == pytest.approx(0.125)
+    assert reduced["engine_latent_mean_abs_diff_step0"] == 0.0
+    assert reduced["engine_latent_mean_abs_diff_step2"] == pytest.approx(0.25)
+    assert reduced["engine_x0_mean_abs_diff_step2"] == pytest.approx(0.5)
+
+
+def test_samples_the_actor_did_not_simulate_are_rejected():
+    ctx = _simulation_ctx()
+    pairs = _simulation_pairs([1, 2])
+    ctx = dataclasses.replace(
+        ctx, external_data={"simulation": dmd2.simulate_backward(ctx, pairs[:1], _stream_velocity)}
+    )
+    with pytest.raises(ValueError, match=r"also hold \[101\]"):
+        dmd2.take_simulated_samples(ctx, pairs)
+
+
+def test_engine_simulation_leaves_the_pairs_alone():
+    pairs = _generator_pairs(2)
+    assert dmd2.take_simulated_samples(_ctx(), pairs) is pairs
+
+
+def test_the_hooks_wire_the_simulation_to_both_groups():
+    from miles.backends.fsdp_utils.loss_hub import get_loss_hooks
+
+    actor, critic = (get_loss_hooks(Namespace(loss_type="dmd2"), role) for role in ("actor", "critic"))
+    assert actor.simulate is dmd2.simulate_backward and critic.simulate is None
+    assert critic.train_input is dmd2.take_simulated_samples
+    assert actor.train_input is dmd2.select_scored_pairs
+

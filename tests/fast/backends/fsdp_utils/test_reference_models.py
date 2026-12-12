@@ -138,9 +138,11 @@ def load_actor_forward_method(reshard_model=reshard_model):
     path = Path(__file__).resolve().parents[4] / "miles/backends/fsdp_utils/actor.py"
     source = ast.parse(path.read_text())
     actor = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "FSDPTrainRayActor")
-    method = next(
-        node for node in actor.body if isinstance(node, ast.FunctionDef) and node.name == "_forward_train_pair_batch"
-    )
+    methods = [
+        node
+        for node in actor.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_forward_train_pair_batch", "_compute_noise_pred")
+    ]
     namespace = dict(
         torch=torch,
         reshard_model=reshard_model,
@@ -149,8 +151,14 @@ def load_actor_forward_method(reshard_model=reshard_model):
         DiffusionLossContext=object,
         MetricBuffer=object,
     )
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace[method.name]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), namespace)
+
+    def forward_train_pair_batch(harness, *args, **kwargs):
+        # The production forward every stage runs, bound to the harness.
+        harness._compute_noise_pred = lambda model, batch_in: namespace["_compute_noise_pred"](harness, model, batch_in)
+        return namespace["_forward_train_pair_batch"](harness, *args, **kwargs)
+
+    return forward_train_pair_batch
 
 
 def make_actor_forward_harness(

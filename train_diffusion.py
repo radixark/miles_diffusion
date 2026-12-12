@@ -58,6 +58,12 @@ def train(args):
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         )
         train_outputs = {}
+        if args.loss_type == "dmd2" and args.dmd2_backward_simulation == "trainer":
+            logger.info(f"train: rollout {rollout_id} actor simulate start")
+            train_outputs["simulation"] = ray.get(actor_model.async_simulate(rollout_id, rollout_data_ref))
+            logger.info(f"train: rollout {rollout_id} actor simulate done")
+            if args.offload_train:
+                actor_model.offload()
         for role, train_group in train_groups.items():
             logger.info(f"train: rollout {rollout_id} {role} train start")
             # Each rank returns a Box around its output's ObjectRef; the driver keeps the boxes (not the payload)

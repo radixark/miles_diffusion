@@ -37,6 +37,7 @@ from .diffusion_update_weight_utils import (
 )
 from .ema import EMAOptimizer, reshard_model
 from .input_dtype_policy import InputDtypes
+from .lockstep import run_forwards_in_lockstep
 from .loss_hub import DiffusionLossContext, PreparedBatches, get_loss_hooks
 from .lr_scheduler import get_lr_scheduler
 from .metrics import new_metric_buffer
@@ -45,6 +46,13 @@ from .model_loader import load_fsdp_models
 from .parallel import create_fsdp_parallel_state
 
 logger = logging.getLogger(__name__)
+
+
+def _any_rank_forwarding(forwarding: bool) -> bool:
+    """Whether this rank or any other of the trainer group still has a forward to run."""
+    flag = torch.tensor([int(forwarding)], device=torch.cuda.current_device())
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
 
 
 def _enable_deterministic_training(args: Namespace) -> None:
@@ -348,6 +356,60 @@ class FSDPTrainRayActor(TrainRayActor):
         # object store until the paired rank of a later group reads it.
         return Box(ray.put(train_output))
 
+    def simulate(self, rollout_id: int, rollout_data_ref) -> Box:
+        """The loss's simulate hook on this rank's rollout shard, without grad, before any group trains on it."""
+        if self.args.offload_train:
+            self.wake_up()
+
+        with inverse_timer("train_wait"), timer("simulate"):
+            rollout_data = ray.get(rollout_data_ref[self.parallel_state.get_mesh("dp").get_local_rank()].inner)
+            if self.args.use_output_store:
+                materialize_stored_tensors(rollout_data["train_data"], store=self._output_store)
+            loss_ctx = self._loss_context(rollout_id, external_data={})
+            with torch.no_grad():
+                # The hook's forward count depends on this rank's pairs.
+                simulated = run_forwards_in_lockstep(
+                    lambda forward: self.loss_hooks.simulate(loss_ctx, rollout_data["train_data"], forward),
+                    self._compute_noise_pred,
+                    _any_rank_forwarding,
+                )
+            # A no-grad forward leaves FSDP's root parameters gathered; sleep must move the shards.
+            for model in self.models.values():
+                reshard_model(model)
+        return Box(ray.put(simulated))
+
+    def _loss_context(self, rollout_id: int, external_data: dict[str, Any]) -> DiffusionLossContext:
+        return DiffusionLossContext(
+            models=self.models,
+            reference_models=self.reference_models,
+            train_pipeline_config=self.train_pipeline_config,
+            sde_backends=self.sde_backends,
+            args=self.args,
+            forward_dtype=self._forward_dtype,
+            device=torch.device("cuda", torch.cuda.current_device()),
+            rollout_id=rollout_id,
+            dp_rank=self.parallel_state.dp_rank,
+            external_data=external_data,
+        )
+
+    def _compute_noise_pred(self, model, batch_in) -> dict[str, torch.Tensor]:
+        """The one forward every stage runs: the batch's inputs are cast to the family's boundary dtypes as they are
+        sent; op interiors stay autocast-managed."""
+        forward_dtype = self._forward_dtype
+        with torch.autocast(
+            "cuda",
+            dtype=forward_dtype,
+            enabled=forward_dtype != torch.float32 and self.train_pipeline_config.enable_autocast,
+        ):
+            return self.train_pipeline_config.compute_noise_pred(
+                model=model,
+                **batch_in.model_inputs(self._input_dtypes),
+                use_cfg=batch_in.use_cfg,
+                cfg_batching=batch_in.cfg_batching,
+                guidance_scale=batch_in.guidance_scale,
+                true_cfg_scale=batch_in.true_cfg_scale,
+            )
+
     def _train_core(self, rollout_id: int, rollout_data, external_data: dict[str, Any]) -> Any:
         """Run the shared diffusion training loop."""
         device = torch.device("cuda", torch.cuda.current_device())
@@ -356,18 +418,7 @@ class FSDPTrainRayActor(TrainRayActor):
         if not train_pairs:
             raise ValueError("rollout_data['train_data'] is empty")
 
-        loss_ctx = DiffusionLossContext(
-            models=self.models,
-            reference_models=self.reference_models,
-            train_pipeline_config=self.train_pipeline_config,
-            sde_backends=self.sde_backends,
-            args=self.args,
-            forward_dtype=self._forward_dtype,
-            device=device,
-            rollout_id=rollout_id,
-            dp_rank=self.parallel_state.dp_rank,
-            external_data=external_data,
-        )
+        loss_ctx = self._loss_context(rollout_id, external_data)
         if self.loss_hooks.train_input is not None:
             train_pairs = self.loss_hooks.train_input(loss_ctx, train_pairs)
         train_output_inputs: list = []  # one list per train call
@@ -535,26 +586,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 f"the prepare hook (--custom-prepare-train-batch-path) must return PreparedBatches, "
                 f"got {type(prepared_batches).__name__}"
             )
-        train_pipeline_config = self.train_pipeline_config
-        forward_dtype = self._forward_dtype
         prepared = prepared_batches.actor
-
-        def _compute_noise_pred(model, batch_in) -> dict[str, torch.Tensor]:
-            # The batch's inputs are cast to the family's boundary dtypes as they are sent; op interiors stay
-            # autocast-managed.
-            with torch.autocast(
-                "cuda",
-                dtype=forward_dtype,
-                enabled=forward_dtype != torch.float32 and train_pipeline_config.enable_autocast,
-            ):
-                return train_pipeline_config.compute_noise_pred(
-                    model=model,
-                    **batch_in.model_inputs(self._input_dtypes),
-                    use_cfg=batch_in.use_cfg,
-                    cfg_batching=batch_in.cfg_batching,
-                    guidance_scale=batch_in.guidance_scale,
-                    true_cfg_scale=batch_in.true_cfg_scale,
-                )
 
         # The frozen teacher runs before the training forward, so its gather never overlaps the activations.
         teacher_pred = None
@@ -564,7 +596,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 raise ValueError("the prepared batches ask for a teacher forward, which needs --teacher-load")
             teacher = self.teacher_models[teacher_batch.component_name]
             with torch.no_grad():
-                teacher_pred = _compute_noise_pred(teacher, teacher_batch)
+                teacher_pred = self._compute_noise_pred(teacher, teacher_batch)
             # A no-grad forward leaves FSDP's root parameters gathered; sleep must move the shards.
             reshard_model(teacher)
 
@@ -572,24 +604,24 @@ class FSDPTrainRayActor(TrainRayActor):
         actor_forward_batch = prepared_batches.actor_forward
         if actor_forward_batch is not None:
             with torch.no_grad():
-                actor_forward_pred = _compute_noise_pred(actor_forward_batch.model, actor_forward_batch)
+                actor_forward_pred = self._compute_noise_pred(actor_forward_batch.model, actor_forward_batch)
 
-        new_pred = _compute_noise_pred(prepared.model, prepared)
+        new_pred = self._compute_noise_pred(prepared.model, prepared)
 
         # pi_old: the latest EMA, also when an async batch was sampled with the EMA before it.
         old_pred = None
         if self.args.loss_type == "nft":
             with torch.no_grad(), self.ema_optimizer.use_weights(prepared.model):
-                old_pred = _compute_noise_pred(prepared.model, prepared)
+                old_pred = self._compute_noise_pred(prepared.model, prepared)
 
         # KL reference.
         ref_pred = None
         if self.args.ref_mode == "ref":
             with torch.no_grad():
-                ref_pred = _compute_noise_pred(self.reference_models[prepared.component_name], prepared)
+                ref_pred = self._compute_noise_pred(self.reference_models[prepared.component_name], prepared)
         elif self.args.ref_mode == "lora_base":
             with torch.no_grad(), prepared.model.disable_adapter():
-                ref_pred = _compute_noise_pred(prepared.model, prepared)
+                ref_pred = self._compute_noise_pred(prepared.model, prepared)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
                 reshard_model(prepared.model)
 

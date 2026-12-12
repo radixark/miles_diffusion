@@ -4,11 +4,15 @@
 that step's training forward (the critic hooks' last step is the scoring batch), ``original`` scores them with a
 separate draw and forward (the last step's actor-forward batch) before the critic trains that step on them, as
 tianweiy/DMD2 does.
+
+--dmd2-backward-simulation picks who samples the student: ``engine`` trains on the rollout engine's x_i and x0,
+``trainer`` on the student's own steps from the rollout's initial noise (simulate_backward, before the critic trains).
 """
 
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 
 import torch
 
@@ -234,8 +238,74 @@ def _is_scored_before_training(ctx: DiffusionLossContext, optim_step_idx: int) -
     return ctx.args.dmd2_critic_scoring == "original" and optim_step_idx == ctx.args.num_steps_per_rollout - 1
 
 
+def simulate_backward(
+    ctx: DiffusionLossContext,
+    train_pairs: list[dict],
+    compute_noise_pred: Callable[[torch.nn.Module, PreparedBatch], dict[str, torch.Tensor]],
+) -> dict[int, dict]:
+    """--dmd2-backward-simulation trainer: per pair, the student's plain Euler steps 0..i-1 from the rollout's initial
+    noise, then its x0 at step i, unguided, every stream on its own grid. Runs on the actor before any group trains.
+
+    Each step's forward is generator_batch on that step's input alone, so step i is the student's training forward on
+    its one-sample micro-batch, which then replays this x0 bit for bit.
+
+    Returns, by sample, the per-stream ``latent`` (x_i) and ``x0`` on the host.
+    """
+    simulated = {}
+    for pair in train_pairs:
+        step_index = pair["step_index"]
+        latents = pair["initial_latent"]
+        for step in range(step_index + 1):
+            step_pair = {
+                **pair,
+                "latent": latents,
+                "timestep": _trajectory_point(pair["trajectory_timesteps"], step),
+                "sigma": _trajectory_point(pair["trajectory_sigmas"], step),
+            }
+            prepared = generator_batch(ctx, [step_pair], microbatch_id=0, optim_step_idx=0)
+            velocity = compute_noise_pred(prepared.model, prepared)
+            if step == step_index:
+                x0 = _x0_from_velocity(prepared, velocity)
+                break
+            next_sigmas = _trajectory_point(pair["trajectory_sigmas"], step + 1)
+            # x_{k+1} = x_k + (sigma_{k+1} - sigma_k) v_k, the engine's plain Euler (ode) step, on the one sample.
+            latents = {
+                stream_name: stream_latents[0]
+                + (next_sigmas[stream_name].to(ctx.device, torch.float32) - prepared.extras["sigmas"][stream_name][0])
+                * velocity[stream_name][0].float()
+                for stream_name, stream_latents in prepared.latents.items()
+            }
+        simulated[pair["sample_index"]] = {
+            "latent": {stream_name: stream_latents.cpu() for stream_name, stream_latents in latents.items()},
+            "x0": {stream_name: stream_x0[0].cpu() for stream_name, stream_x0 in x0.items()},
+        }
+    return simulated
+
+
+def _trajectory_point(trajectory: dict[str, torch.Tensor], step: int) -> dict[str, torch.Tensor]:
+    """Each stream's value at ``step`` of a per-stream trajectory field."""
+    return {stream_name: values[step] for stream_name, values in trajectory.items()}
+
+
+def take_simulated_samples(ctx: DiffusionLossContext, train_pairs: list[dict]) -> list[dict]:
+    """Under --dmd2-backward-simulation trainer, each pair with the student's simulated ``latent`` and ``x0``
+    (ctx.external_data["simulation"], from the paired actor rank); the pairs as they are otherwise. The critic's
+    train-input hook."""
+    if ctx.args.dmd2_backward_simulation != "trainer":
+        return train_pairs
+    simulated = ctx.external_data["simulation"]
+    missing = [pair["sample_index"] for pair in train_pairs if pair["sample_index"] not in simulated]
+    if missing:
+        raise ValueError(
+            f"the actor simulated {len(simulated)} samples, but this rank's train pairs also hold {missing}"
+        )
+    return [{**pair, **simulated[pair["sample_index"]]} for pair in train_pairs]
+
+
 def select_scored_pairs(ctx: DiffusionLossContext, train_pairs: list[dict]) -> list[dict]:
-    """The pairs of the critic's last step, which it scored; the actor trains on these only."""
+    """The pairs of the critic's last step, which it scored, with their simulated samples under
+    --dmd2-backward-simulation trainer; the actor trains on these only."""
+    train_pairs = take_simulated_samples(ctx, train_pairs)
     scores = ctx.external_data["critic"]
     scored = [pair for pair in train_pairs if pair["sample_index"] in scores]
     if len(scored) != len(scores):
@@ -372,6 +442,8 @@ def dmd2_loss_formula(
         resolutions=ctx.args.diffusion_resolution_bucket_list,
         num_frames=ctx.args.diffusion_num_frames_bucket_list,
     )
+    if ctx.args.dmd2_backward_simulation == "trainer":
+        _record_engine_drift(metrics, batch, ctx.device)
     return loss_sum
 
 
@@ -413,6 +485,30 @@ def _record_distillation_health(
         if key in STEP_SCHEMA:
             for index, pair in enumerate(batch):
                 metrics.emit_mean(step_metric_key(key, pair["step_index"]), total=values[index], count=1)
+
+
+@torch.no_grad()
+def _record_engine_drift(metrics: MetricBuffer, batch: list[dict], device: torch.device) -> None:
+    """Under --dmd2-backward-simulation trainer, how far the student's simulated x_i and x0 sit from the engine's on
+    the same initial noise: ``engine_latent_mean_abs_diff`` and ``engine_x0_mean_abs_diff``, overall, per stop step and,
+    over several streams, per stream. Step 0's x_i is that noise, so its latent drift is 0."""
+    for key, field, engine_field in (
+        ("engine_latent_mean_abs_diff", "latent", "engine_latent"),
+        ("engine_x0_mean_abs_diff", "x0", "engine_x0"),
+    ):
+        simulated = stack_train_pair_field(batch, field, device)
+        engine = stack_train_pair_field(batch, engine_field, device)
+        # Weighted by each stream's share of the elements, like x0_mean_abs_diff.
+        num_elements = sum(values[0].numel() for values in simulated.values())
+        per_pair_diff = 0.0
+        for stream_name, values in simulated.items():
+            stream_diff = (values - engine[stream_name]).abs().flatten(1).mean(dim=1)
+            per_pair_diff = per_pair_diff + (values[0].numel() / num_elements) * stream_diff
+            if len(simulated) > 1:
+                metrics.emit_mean(f"{key}_{stream_name}", total=stream_diff.sum(), count=len(batch))
+        metrics.emit_mean(key, total=per_pair_diff.sum(), count=len(batch))
+        for index, pair in enumerate(batch):
+            metrics.emit_mean(step_metric_key(key, pair["step_index"]), total=per_pair_diff[index], count=1)
 
 
 @torch.no_grad()

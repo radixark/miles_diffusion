@@ -110,6 +110,10 @@ class RayTrainGroup:
             for rank, actor in enumerate(self._actor_handlers)
         ]
 
+    def async_simulate(self, rollout_id, rollout_data_ref):
+        """Run the loss's simulate hook on each rank's rollout shard; rank i's output pairs with rank i of each group."""
+        return [actor.simulate.remote(rollout_id, rollout_data_ref) for actor in self._actor_handlers]
+
     def save_model(self, rollout_id, force_sync=False):
         """Save actor model"""
         return ray.get([actor.save_model.remote(rollout_id, force_sync=force_sync) for actor in self._actor_handlers])

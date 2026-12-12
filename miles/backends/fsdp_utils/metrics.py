@@ -45,6 +45,8 @@ SCHEMA = {
     "x0_mean_abs_diff": MetricReduce.MEAN,
     "x0_max_abs_diff": MetricReduce.MAX,
     "x0_rel_max": MetricReduce.MAX,
+    "engine_latent_mean_abs_diff": MetricReduce.MEAN,
+    "engine_x0_mean_abs_diff": MetricReduce.MEAN,
     "peak_memory_allocated_gb": MetricReduce.MAX,
     "device_memory_used_gb": MetricReduce.MAX,
 }
@@ -56,6 +58,8 @@ STEP_SCHEMA = {
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,
     "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "x0_mean_abs_diff": MetricReduce.MEAN,
+    "engine_latent_mean_abs_diff": MetricReduce.MEAN,
+    "engine_x0_mean_abs_diff": MetricReduce.MEAN,
 }
 
 
@@ -72,6 +76,8 @@ STREAM_SCHEMA = {
     "dmd2_grad_kept_norm_ratio": MetricReduce.MEAN,
     "dmd2_x0_mean": MetricReduce.MEAN,
     "dmd2_x0_std": MetricReduce.MEAN,
+    "engine_latent_mean_abs_diff": MetricReduce.MEAN,
+    "engine_x0_mean_abs_diff": MetricReduce.MEAN,
 }
 
 
