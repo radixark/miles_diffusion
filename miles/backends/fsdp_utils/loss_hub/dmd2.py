@@ -442,7 +442,7 @@ def dmd2_loss_formula(
         resolutions=ctx.args.diffusion_resolution_bucket_list,
         num_frames=ctx.args.diffusion_num_frames_bucket_list,
     )
-    if ctx.args.dmd2_backward_simulation == "trainer":
+    if ctx.args.dmd2_backward_simulation == "trainer" and not ctx.args.dmd2_skip_engine_denoising:
         _record_engine_drift(metrics, batch, ctx.device)
     return loss_sum
 
