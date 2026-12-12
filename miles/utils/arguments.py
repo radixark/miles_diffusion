@@ -1671,7 +1671,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1914,6 +1914,44 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 choices=["overall", "aesthetic", "technical"],
                 default="overall",
                 help="DOVER quality score to optimize, using the official [0, 1] calibration.",
+            )
+
+            parser.add_argument(
+                "--audiobox-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray AudioBox actors used when --rm-type audiobox.",
+            )
+            parser.add_argument(
+                "--audiobox-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per AudioBox actor when the reward is not colocated. "
+                "Use a fractional value below 1.0 to share a GPU with other reward models.",
+            )
+            parser.add_argument(
+                "--audiobox-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat AudioBox actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--audiobox-batch-size",
+                type=int,
+                default=8,
+                help="Samples scored per AudioBox actor call (their 10 s windows are stacked into one forward).",
+            )
+            parser.add_argument(
+                "--audiobox-checkpoint-path",
+                type=str,
+                default=None,
+                help="facebook/audiobox-aesthetics repo id or a local dir holding its model.safetensors + config.json.",
+            )
+            parser.add_argument(
+                "--audiobox-score-type",
+                choices=["pq", "pc", "ce", "cu"],
+                default="pq",
+                help="AudioBox Aesthetics axis to optimize: production quality / complexity, content enjoyment / usefulness.",
             )
 
             parser.add_argument(
@@ -2978,6 +3016,14 @@ def miles_validate_args(args):
         raise ValueError(f"--dover-batch-size must be positive, got {args.dover_batch_size}")
     if args.dover_num_gpus_per_worker < 0:
         raise ValueError(f"--dover-num-gpus-per-worker must be non-negative, got {args.dover_num_gpus_per_worker}")
+    if args.audiobox_num_workers <= 0:
+        raise ValueError(f"--audiobox-num-workers must be positive, got {args.audiobox_num_workers}")
+    if args.audiobox_batch_size <= 0:
+        raise ValueError(f"--audiobox-batch-size must be positive, got {args.audiobox_batch_size}")
+    if args.audiobox_num_gpus_per_worker < 0:
+        raise ValueError(
+            f"--audiobox-num-gpus-per-worker must be non-negative, got {args.audiobox_num_gpus_per_worker}"
+        )
 
     colocated_reward_workers = {
         name: num_workers
@@ -2987,6 +3033,7 @@ def miles_validate_args(args):
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
             ("dover", args.dover_reward_colocate, args.dover_num_workers),
+            ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
         )
         if colocate
     }
