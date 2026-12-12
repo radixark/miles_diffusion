@@ -1250,6 +1250,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "train/engine_*_mean_abs_diff drift metrics.",
             )
             parser.add_argument(
+                "--dmd2-skip-engine-denoising",
+                action="store_true",
+                help="Under --dmd2-backward-simulation trainer, the engine stops at step 0 and returns only the "
+                "initial noise: one DiT forward per sample instead of the student's steps 0..i, which only fed the "
+                "train/engine_*_mean_abs_diff drift metrics, so those are not logged. The trainer draws each sample's "
+                "stop step from its seed and takes the step grids from the model family's rollout schedule.",
+            )
+            parser.add_argument(
                 "--critic-load",
                 type=str,
                 default=None,
@@ -2398,6 +2406,8 @@ def validate_dmd2_args(args) -> None:
             raise ValueError("--dmd2-pdmd projects the student update of --loss-type dmd2")
         if args.dmd2_backward_simulation != "engine":
             raise ValueError("--dmd2-backward-simulation picks who samples the student of --loss-type dmd2")
+        if args.dmd2_skip_engine_denoising:
+            raise ValueError("--dmd2-skip-engine-denoising stops the engine of --loss-type dmd2 at step 0")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
@@ -2437,6 +2447,10 @@ def validate_dmd2_args(args) -> None:
             f"--dmd2-critic-steps-per-rollout {critic_steps} must be >= 1 and split each of the {dp_size} DP "
             f"shards of the {args.global_batch_size} samples per rollout into whole --micro-batch-size "
             f"{args.micro_batch_size} micro-batches"
+        )
+    if args.dmd2_skip_engine_denoising and args.dmd2_backward_simulation != "trainer":
+        raise ValueError(
+            "--dmd2-skip-engine-denoising leaves the student's steps to the trainer: add --dmd2-backward-simulation trainer"
         )
     # The simulation steps one sample per forward, so only one-sample micro-batches replay its step i bit for bit.
     if args.dmd2_backward_simulation == "trainer" and args.micro_batch_size != 1:

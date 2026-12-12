@@ -181,6 +181,15 @@ class TrainPipelineConfig(abc.ABC):
         """The frame count the engine returns for a request of ``num_frames``; default the same."""
         return num_frames
 
+    @classmethod
+    def rollout_step_grids(cls, args) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """Per latent stream, the ``(timesteps, sigmas)`` of every rollout step ``0 .. T-1`` (``sigmas`` ending in the
+        terminal ``sigma_T``), bit for bit as the engine's rollout reports them, for a trainer that steps the student
+        past where the engine stopped (--dmd2-skip-engine-denoising). Default: the family does not provide them."""
+        raise NotImplementedError(
+            f"{cls.__name__} does not rebuild the rollout's step grids, which --dmd2-skip-engine-denoising needs"
+        )
+
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""
 

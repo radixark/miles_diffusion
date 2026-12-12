@@ -8,6 +8,7 @@ register_cpu_ci(est_time=5, suite="stage-a-cpu", labels=[])
 from argparse import Namespace
 
 from miles.rollout.step_strategy_hub import (
+    dmd2_stop_step,
     epoch_global_random_choice,
     ode_and_return_last,
     sde_window,
@@ -47,7 +48,7 @@ def test_stop_at_random_step_ships_x_i_and_its_x0_prediction():
     stops = set()
     for seed in range(32):
         sde, ret, stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="engine"), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
         )
         assert sde is None
         assert ret == [stop, stop + 1]
@@ -59,11 +60,21 @@ def test_trainer_backward_simulation_also_ships_the_initial_noise():
     """Same stop step per seed as the engine's simulation, plus step 0, which step 0's own x_i already is."""
     for seed in range(32):
         _, engine_ret, engine_stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="engine"), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
         )
         sde, ret, stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="trainer"), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="trainer", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
         )
         assert sde is None and stop == engine_stop
         assert ret == ([0, 1] if stop == 0 else [0, stop, stop + 1])
 
+
+def test_skipping_engine_denoising_stops_the_engine_at_step_0_with_the_noise_alone():
+    """The stop step moves to the trainer, which draws the one the other modes send for the same seed."""
+    skip = Namespace(dmd2_backward_simulation="trainer", dmd2_skip_engine_denoising=True)
+    for seed in range(32):
+        _, _, engine_stop = stop_at_random_step(
+            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), 4, seed
+        )
+        assert stop_at_random_step(skip, Sample(), num_steps=4, seed=seed) == (None, [0], 0)
+        assert dmd2_stop_step(seed, 4) == engine_stop

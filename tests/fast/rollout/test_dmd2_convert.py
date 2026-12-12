@@ -16,6 +16,10 @@
     [0, i, i+1] ([x_0, x0_0] at [0, 1] when i = 0); the pair carries the engine's x_i and x0_i as engine_latent and
     engine_x0, the initial noise as initial_latent and the timesteps and sigmas of steps 0..i as
     trajectory_timesteps and trajectory_sigmas, and no latent or x0, which the student's simulation fills.
+
+    --dmd2-skip-engine-denoising: the request stops at step 0 and returns [x_0] at [0]; the pair takes its stop step
+    from the sample's seed (dmd2_stop_step) and steps 0..i of each stream's grid from the family's rollout_step_grids,
+    whose step 0 must equal the engine's; it carries no engine x_i or x0.
     Under a shape strategy a pair carries its sample's (height, width) as resolution, under
     --diffusion-num-frames-buckets its frame count as num_frames; otherwise neither.
 """
@@ -39,12 +43,14 @@ FULL_TIMESTEPS = [1000.0, 750.0, 500.0, 250.0]
 AUDIO_SIGMAS = [1.0, 0.6, 0.3, 0.1, 0.0]
 AUDIO_TIMESTEPS = [1000.0, 600.0, 300.0, 100.0]
 
-VISUAL_ONLY = Namespace(primary_stream="visual", forward_extra_streams=[], dmd2_backward_simulation="engine")
+VISUAL_ONLY = Namespace(primary_stream="visual", forward_extra_streams=[], dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False)
 VISUAL_AND_AUDIO = Namespace(
-    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="engine"
+    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="engine",
+    dmd2_skip_engine_denoising=False,
 )
 TRAINER_SIMULATION = Namespace(
-    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="trainer"
+    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="trainer",
+    dmd2_skip_engine_denoising=False,
 )
 
 
@@ -203,3 +209,82 @@ def test_a_response_of_the_other_simulation_is_rejected(args, make_sample, messa
     with pytest.raises(ValueError, match=message):
         expand_samples_to_train_pairs(args, [make_sample()], [0.0], [0.0])
 
+
+class _GridConfig:
+    """A family whose visual grid is FULL_SIGMAS / FULL_TIMESTEPS and audio grid AUDIO_SIGMAS / AUDIO_TIMESTEPS."""
+
+    @classmethod
+    def rollout_step_grids(cls, args):
+        return {
+            "visual": (torch.tensor(FULL_TIMESTEPS), torch.tensor(FULL_SIGMAS)),
+            "audio": (torch.tensor(AUDIO_TIMESTEPS), torch.tensor(AUDIO_SIGMAS)),
+        }
+
+
+NOISE_ONLY = Namespace(
+    primary_stream="visual",
+    forward_extra_streams=["audio"],
+    dmd2_backward_simulation="trainer",
+    dmd2_skip_engine_denoising=True,
+    diffusion_num_steps=4,
+    train_pipeline_config_path=f"{__name__}._GridConfig",
+)
+
+
+def _noise_only_trajectory(value, sigmas=FULL_SIGMAS, timesteps=FULL_TIMESTEPS, shape=(2, 3)):
+    """The engine stopped at step 0: the noise -value at [0] on the grid cut after sigma_0."""
+    return DiTTrajectory(
+        latents=torch.full(shape, -float(value)).unsqueeze(0),
+        timesteps=torch.tensor(timesteps[:1] + [0.0]),
+        sigmas=torch.tensor(sigmas[:1] + [0.0]),
+        latent_step_indices=torch.tensor([0]),
+    )
+
+
+def _noise_only_sample(index, seed):
+    sample = Sample(
+        index=index,
+        prompt=f"prompt {index}",
+        denoising_env=DenoisingEnv(),
+        dit_trajectory=_noise_only_trajectory(index),
+    )
+    sample.seed = seed
+    audio = _noise_only_trajectory(100 + index, AUDIO_SIGMAS, AUDIO_TIMESTEPS, shape=(5,))
+    sample.extra_streams = {"audio": RolloutStreamData(dit_trajectory=audio)}
+    return sample
+
+
+def test_skipping_engine_denoising_takes_the_stop_step_from_the_seed_and_the_grid_from_the_family():
+    from miles.rollout.step_strategy_hub import dmd2_stop_step
+
+    seeds = list(range(40, 48))
+    pairs = expand_samples_to_train_pairs(
+        NOISE_ONLY, [_noise_only_sample(n, seed) for n, seed in enumerate(seeds)], [0.0] * 8, [0.0] * 8
+    )["train_data"]
+
+    assert [pair["step_index"] for pair in pairs] == [dmd2_stop_step(seed, 4) for seed in seeds]
+    # Several stop steps, so each grid cut below is checked at more than one length.
+    assert len({pair["step_index"] for pair in pairs}) > 1
+    for n, pair in enumerate(pairs):
+        stop = pair["step_index"]
+        assert torch.equal(pair["initial_latent"]["visual"], torch.full((2, 3), -float(n)))
+        assert torch.equal(pair["initial_latent"]["audio"], torch.full((5,), -float(100 + n)))
+        assert pair["trajectory_sigmas"]["audio"].tolist() == pytest.approx(AUDIO_SIGMAS[: stop + 1])
+        assert pair["trajectory_timesteps"]["visual"].tolist() == FULL_TIMESTEPS[: stop + 1]
+        assert pair["timestep"]["visual"] == torch.tensor(FULL_TIMESTEPS[stop])
+        assert float(pair["sigma"]["audio"]) == pytest.approx(AUDIO_SIGMAS[stop])
+        assert not {"latent", "x0", "engine_latent", "engine_x0"} & set(pair)
+
+
+def test_a_grid_that_does_not_start_where_the_engine_did_is_rejected():
+    sample = _noise_only_sample(1, seed=7)
+    sample.dit_trajectory.sigmas = torch.tensor([0.999, 0.0])
+    with pytest.raises(ValueError, match="the engine's step 0 of the stream 'visual'"):
+        expand_samples_to_train_pairs(NOISE_ONLY, [sample], [0.0], [0.0])
+
+
+def test_a_rollout_that_ran_past_step_0_is_rejected_when_skipping_engine_denoising():
+    sample = _noise_only_sample(1, seed=7)
+    sample.dit_trajectory = _trajectory_from_noise(1, 2)
+    with pytest.raises(ValueError, match=r"returned steps \[0, 2, 3\]"):
+        expand_samples_to_train_pairs(NOISE_ONLY, [sample], [0.0], [0.0])

@@ -81,12 +81,21 @@ def ode_and_return_last(
     return None, [num_steps], None
 
 
+def dmd2_stop_step(seed: int, num_steps: int) -> int:
+    """The DMD2 stop step a request of ``seed`` draws."""
+    return int(np.random.default_rng(seed).integers(num_steps))
+
+
 def stop_at_random_step(
     args: Namespace, sample: Sample, num_steps: int, seed: int
 ) -> tuple[list[int] | None, list[int] | None, int | None]:
     """DMD2 backward simulation: stop at a random step i and ship x_i plus its x0 prediction; under
-    --dmd2-backward-simulation trainer also the initial noise x_0, which the student steps from again."""
-    stop = int(np.random.default_rng(seed).integers(num_steps))
+    --dmd2-backward-simulation trainer also the initial noise x_0, which the student steps from again. Under
+    --dmd2-skip-engine-denoising the engine stops at step 0 and ships the noise alone: the trainer draws the stop step
+    from the sample's seed (dmd2_stop_step) and steps the student there itself."""
+    if args.dmd2_skip_engine_denoising:
+        return None, [0], 0
+    stop = dmd2_stop_step(seed, num_steps)
     if args.dmd2_backward_simulation == "trainer":
         return None, sorted({0, stop, stop + 1}), stop
     return None, [stop, stop + 1], stop

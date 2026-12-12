@@ -78,6 +78,8 @@ rollout's initial noise; both groups' train-input hooks swap in its x_i and x0:
   test_samples_the_actor_did_not_simulate_are_rejected   a broken rank pairing fails instead of training on nothing
   test_engine_simulation_leaves_the_pairs_alone          the default trains on the engine's samples as before
   test_the_hooks_wire_the_simulation_to_both_groups      the actor simulates; the critic and the actor read it
+  test_without_an_engine_trajectory_no_engine_drift_is_logged   --dmd2-skip-engine-denoising: pairs carry no
+                                                         engine x_i or x0, and the formula needs none
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -167,6 +169,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_critic_scoring="reuse-critic-step",
             dmd2_pdmd=False,
             dmd2_backward_simulation="engine",
+            dmd2_skip_engine_denoising=False,
             diffusion_resolution_bucket_list=(),
             diffusion_num_frames_bucket_list=(),
         ),
@@ -1265,3 +1268,39 @@ def test_the_hooks_wire_the_simulation_to_both_groups():
     assert critic.train_input is dmd2.take_simulated_samples
     assert actor.train_input is dmd2.select_scored_pairs
 
+
+def test_without_an_engine_trajectory_no_engine_drift_is_logged():
+    ctx = _simulation_ctx()
+    ctx.args.dmd2_skip_engine_denoising = True
+    pairs = [
+        {key: value for key, value in pair.items() if key not in ("engine_latent", "engine_x0")}
+        for pair in _simulation_pairs([0, 3])
+    ]
+    simulated = dmd2.simulate_backward(ctx, pairs, _stream_velocity)
+    scores = {
+        pair["sample_index"]: {
+            "x0_real": {name: torch.zeros(SHAPES[name]) for name in GRIDS},
+            "x0_fake": {name: torch.ones(SHAPES[name]) for name in GRIDS},
+        }
+        for pair in pairs
+    }
+    ctx = dataclasses.replace(ctx, external_data={"simulation": simulated, "critic": scores})
+    metrics = _metrics(streams=("visual", "audio"))
+
+    for pair in dmd2.select_scored_pairs(ctx, pairs):
+        prepared = dmd2.generator_batch(ctx, [pair], microbatch_id=0, optim_step_idx=0)
+        dmd2.dmd2_loss_formula(
+            ctx,
+            [pair],
+            prepared,
+            new_pred=_stream_velocity(prepared.model, prepared),
+            old_pred=None,
+            ref_pred=None,
+            metrics=metrics,
+            optim_step_idx=0,
+            train_output_inputs=[],
+        )
+
+    reduced = metrics.reduce()
+    assert reduced["x0_max_abs_diff"] == 0.0
+    assert not any(key.startswith("engine_") for key in reduced)

@@ -91,6 +91,16 @@ H3_MIN_DURATION_SECONDS = 4.0
 H3_MAX_DURATION_SECONDS = 15.0
 
 
+def _h3_time_shift_sigmas(num_steps: int, shift: float) -> torch.Tensor:
+    """sgl-d's minimax_h3_time_shift_sigmas (no DMD rungs), op for op in float32, so the grid is the engine's bit for
+    bit: ``num_steps + 1`` points from 1 to 0, each shifted to ``shift s / (1 + (shift - 1) s)``."""
+    base = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float32)
+    shifted = torch.unique_consecutive(shift * base / (1 + (shift - 1) * base))
+    if shifted[-1].item() > 0.0:
+        shifted = torch.cat([shifted, torch.tensor([0.0], dtype=shifted.dtype)])
+    return shifted
+
+
 def _without_padding_tail(layout: dict, token_tags: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Token tags and position ids without the padding tail [cu_seqlens[1], seq_len).
 
@@ -232,6 +242,17 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             "fps",
         ):
             sampling_params.pop(key, None)
+
+    @classmethod
+    def rollout_step_grids(cls, args: Namespace) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """Each stream's rollout steps on its own time-shift grid (visual --diffusion-flow-shift, audio
+        --diffusion-audio-flow-shift): sgl-d's float32 sigmas and, as its rollout replays them, sigma x 1000."""
+        grids = {}
+        for stream_name, shift in (("visual", args.diffusion_flow_shift), ("audio", args.diffusion_audio_flow_shift)):
+            sigmas = _h3_time_shift_sigmas(args.diffusion_num_steps, float(shift))
+            # sgl-d's minimax_h3_rollout._replay_timesteps
+            grids[stream_name] = (sigmas[:-1] * 1000.0, sigmas)
+        return grids
 
     @classmethod
     def check_rollout_resolution(cls, height: int, width: int, *, source: str) -> None:
