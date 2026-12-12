@@ -10,7 +10,8 @@ name: PR Test
 #     container (default `latest`, or the tag a release branch's
 #     release-lock.json freezes), overridable via the `ci-image-tag:`
 #     PR-body line or the `ci_image_tag` dispatch input.
-#   * `docker-paths` + `docker-build` build a `pr-<num>` image on docker PRs.
+#   * `docker-paths` + `docker-build` build a `pr-<num>` image on docker PRs;
+#     `docker-build-cu13` builds `pr-<num>-cu13` (amd64 + arm64) as its own check.
 #   * `ci_megatron_pr` workflow_dispatch input removed — miles-D source has
 #     zero `from megatron` imports.
 #   * Nightly full CI on main: every suite with `--match-all-labels`, like
@@ -225,7 +226,7 @@ jobs:
           # Compare the PR merge commit with its current base.
           CHANGED_FILES=$(git diff --name-only HEAD^1 HEAD)
           # Same paths as docker-build.yml's post-merge filter.
-          if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(docker/Dockerfile|requirements\.txt)$'; then
+          if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(docker/Dockerfile|docker/build\.py|requirements\.txt)$'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -254,16 +255,44 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push
-        run: |
-          IMAGE="radixark/miles_diffusion:pr-${{ github.event.pull_request.number }}"
-          # --no-cache --pull: the Dockerfile fetches branch tips, so cached layers would pin stale sources.
-          docker build --no-cache --pull -f docker/Dockerfile . -t "${IMAGE}"
-          docker push "${IMAGE}"
+        run: python3 docker/build.py --variant cu129 --tag "pr-${{ github.event.pull_request.number }}"
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.
       - name: Prune local build leftovers
         if: always()
         run: docker image prune -f
+
+  # The cu13 image (amd64 + arm64) of a docker PR: its own check, outside resolve-ci-image's needs, on a non-GPU
+  # builder, so its QEMU half neither gates nor delays the cu129 GPU suites.
+  docker-build-cu13:
+    needs: [docker-paths]
+    if: needs.docker-paths.outputs.changed == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ["docker-build"]
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ format('refs/pull/{0}/merge', github.event.pull_request.number) }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
+        run: python3 docker/build.py --variant cu13 --tag "pr-${{ github.event.pull_request.number }}-cu13"
 
   resolve-ci-image:
     needs: [ci-gate, docker-build]

@@ -1,7 +1,7 @@
 name: Release Docker Image
 
-# Ported from radixark/miles (.github/workflows/release-docker.yml) with
-# docker-build.yml's build body; runbook: docs/developer/release.md.
+# Ported from radixark/miles (.github/workflows/release-docker.yml); builds
+# docker/build.py's cu129 variant; runbook: docs/developer/release.md.
 #
 # release-tag.yml dispatches this workflow explicitly after its GITHUB_TOKEN
 # tag push; independently pushed matching tags and manual retries also run it.
@@ -94,21 +94,18 @@ jobs:
       - name: Build and push v${{ steps.resolve.outputs.version }}
         shell: bash
         env:
-          IMAGE: radixark/miles_diffusion:v${{ steps.resolve.outputs.version }}
+          VERSION: ${{ steps.resolve.outputs.version }}
           SGLANG_IMAGE_TAG: ${{ steps.lock.outputs.sglang_image_tag }}
           SGLANG_IMAGE_DIGEST: ${{ steps.lock.outputs.sglang_image_digest }}
           SGLANG_COMMIT: ${{ steps.lock.outputs.sglang_commit }}
           MILES_DIFFUSION_COMMIT: ${{ steps.lock.outputs.miles_diffusion_commit }}
         run: |
-          # --no-cache --pull as in docker-build.yml: cached layers would pin
-          # stale sources; the base image is pinned by digest so --pull cannot
-          # move it.
-          docker build --no-cache --pull -f docker/Dockerfile . \
+          # build.py builds with --no-cache --pull; the base image is pinned by
+          # digest so --pull cannot move it.
+          python3 docker/build.py --variant cu129 --tag "v${VERSION}" \
             --build-arg "SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG}@${SGLANG_IMAGE_DIGEST}" \
             --build-arg "SGLANG_DIFFUSION_COMMIT=${SGLANG_COMMIT}" \
-            --build-arg "MILES_DIFFUSION_COMMIT=${MILES_DIFFUSION_COMMIT}" \
-            -t "${IMAGE}"
-          docker push "${IMAGE}"
+            --build-arg "MILES_DIFFUSION_COMMIT=${MILES_DIFFUSION_COMMIT}"
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.
       - name: Prune local build leftovers

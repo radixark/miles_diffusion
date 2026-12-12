@@ -1,6 +1,6 @@
 name: Docker PR tag cleanup
 
-# Deletes the `pr-<num>` tag that pr-test.yml's docker-build job pushed.
+# Deletes the `pr-<num>` and `pr-<num>-cu13` tags that pr-test.yml's docker-build jobs pushed.
 
 on:
   pull_request:
@@ -23,7 +23,9 @@ jobs:
                                'password': '${{ secrets.DOCKERHUB_TOKEN }}'}).encode(),
               headers={'Content-Type': 'application/json'})
           print(json.load(urllib.request.urlopen(req))['token'])")
-          curl -s -X DELETE \
-            -H "Authorization: JWT ${TOKEN}" \
-            "https://hub.docker.com/v2/repositories/radixark/miles_diffusion/tags/pr-${{ github.event.pull_request.number }}/" \
-            || true
+          for TAG in "pr-${{ github.event.pull_request.number }}" "pr-${{ github.event.pull_request.number }}-cu13"; do
+            curl -s -X DELETE \
+              -H "Authorization: JWT ${TOKEN}" \
+              "https://hub.docker.com/v2/repositories/radixark/miles_diffusion/tags/${TAG}/" \
+              || true
+          done

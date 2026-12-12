@@ -1,6 +1,7 @@
 name: Docker Build & Push
 
-# Ported from radixark/miles docker-build.yml, reduced to the single cu129 variant.
+# Ported from radixark/miles docker-build.yml. Builds the cu129 variant of docker/build.py; the cu13 variant has its
+# own workflow (docker-build-cu13.yml) so its failures never mark this run, which release-branch-cut.yml reads, failed.
 
 on:
   workflow_dispatch:
@@ -25,6 +26,7 @@ on:
       - main
     paths:
       - 'docker/Dockerfile'
+      - 'docker/build.py'
       - 'requirements.txt'
 
 concurrency:
@@ -54,14 +56,9 @@ jobs:
           IMAGE_TAG: ${{ inputs.tag }}
           UPDATE_LATEST: ${{ github.event_name == 'push' || inputs.update_latest }}
         run: |
-          [ -z "${IMAGE_TAG}" ] && IMAGE_TAG="dev-cu129-sglang-main-$(date +%Y%m%d)"
-          # --no-cache --pull: the Dockerfile fetches branch tips, so cached layers would pin stale sources.
-          docker build --no-cache --pull -f docker/Dockerfile . -t "${IMAGE_REPO}:${IMAGE_TAG}"
-          docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-          if [ "${UPDATE_LATEST}" = "true" ]; then
-            docker tag "${IMAGE_REPO}:${IMAGE_TAG}" "${IMAGE_REPO}:latest"
-            docker push "${IMAGE_REPO}:latest"
-          fi
+          python3 docker/build.py --variant cu129 --image-repo "${IMAGE_REPO}" \
+            ${IMAGE_TAG:+--tag "${IMAGE_TAG}"} \
+            $([ "${UPDATE_LATEST}" = "true" ] && echo --latest)
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.
       - name: Prune local build leftovers
