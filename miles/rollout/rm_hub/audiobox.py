@@ -12,10 +12,9 @@ The predictor is a WavLM encoder plus one 5-layer MLP head per axis, released at
 ``facebook/audiobox-aesthetics``. The vendored model in ``_audiobox/`` is a faithful copy of the
 official ``audiobox_aesthetics`` package, so scores match it bit-exact without a pip install.
 
-``audiobox_rm`` returns a dict per sample ``{"pq", "pc", "ce", "cu", "overall"}``;
-``overall = pq_weight*pq + pc_weight*pc + ce_weight*ce + cu_weight*cu``, and ``--reward-key``
-picks the entry GRPO trains on (every key also gets its own ``rollout/reward/<name>_mean`` panel).
-The model is no-reference: it scores the audio itself, not its alignment to the prompt.
+``audiobox_rm`` returns one float per sample: the axis selected by ``--audiobox-score-type``
+(``pq`` / ``pc`` / ``ce`` / ``cu``), which is what GRPO trains on. The model is no-reference:
+it scores the audio itself, not its alignment to the prompt.
 """
 
 from __future__ import annotations
@@ -35,9 +34,8 @@ from .core import AsyncRewardActorPool, record_reward_queue_depth
 _AUDIOBOX_REPO = "facebook/audiobox-aesthetics"
 _SAMPLE_RATE = 16000
 
-# The four aesthetic axes, in the checkpoint's order; dict keys are lowercased for the panels.
+# The four aesthetic axes, in the checkpoint's order.
 _AXES = ("CE", "CU", "PC", "PQ")
-_DIMENSIONS = tuple(axis.lower() for axis in _AXES)  # ("ce", "cu", "pc", "pq")
 
 # The predictor windows the utterance into 10 s segments and averages them; a short clip is one window.
 _WINDOW_SECONDS = 10.0
@@ -70,26 +68,20 @@ def _make_inference_batch(
 
 
 class AudioboxScorer(torch.nn.Module):
-    """Audiobox-Aesthetics scorer for batches of ``GeneratedMedia.audio``; one dict per sample."""
+    """Audiobox-Aesthetics scorer for batches of ``GeneratedMedia.audio``; one float per sample."""
 
     def __init__(
         self,
         *,
         device: str = "cuda",
         checkpoint_path: str | None = None,
-        pq_weight: float = 1.0,
-        pc_weight: float = 1.0,
-        ce_weight: float = 1.0,
-        cu_weight: float = 1.0,
+        score_type: str = "pq",
     ) -> None:
         super().__init__()
         from ._audiobox import AesMultiOutput, Normalize
 
         self.device = torch.device(device)
-        self.pq_weight = pq_weight
-        self.pc_weight = pc_weight
-        self.ce_weight = ce_weight
-        self.cu_weight = cu_weight
+        self.score_type = score_type
         repo = checkpoint_path or _AUDIOBOX_REPO
 
         model = AesMultiOutput.from_pretrained(repo)
@@ -103,7 +95,7 @@ class AudioboxScorer(torch.nn.Module):
         }
 
     @torch.no_grad()
-    def forward(self, outputs: Sequence[GeneratedMedia]) -> list[dict[str, float]]:
+    def forward(self, outputs: Sequence[GeneratedMedia]) -> list[float]:
         import torchaudio
 
         # resample to the predictor's 16 kHz and mix to mono, as the official predictor does
@@ -122,21 +114,13 @@ class AudioboxScorer(torch.nn.Module):
         bids = torch.tensor(bids, device=self.device)
 
         preds_all = self.model({"wav": windows, "mask": masks})
-        rows = []
+        axis = self.score_type.upper()
+        preds = self.target_transform[axis].inverse(preds_all[axis])
+        scores = []
         for i in range(len(outputs)):
-            row = {}
-            for axis, dim in zip(_AXES, _DIMENSIONS, strict=True):
-                preds = self.target_transform[axis].inverse(preds_all[axis])
-                weights_ii = weights[bids == i]
-                row[dim] = float((preds[bids == i] * weights_ii).sum() / weights_ii.sum().clamp(min=1e-9))
-            row["overall"] = (
-                self.pq_weight * row["pq"]
-                + self.pc_weight * row["pc"]
-                + self.ce_weight * row["ce"]
-                + self.cu_weight * row["cu"]
-            )
-            rows.append(row)
-        return rows
+            weights_ii = weights[bids == i]
+            scores.append(float((preds[bids == i] * weights_ii).sum() / weights_ii.sum().clamp(min=1e-9)))
+        return scores
 
 
 class AudioboxRewardActor:
@@ -148,7 +132,7 @@ class AudioboxRewardActor:
             torch.cuda.set_device(0)
         self.scorer = AudioboxScorer(device="cuda" if use_cuda else "cpu", **scorer_kwargs)
 
-    def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[dict[str, float]]:
+    def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[float]:
         # the predictor is no-reference, so prompts go unused
         return self.scorer(outputs)
 
@@ -162,10 +146,7 @@ class AsyncAudioboxPool(AsyncRewardActorPool, metaclass=SingletonMeta):
             actor_cls=AudioboxRewardActor,
             actor_kwargs={
                 "checkpoint_path": args.audiobox_checkpoint_path,
-                "pq_weight": args.audiobox_pq_weight,
-                "pc_weight": args.audiobox_pc_weight,
-                "ce_weight": args.audiobox_ce_weight,
-                "cu_weight": args.audiobox_cu_weight,
+                "score_type": args.audiobox_score_type,
             },
             num_workers=args.audiobox_num_workers,
             batch_size=args.audiobox_batch_size,
@@ -177,7 +158,7 @@ class AsyncAudioboxPool(AsyncRewardActorPool, metaclass=SingletonMeta):
         )
 
 
-async def audiobox_rm(args, samples: Sequence[Sample]) -> list[dict[str, float]]:
+async def audiobox_rm(args, samples: Sequence[Sample]) -> list[float]:
     pool = AsyncAudioboxPool(args)
     # the pool refuses a sample without a waveform, so a model that returns no audio fails here
     scores, max_queue_depth = await pool.score([s.generated_media for s in samples], [s.prompt for s in samples])

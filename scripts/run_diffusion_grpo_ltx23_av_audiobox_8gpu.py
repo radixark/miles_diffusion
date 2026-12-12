@@ -2,8 +2,8 @@
 
 The joint audio-video family (`--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio`)
 rolls out and trains both streams, and returns the decoded soundtrack, which `--rm-type audiobox` scores
-on PQ / PC / CE / CU. `--reward-key pq` trains on Production Quality; the eval rollout, run every
-`--eval-interval` steps on the held-out prompts, reports every axis under `eval/audiobox_val/<axis>`.
+with `--audiobox-score-type pq` (Production Quality); the eval rollout, run every `--eval-interval` steps
+on the held-out prompts, reports that same score under `eval/audiobox_val`.
 
 All metrics (including the eval rewards) are teed to `<output-dir>/<run>/metrics.jsonl` via
 `MILES_METRICS_JSONL`; `scripts/collect_audiobox_eval_rewards.py` turns those rows into a compact
@@ -38,7 +38,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     eval_interval: int = 10
     eval_size: int = 16
     save_interval: int = 100
-    reward_key: str = "pq"
+    audiobox_score_type: str = "pq"
     data_dir: str = "/root/datasets"
     # Resume into the same run dir so metrics.jsonl keeps one continuous curve.
     run_name: str = ""
@@ -125,7 +125,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     lora_args = "--use-lora --lora-rank 64 --lora-alpha 128 --lora-init-weights gaussian "
 
     reward_args = (
-        f"--rm-type audiobox --reward-key {args.reward_key} "
+        f"--rm-type audiobox --audiobox-score-type {args.audiobox_score_type} "
         f"--audiobox-checkpoint-path {AUDIOBOX_CKPT} "
         "--audiobox-num-workers 1 "
         "--audiobox-batch-size 8 "

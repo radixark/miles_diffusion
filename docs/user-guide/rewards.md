@@ -199,10 +199,8 @@ Scoring: the predictor resamples the `[C, L]` waveform to 16 kHz mono, windows i
 (a short clip is one chunk), averages the per-chunk scores, and de-normalises each head with the mean/std
 shipped in the checkpoint. The raw scores land near the 1–10 human scale.
 
-It returns a dict per sample `{"pq", "pc", "ce", "cu", "overall"}`, where
-`overall = pq_weight*pq + pc_weight*pc + ce_weight*ce + cu_weight*cu`. `--reward-key` picks the entry
-GRPO trains on; every key also gets its own `rollout/reward/<name>_mean` panel and, on eval,
-`eval/<dataset>/<name>`.
+It returns one float per sample: `--audiobox-score-type` selects the axis (`pq` by default) that GRPO
+trains on, and the same score is logged as `rollout/reward/raw_mean` and, on eval, `eval/<dataset>`.
 
 AudioBox is **no-reference**: it scores the audio itself, not its alignment to the prompt. Its actor pool
 requires `audio`, so it only works for recipes whose rollout returns the soundtrack (LTX-2.3 `ltx_av`,
@@ -215,15 +213,12 @@ H3 `t2va`); a silent rollout is an error.
 | `--audiobox-batch-size` | 8 | Samples scored per actor call |
 | `--audiobox-checkpoint-path` | None | `facebook/audiobox-aesthetics` repo id or local dir |
 | `--audiobox-reward-colocate` | False | Seat the `--audiobox-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
-| `--audiobox-pq-weight` | 1.0 | Weight of `pq` in `overall` |
-| `--audiobox-pc-weight` | 1.0 | Weight of `pc` in `overall` |
-| `--audiobox-ce-weight` | 1.0 | Weight of `ce` in `overall` |
-| `--audiobox-cu-weight` | 1.0 | Weight of `cu` in `overall` |
+| `--audiobox-score-type` | pq | `pq` / `pc` / `ce` / `cu`: the axis returned as the reward |
 
 Example from `scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py` (LTX-2.3 AV, trained on PQ):
 
 ```bash
---rm-type audiobox --reward-key pq \
+--rm-type audiobox --audiobox-score-type pq \
 --audiobox-checkpoint-path /path/to/audiobox-aesthetics \
 --audiobox-batch-size 8 --audiobox-reward-colocate
 ```
@@ -389,7 +384,7 @@ generate_and_rm_microgroup()
     → all hpsv3?       hpsv3_rm (batched)
     → all clap?        clap_rm (batched, scores the waveform)
     → all dover?       dover_rm (batched video clips)
-    → all audiobox?    audiobox_rm (batched, scores the waveform on four aesthetic axes)
+    → all audiobox?    audiobox_rm (batched, scores the waveform on the selected aesthetic axis)
     → all ocr?         ocr_rm (batched, one image per actor call)
     → all custom_api?  custom_api_rm (batched, one request per actor call)
     → all openai_api?  openai_api_rm (batched, one request per actor call)

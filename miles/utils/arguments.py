@@ -1931,28 +1931,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="facebook/audiobox-aesthetics repo id or a local dir holding its model.safetensors + config.json.",
             )
             parser.add_argument(
-                "--audiobox-pq-weight",
-                type=float,
-                default=1.0,
-                help="Weight of the production-quality (PQ) head in the summed `overall` reward.",
-            )
-            parser.add_argument(
-                "--audiobox-pc-weight",
-                type=float,
-                default=1.0,
-                help="Weight of the production-complexity (PC) head in the summed `overall` reward.",
-            )
-            parser.add_argument(
-                "--audiobox-ce-weight",
-                type=float,
-                default=1.0,
-                help="Weight of the content-enjoyment (CE) head in the summed `overall` reward.",
-            )
-            parser.add_argument(
-                "--audiobox-cu-weight",
-                type=float,
-                default=1.0,
-                help="Weight of the content-usefulness (CU) head in the summed `overall` reward.",
+                "--audiobox-score-type",
+                choices=["pq", "pc", "ce", "cu"],
+                default="pq",
+                help="AudioBox Aesthetics axis to optimize: production quality / complexity, content enjoyment / usefulness.",
             )
 
             parser.add_argument(
