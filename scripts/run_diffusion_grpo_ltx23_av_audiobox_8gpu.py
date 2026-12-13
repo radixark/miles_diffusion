@@ -5,18 +5,13 @@ rolls out and trains both streams, and returns the decoded soundtrack, which `--
 with `--audiobox-score-type pq` (Production Quality); the eval rollout, run every `--eval-interval` steps
 on the held-out prompts, reports that same score under `eval/audiobox_val`.
 
-All metrics (including the eval rewards) are teed to `<output-dir>/<run>/metrics.jsonl` via
-`MILES_METRICS_JSONL`; `scripts/collect_audiobox_eval_rewards.py` turns those rows into a compact
-per-step table. Train, rollout engines and the AudioBox actor are colocated on the 8 GPUs.
+Train, rollout engines and the AudioBox actor are colocated on the 8 GPUs.
 
 Usage:
     python3 scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py
     python3 scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py --num-rollout 1000 --eval-interval 10
-    python3 scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py --num-rollout 1 --eval-interval 0 \
-        --extra-args "--debug-rollout-only"
 """
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,9 +19,7 @@ import typer
 
 import miles.utils.external_utils.command_utils as U
 
-# A local checkpoint avoids re-downloading the LTX-2.3 weights and the gated audiobox predictor.
-MODEL = os.environ.get("MILES_LTX_CKPT", "Lightricks/LTX-2.3")
-AUDIOBOX_CKPT = os.environ.get("MILES_AUDIOBOX_CKPT", "facebook/audiobox-aesthetics")
+MODEL = "Lightricks/LTX-2.3"
 DATASET = "rockdu/miles-diffusion-datasets"
 DATASET_SUBSET = "flowgrpo_pickscore"
 WANDB_PROJECT = "miles-diffusion-grpo"
@@ -40,21 +33,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     save_interval: int = 100
     audiobox_score_type: str = "pq"
     data_dir: str = "/root/datasets"
-    # Resume into the same run dir so metrics.jsonl keeps one continuous curve.
-    run_name: str = ""
-    resume_ckpt: str = ""
-    start_rollout_id: int = -1
     extra_args: str = ""
 
 
 def prepare(args: ScriptArgs) -> str:
-    # Reuse an already-downloaded subset (the HF dataset is gated, so a missing token
-    # would make `hf download` fail even though the jsonl files are already on disk).
-    local_subset = f"{args.data_dir}/{DATASET.split('/')[1]}/{DATASET_SUBSET}"
-    if not Path(local_subset).is_dir():
-        local_dir = U.hf_download_dataset(DATASET, include=f"{DATASET_SUBSET}/**", data_dir=args.data_dir)
-        local_subset = f"{local_dir}/{DATASET_SUBSET}"
-    return local_subset
+    local_dir = U.hf_download_dataset(DATASET, include=f"{DATASET_SUBSET}/**", data_dir=args.data_dir)
+    return f"{local_dir}/{DATASET_SUBSET}"
 
 
 def _eval_slice(prompt_dir: str, eval_size: int) -> str:
@@ -68,17 +52,12 @@ def _eval_slice(prompt_dir: str, eval_size: int) -> str:
 
 
 def execute(args: ScriptArgs, prompt_dir: str) -> None:
-    run_name = args.run_name or f"diffusion_grpo_ltx23_av_audiobox_8gpu_{U.create_run_id()}"
-    run_dir = f"{args.output_dir}/{run_name}"
-    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    run_name = f"diffusion_grpo_ltx23_av_audiobox_8gpu_{U.create_run_id()}"
 
     ckpt_args = (
-        f"--hf-checkpoint {MODEL} --diffusion-task t2v " f"--save {run_dir}/ckpt --save-interval {args.save_interval} "
+        f"--hf-checkpoint {MODEL} --diffusion-task t2v "
+        f"--save {args.output_dir}/{run_name}/ckpt --save-interval {args.save_interval} "
     )
-    if args.resume_ckpt:
-        ckpt_args += f"--load {args.resume_ckpt} "
-        if args.start_rollout_id >= 0:
-            ckpt_args += f"--start-rollout-id {args.start_rollout_id} "
 
     rollout_args = (
         "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
@@ -126,7 +105,6 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
 
     reward_args = (
         f"--rm-type audiobox --audiobox-score-type {args.audiobox_score_type} "
-        f"--audiobox-checkpoint-path {AUDIOBOX_CKPT} "
         "--audiobox-num-workers 1 "
         "--audiobox-batch-size 8 "
         "--audiobox-reward-colocate "
@@ -180,12 +158,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         ),
         num_gpus_per_node=8,
         config=args,
-        extra_env_vars={
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "MILES_METRICS_JSONL": f"{run_dir}/metrics.jsonl",
-        },
+        extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
     )
-    print(f"audiobox eval rewards: {run_dir}/metrics.jsonl")
 
 
 @U.dataclass_cli

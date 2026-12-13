@@ -293,7 +293,7 @@ built on first use.
 directly; `--custom-rm-args` is an opaque string the framework hands to that function
 through `args`, so the function owns its own config grammar. The shipped example
 `miles/rollout/rm_hub/weighted_mixture_rm.py` reads `name=weight,name=weight`, with names
-from `hps`, `hpsv3`, `pickscore`, `ocr`, `clap`, `custom_api`, `openai_api`:
+from `hps`, `hpsv3`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `custom_api`, `openai_api`:
 
 ```bash
 --custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
@@ -308,12 +308,13 @@ The example returns a dict per sample (`{"hps": ..., "pickscore": ..., "weighted
 `rollout/reward/<name>_mean` panel, so the components stay visible while the sum is optimized.
 
 Weights apply to raw scores (HPSv2.1 ≈ 0.25–0.35, HPSv3 μ unbounded and roughly −10 to +16,
-PickScore/26 ≈ 0.8–0.9, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], default OpenAI API rubric ∈ [0, 4]), so pick them with the
+PickScore/26 ≈ 0.8–0.9, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale,
+default OpenAI API rubric ∈ [0, 4]), so pick them with the
 scales in mind. A zero weight keeps a reward as a monitor only, e.g.
 `--custom-rm-args "hpsv3=1.0,hps=0,pickscore=0" --reward-key hpsv3` trains on HPSv3 and plots the
 other two to catch reward hacking. Colocated pools share one slot ledger, so several rewards
 can colocate without overlapping. Rewards receive each sample's `GeneratedMedia` (see § 3), and every reward actor
-quantises its `visual` to uint8 on its own terms; CLAP scores its `audio` instead.
+quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `audio` instead.
 
 A shipped recipe uses it: `scripts/run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` trains SD3.5 on
 0.8 OCR + 0.2 PickScore with `--rollout-shuffle`; see [SD3](../models/sd3/sd3.md) § 5.4 for the

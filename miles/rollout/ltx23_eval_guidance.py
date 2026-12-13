@@ -8,6 +8,10 @@ request hits ``batch.negative_prompt_embeds[0]`` with an empty list and the engi
 Wire it with ``--custom-generate-function-path
 miles.rollout.ltx23_eval_guidance.generate_microgroup_with_eval_guidance``. Training rollouts keep
 ``rollout=True`` and their unguided scale.
+
+This is a workaround, not the fix: sglang should not take the guided stage-1 path for eval requests
+at guidance 1.0. Remove this hook and the recipe's ``--custom-generate-function-path`` once sglang
+no longer needs negative prompt embeds for ``rollout=False``.
 """
 
 from __future__ import annotations
