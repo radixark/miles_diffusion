@@ -262,14 +262,19 @@ jobs:
         if: always()
         run: docker image prune -f
 
-  # The cu13 image (amd64 + arm64) of a docker PR: its own check, outside resolve-ci-image's needs, on a non-GPU
-  # builder, so its QEMU half neither gates nor delays the cu129 GPU suites.
+  # The cu13 image (amd64 + arm64) of a docker PR: its own check, outside resolve-ci-image's needs, so its QEMU half
+  # never gates the cu129 GPU suites. Stopgap: it runs on md's GPU CI runners and can delay them; switch back to
+  # ["docker-build"] once radixark/miles' builder pool is registered to this repository.
   docker-build-cu13:
     needs: [docker-paths]
     if: needs.docker-paths.outputs.changed == 'true' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ["docker-build"]
+    runs-on: self-hosted
     timeout-minutes: 180
     steps:
+      # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
+      - name: Fix workspace ownership
+        run: docker run --rm -v "${{ github.workspace }}:/ws" alpine:3 chown -R "$(id -u):$(id -g)" /ws
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:

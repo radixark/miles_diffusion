@@ -35,9 +35,14 @@ concurrency:
 
 jobs:
   build-and-push:
-    # A non-GPU builder: the arm64 half runs under QEMU for most of an hour, which must not hold a GPU runner.
-    runs-on: ["docker-build"]
+    # Stopgap: md's GPU CI runners, held for about an hour (the arm64 half runs under QEMU). Switch back to
+    # ["docker-build"] once radixark/miles' builder pool is registered to this repository.
+    runs-on: self-hosted
     steps:
+      # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
+      - name: Fix workspace ownership
+        run: docker run --rm -v "${{ github.workspace }}:/ws" alpine:3 chown -R "$(id -u):$(id -g)" /ws
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
