@@ -8,6 +8,7 @@
 
 Native CPU offload and GPU-resident references must produce the same outputs.
 LoRA-base evaluation must leave adapter execution and adapter gradients intact.
+A LoRA-base teacher must predict what the teacher loaded from the actor's checkpoint predicts, bit for bit.
 """
 
 import itertools
@@ -72,6 +73,7 @@ def check_roles(mesh, adapter_paths, reference_has_adapter, cpu_offload):
         lora_adapter_paths=adapter_paths,
         cpu_offload=cpu_offload,
     )
+    teacher_of_actor_checkpoint = load_fsdp_models(args, backend, config, parallel, checkpoint_path="actor")
     inputs = torch.arange(6, dtype=torch.float32, device="cuda").reshape(2, 3) / 10
     for component, adapter_path in zip(args.update_weight_target_modules, adapter_paths, strict=True):
         oracle = load_dense_model("actor", component, adapter_path, trainable=True)
@@ -146,6 +148,35 @@ def check_roles(mesh, adapter_paths, reference_has_adapter, cpu_offload):
         oracle_optimizer.step()
         for actual, expected in zip(actor[component].parameters(), oracle.parameters(), strict=True):
             torch.testing.assert_close(actual.full_tensor(), expected, atol=2e-6, rtol=2e-6)
+
+        teacher_preds, adapter_grads = [], []
+        for teacher_source in ({"teacher_models": teacher_of_actor_checkpoint}, {"teacher_is_lora_base": True}):
+            actor[component].zero_grad(set_to_none=True)
+            harness, observed = make_actor_forward_harness(
+                actor, {}, component, inputs, "none", teacher_guidance_scale=1.0, **teacher_source
+            )
+            load_actor_forward_method()(
+                harness,
+                None,
+                [],
+                microbatch_id=0,
+                optim_step_idx=0,
+                train_output_inputs=[],
+                metrics=None,
+            ).backward()
+            teacher_preds.append(observed["teacher_pred"])
+            adapter_grads.append(
+                [
+                    parameter.grad.full_tensor()
+                    for parameter in actor[component].parameters()
+                    if parameter.requires_grad
+                ]
+            )
+        assert torch.equal(*teacher_preds)
+        assert not torch.equal(teacher_preds[0], observed["new_pred"])
+        assert actor[component].training
+        assert not actor[component].base_model.model.block.proj.disable_adapters
+        assert adapter_grads[0] and all(map(torch.equal, *adapter_grads))
 
 
 def main():

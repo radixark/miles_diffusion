@@ -3,6 +3,7 @@
     actor: full / LoRA ---> ref: base / base + LoRA, teacher: base / base + LoRA
     actor: LoRA        ---> lora_base: reuse actor with its adapter disabled
     teacher            ---> run by the trunk when a prepare hook asks for it; nothing in args says which will
+    teacher: LoRA base ---> the group that runs the teacher trains LoRA over --teacher-load, its base left as loaded
     actor LoRA enabled --> adapter config --> checkpoint A/B support + uniform IPC scaling + CLI r/alpha match
     adapter paths      ---> one plain PEFT directory per component, in order; any other count is rejected
 
@@ -18,7 +19,11 @@ from argparse import Namespace
 import pytest
 from peft import LoraConfig
 
-from miles.utils.arguments import validate_actor_lora_adapter, validate_reference_model_args
+from miles.utils.arguments import (
+    validate_actor_lora_adapter,
+    validate_reference_model_args,
+    validate_teacher_from_lora_base_args,
+)
 
 
 def _args(**overrides):
@@ -100,6 +105,94 @@ def test_incomplete_model_roles_are_rejected(overrides, message):
     with pytest.raises(ValueError, match=message):
         validate_reference_model_args(args)
     assert vars(args) == original
+
+
+def _lora_base_teacher_args(**overrides):
+    values = dict(
+        teacher_from_lora_base=True,
+        loss_type="custom_loss",
+        hf_checkpoint="teacher",
+        teacher_load="teacher",
+        use_lora=True,
+        lora_init_weights="gaussian",
+        lora_adapter_paths=None,
+        teacher_lora_adapter_paths=None,
+        teacher_cpu_offload=False,
+    )
+    values.update(overrides)
+    return Namespace(**values)
+
+
+# The critic group runs the teacher; the actor group, which trains the student, never does.
+_DMD2 = dict(
+    loss_type="dmd2",
+    hf_checkpoint="student",
+    critic_load="teacher",
+    lr=2e-6,
+    critic_lr=8e-6,
+    load=None,
+    save=None,
+    num_steps_per_rollout=1,
+    dmd2_critic_steps_per_rollout=5,
+    global_batch_size=40,
+    use_ema=True,
+)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{}, _DMD2, {"lora_init_weights": "kaiming-uniform"}], ids=["custom", "dmd2", "init"]
+)
+def test_a_teacher_that_is_the_trained_lora_base_passes_unchanged(overrides):
+    args = _lora_base_teacher_args(**overrides)
+    original = vars(args).copy()
+    validate_teacher_from_lora_base_args(args)
+    assert vars(args) == original
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"teacher_load": None}, "requires --teacher-load"),
+        ({"use_lora": False}, "requires --use-lora"),
+        ({"teacher_lora_adapter_paths": ["high", "low"]}, "drop --teacher-lora-adapter-path"),
+        ({"teacher_cpu_offload": True}, "drop --teacher-cpu-offload"),
+        # PiSSA moves the principal components of the base weights into the adapters
+        ({"lora_init_weights": "pissa"}, "leaves the base weights as loaded"),
+        ({"lora_init_weights": "olora"}, "leaves the base weights as loaded"),
+        ({"hf_checkpoint": "student"}, "the actor group trains LoRA over student, not over --teacher-load teacher"),
+        (
+            {**_DMD2, "critic_load": "critic-init"},
+            "the critic group trains LoRA over critic-init, not over --teacher-load teacher",
+        ),
+    ],
+)
+def test_a_teacher_that_is_not_the_trained_lora_base_is_rejected(overrides, message):
+    args = _lora_base_teacher_args(**overrides)
+    original = vars(args).copy()
+    with pytest.raises(ValueError, match=message):
+        validate_teacher_from_lora_base_args(args)
+    assert vars(args) == original
+
+
+@pytest.mark.parametrize(
+    ("adapter_options", "message"),
+    [
+        ({"init_lora_weights": "gaussian"}, None),
+        ({"init_lora_weights": True}, None),
+        # PEFT runs a saved adapter's init again as it loads it, on the base weights
+        ({"init_lora_weights": "pissa"}, "init_lora_weights='pissa'"),
+        ({"layer_replication": [(0, 2), (1, 3)]}, "layer_replication=.+0, 2"),
+    ],
+)
+def test_a_lora_base_teacher_reads_the_init_of_a_loaded_adapter(tmp_path, adapter_options, message):
+    """--lora-init-weights builds no adapter when one is loaded, so the saved config is what tells."""
+    LoraConfig(r=2, lora_alpha=4, target_modules=["proj"], **adapter_options).save_pretrained(tmp_path)
+    args = _lora_base_teacher_args(lora_adapter_paths=[str(tmp_path)], lora_init_weights="pissa")
+    if message is None:
+        validate_teacher_from_lora_base_args(args)
+        return
+    with pytest.raises(ValueError, match=message):
+        validate_teacher_from_lora_base_args(args)
 
 
 def test_loaded_adapter_matching_actor_cli_passes_without_changing_args(tmp_path):

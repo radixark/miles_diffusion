@@ -289,6 +289,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--teacher-load` | str | – | HF pipeline checkpoint of a frozen teacher model; the actor runs it without grad on the micro-batches whose prepare hook returns a `PreparedBatches.teacher` stage, and `--loss-type dmd2` scores the student's samples with it. |
 | `--teacher-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--teacher-load`, one per `--update-weight-target-module` entry, in order. |
 | `--teacher-cpu-offload` | flag | off | Keep the teacher shards in pinned CPU memory between forwards. |
+| `--teacher-from-lora-base` | flag | off | Run the teacher's forwards on the model that trains LoRA over `--teacher-load` (under `dmd2`, the critic), with its adapters disabled, instead of loading that checkpoint a second time. Needs `--use-lora` with a `gaussian` or `kaiming-uniform` init and no teacher adapters. |
 | `--custom-prepare-train-batch-path` | str | – | `custom_loss` only: builds DiT inputs. |
 | `--custom-loss-function-path` | str | – | `custom_loss` only: loss **formula** only — the DiT forward stays in the actor. |
 | `--custom-train-input-postprocess-path` | str | – | `custom_loss` only: preprocesses a rank's train pairs (the converted rollout output) before they are split into micro-batches, and returns the pairs to train on. `ctx.external_data` holds earlier trainer groups' outputs. |
