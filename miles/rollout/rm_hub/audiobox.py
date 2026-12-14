@@ -84,7 +84,7 @@ class AudioboxScorer(torch.nn.Module):
         self.score_type = score_type
         repo = checkpoint_path or _AUDIOBOX_REPO
 
-        model = AesMultiOutput.from_pretrained(repo)
+        model = AesMultiOutput.from_pretrained(repo, strict=True)
         model.to(self.device)
         model.eval()
         self.model = model
