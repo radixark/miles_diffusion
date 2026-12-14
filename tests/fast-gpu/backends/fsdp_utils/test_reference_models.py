@@ -5,6 +5,7 @@
     teacher: LoRA   --> FSDP + GPU / CPUOffloadPolicy --> frozen teacher output
     LoRA base       --> adapter-disabled reference --> unchanged actor buffers and flags
     LoRA base       --> adapter-disabled teacher --> the prediction of the teacher loaded from the same checkpoint
+    frozen in bf16  --> fp32 master, bf16 forward --> the outputs and adapter gradients of frozen in fp32
 
 Every role has two components; rank 0 loads checkpoints and rank 1 starts on meta.
 """
