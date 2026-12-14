@@ -102,6 +102,8 @@ class TrainPipelineConfig(abc.ABC):
     resolution_granularity: int | None = None
     # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
     supports_mixed_num_frames: bool = False
+    # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
+    attention_output_cache_backends: tuple[str, ...] = ()
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
     cfg_batching: bool = False
     # Model-boundary input dtypes (see input_dtype_policy); families opt into casts explicitly.

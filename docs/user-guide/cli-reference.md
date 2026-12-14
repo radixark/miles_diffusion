@@ -151,6 +151,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
 | `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
 | `--gradient-checkpointing` | flag | off | |
+| `--gradient-checkpointing-attention-output-cache-gib` | float | `0` | With `--gradient-checkpointing`: GiB per GPU of attention outputs a training forward keeps from its first pass until its backward, so that a checkpointed block is recomputed without its attention kernel, to the same gradients. A block whose output no longer fits recomputes it; the trainer logs how many blocks the first forward kept. MiniMax H3's native package only, on `_flash_3` / `_flash_4` and without sequence parallelism; it keeps all 50 blocks' in about 6.8 GiB per 10,000 rows of the packed sequence. |
 | `--deterministic-mode` | flag | off | See [Deterministic Training](../advanced/deterministic.md). |
 | `--train-env-vars` | JSON | `{}` | Extra env for the training processes. |
 
