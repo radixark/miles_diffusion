@@ -5,6 +5,7 @@
                            +-> teacher (LoRA) -----------no_grad--/   runs first, when prepare asks for it
     two components         ---> select the matching role component
     LoRA base reference    ---> disable adapter ---> adapters and their gradients back on the actor
+    LoRA base teacher      ---> disable adapter, eval mode ---> the loaded teacher's prediction, bit for bit
     FSDP2 kept-gathered    ---> lora_base forward ---> next step still trains the adapters
     FSDP2 mixed precision  ---> lazy init at load ---> fp32 adapter gradients whatever runs first
     NFT                    ---> old_pred = actor with EMA weights (pi_old), ref_pred = --ref-mode (KL)
@@ -144,6 +145,7 @@ def load_actor_forward_method(reshard_model=reshard_model):
     namespace = dict(
         torch=torch,
         reshard_model=reshard_model,
+        eval_mode_context=model_loader.eval_mode_context,
         PreparedBatches=PreparedBatches,
         check_single_shape=check_single_shape,
         DiffusionLossContext=object,
@@ -163,6 +165,7 @@ def make_actor_forward_harness(
     loss_type="policy_loss",
     ema_optimizer=None,
     teacher_models=None,
+    teacher_is_lora_base=False,
     teacher_guidance_scale=None,
     true_cfg_scale=None,
 ):
@@ -216,6 +219,7 @@ def make_actor_forward_harness(
         model=torch.nn.ModuleDict(models),
         reference_models=reference_models,
         teacher_models={} if teacher_models is None else teacher_models,
+        teacher_is_lora_base=teacher_is_lora_base,
         train_pipeline_config=config,
         _forward_dtype=torch.float32,
         _input_dtypes=InputDtypes.resolve(config.input_dtype_policy, torch.float32),
@@ -428,7 +432,14 @@ def test_first_forward_with_adapters_disabled_keeps_master_dtype_gradients():
         dist.destroy_process_group()
 
 
-def test_lora_base_reference_keeps_adapter_gradients_on_fsdp_shards():
+@pytest.mark.parametrize(
+    "lora_base_stage",
+    [
+        pytest.param({"ref_mode": "lora_base"}, id="reference"),
+        pytest.param({"ref_mode": "none", "teacher_is_lora_base": True, "teacher_guidance_scale": 1.0}, id="teacher"),
+    ],
+)
+def test_a_lora_base_forward_keeps_adapter_gradients_on_fsdp_shards(lora_base_stage):
     # FSDP2 with reshard_after_forward=False keeps the gathered parameters registered after forward:
     #   lora_base forward --PEFT re-enables adapter gradients on exit--> must land on the shards
     #   --> every following training step still produces adapter gradients
@@ -442,7 +453,7 @@ def test_lora_base_reference_keeps_adapter_gradients_on_fsdp_shards():
         forward = load_actor_forward_method()
         for step in range(2):
             harness, _ = make_actor_forward_harness(
-                {"transformer": model}, {}, "transformer", torch.ones(2, 3), "lora_base"
+                {"transformer": model}, {}, "transformer", torch.ones(2, 3), **lora_base_stage
             )
             forward(
                 harness,
@@ -681,3 +692,51 @@ def test_a_teacher_request_without_a_teacher_is_rejected():
     harness, _, _, _ = _teacher_harness(3.0, with_teacher=False)
     with pytest.raises(ValueError, match="--teacher-load"):
         _run_forward(harness)
+
+
+def test_a_lora_base_teacher_predicts_what_the_loaded_teacher_predicts(tmp_path, unsharded_model_loader):
+    """The trained model in train mode, or with its adapters left on, is another function than the loaded teacher."""
+    parallel, _ = unsharded_model_loader
+    args, inputs = make_model_loader_args(), torch.ones(2, 3)
+    # The teacher's stage names another component than the one this micro-batch trains.
+    trained_component, teacher_component = "transformer_2", "transformer"
+
+    def load(**role):
+        return model_loader.load_fsdp_models(args, TinyBackend(), TinyPipelineConfig(), parallel, **role)
+
+    def run(actor, **teacher):
+        harness, observed = make_actor_forward_harness(actor, {}, trained_component, inputs, "none", **teacher)
+        observed["extra_stages"]["teacher"] = dataclasses.replace(
+            harness.loss_hooks.prepare(None, []).actor, component_name=teacher_component
+        )
+        _run_forward(harness).backward()
+        return observed
+
+    actor_role = dict(
+        checkpoint_path="actor", lora_adapter_paths=save_component_lora_adapters(tmp_path), trainable=True
+    )
+    actor, actor_with_loaded_teacher = load(**actor_role), load(**actor_role)
+    model = actor[teacher_component]
+    # One module the family keeps in eval mode while it trains, and gets back so.
+    model.base_model.model.block.eval()
+    modes = []
+    model.register_forward_hook(
+        lambda *_: modes.append((model.training, model.base_model.model.block.proj.disable_adapters))
+    )
+
+    observed = run(actor, teacher_is_lora_base=True)
+    expected = run(actor_with_loaded_teacher, teacher_models=load(checkpoint_path="actor"))
+
+    assert torch.equal(observed["teacher_pred"], expected["teacher_pred"])
+    with torch.no_grad():
+        assert not torch.equal(observed["teacher_pred"], model(inputs))
+    # (training, adapters disabled) at the teacher's forward
+    assert modes[0] == (False, True)
+    assert model.training and not model.base_model.model.block.training
+    assert not model.base_model.model.block.proj.disable_adapters
+    for component in (trained_component, teacher_component):
+        for actual, loaded in zip(
+            actor[component].parameters(), actor_with_loaded_teacher[component].parameters(), strict=True
+        ):
+            assert actual.requires_grad == loaded.requires_grad
+            assert actual.grad is None if loaded.grad is None else torch.equal(actual.grad, loaded.grad)
