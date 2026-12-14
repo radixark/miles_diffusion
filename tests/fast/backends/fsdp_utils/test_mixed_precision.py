@@ -11,6 +11,9 @@ wrap-local FQN, so member modules sharing a local FQN must agree on its dtype â€
 including "no override". Wraps claim parameters in call order, first-wrap-wins,
 mirroring FSDP2's own visited-set rule for nested wraps. Patterns apply in
 declaration order, later ones override earlier ones.
+
+    frozen parameter    --> stored in its forward dtype: the pattern's, else the default
+    trainable parameter --> stays in the master dtype
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -21,7 +24,7 @@ import pytest
 import torch
 from torch import nn
 
-from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps
+from miles.backends.fsdp_utils.mixed_precision import compile_param_dtype_maps, store_frozen_params_in_forward_dtype
 
 
 class Block(nn.Module):
@@ -184,3 +187,37 @@ def test_compile_param_dtype_maps_canonicalizes_shared_parameter_alias():
     )
 
     assert compiled.root_map == {"shared.weight": torch.float32}
+
+
+@pytest.mark.parametrize("on_meta", [False, True], ids=["rank 0", "a rank on meta"])
+def test_frozen_parameters_alone_take_their_forward_dtype(on_meta):
+    """A trainable parameter stored below its master dtype would be updated in that dtype."""
+    model = Model()
+    master = {name: param.detach().clone() for name, param in model.named_parameters()}
+    if on_meta:
+        model.to("meta")
+    model.requires_grad_(False)
+    model.blocks[0].proj.weight.requires_grad_(True)
+
+    store_frozen_params_in_forward_dtype(
+        model, {"blocks.*.norm.*": "fp32", "blocks.1.norm.bias": "fp16"}, torch.bfloat16
+    )
+
+    expected_dtypes = {
+        "root_scale": torch.bfloat16,
+        "blocks.0.proj.weight": torch.float32,  # trainable
+        "blocks.0.proj.bias": torch.bfloat16,
+        "blocks.0.norm.weight": torch.float32,
+        "blocks.0.norm.bias": torch.float32,
+        "blocks.1.proj.weight": torch.bfloat16,
+        "blocks.1.proj.bias": torch.bfloat16,
+        "blocks.1.norm.weight": torch.float32,
+        "blocks.1.norm.bias": torch.float16,  # the later pattern
+    }
+    assert {name: param.dtype for name, param in model.named_parameters()} == expected_dtypes
+    assert model.blocks[0].proj.weight.requires_grad and not model.blocks[1].proj.weight.requires_grad
+    if not on_meta:
+        for name, param in model.named_parameters():
+            assert torch.equal(param, master[name].to(expected_dtypes[name])), name
+        # the cast rounds: a test on bf16-representable weights would pass with any dtype
+        assert not torch.equal(model.blocks[1].proj.weight.float(), master["blocks.1.proj.weight"])

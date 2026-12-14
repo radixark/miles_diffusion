@@ -9,7 +9,11 @@ import pytest
 import torch
 
 from miles.backends.fsdp_utils import diffusion_update_weight_utils as update
-from miles.utils.arguments import rollout_merges_lora, validate_lora_weight_sync_args
+from miles.utils.arguments import (
+    rollout_merges_lora,
+    validate_frozen_params_in_forward_dtype_args,
+    validate_lora_weight_sync_args,
+)
 
 
 def test_connect_assigns_every_engine_rank_before_waiting(monkeypatch):
@@ -183,3 +187,39 @@ def test_lora_runs_without_weight_sync_skip_the_colocate_check(mode):
     )
     setattr(args, mode, True)
     validate_lora_weight_sync_args(args)
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        ({"use_lora": True, "lora_ipc_weight_sync": True}, None),  # adapters over IPC
+        ({"use_lora": True, "colocate": False}, None),  # adapters over NCCL
+        ({"use_lora": True, "train_only": True}, None),  # no weight sync
+        ({"teacher_load": "teacher"}, None),  # a full-parameter actor beside a frozen teacher
+        ({"ref_load": "reference"}, None),
+        # The trainer adds the adapters' delta to the base weights as it stores them and pushes the sum.
+        ({"use_lora": True}, "merges the adapters into the base weights"),
+        ({}, "has nothing to store"),
+        # A bf16 master rounds the checkpoint first; shards read from the files in an fp32 forward dtype would not.
+        ({"teacher_load": "teacher", "fsdp_master_dtype": "bf16"}, "down from an fp32 master"),
+    ],
+)
+def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_reads_them(run, message):
+    args = SimpleNamespace(
+        fsdp_frozen_params_in_forward_dtype=True,
+        fsdp_master_dtype="fp32",
+        use_lora=False,
+        lora_ipc_weight_sync=False,
+        colocate=True,
+        train_only=False,
+        teacher_load=None,
+        ref_load=None,
+    )
+    vars(args).update(run)
+    if message is None:
+        validate_frozen_params_in_forward_dtype_args(args)
+    else:
+        with pytest.raises(ValueError, match=message):
+            validate_frozen_params_in_forward_dtype_args(args)
+    args.fsdp_frozen_params_in_forward_dtype = False
+    validate_frozen_params_in_forward_dtype_args(args)

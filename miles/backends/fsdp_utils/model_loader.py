@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from . import checkpoint
 from .device_move import move_model
-from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str
+from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
 from .sequence_parallel.plan import apply_sequence_parallel
 
 logger = logging.getLogger(__name__)
@@ -76,11 +76,17 @@ def load_fsdp_models(
                     f"every rank reads {len(safetensors_files)} safetensors files of {safetensors_files[0].parent}"
                 )
             logger.info(f"FSDP: {component} weights of {checkpoint_path}: {source}")
+        parallel_plan = model_backend.fsdp_parallel_plan(model)
+        # A full-parameter trained model is left alone: its checkpoints and weight sync read every parameter.
+        if args.fsdp_frozen_params_in_forward_dtype and (use_lora or not trainable):
+            store_frozen_params_in_forward_dtype(
+                model, parallel_plan.param_dtype_patterns, parse_dtype_from_str(args.diffusion_forward_dtype)
+            )
         checkpoint.sync_model_dtypes(model)
         full_state = model.state_dict() if materialize_weights else {}
         model = apply_fsdp2(
             model,
-            model_backend.fsdp_parallel_plan(model),
+            parallel_plan,
             mesh=parallel_state.get_mesh("fsdp"),
             cpu_offload=cpu_offload,
             args=args,

@@ -87,6 +87,7 @@ def load(
     backend_cls=None,
     use_lora=False,
     hf_checkpoint_components=None,
+    frozen_params_in_forward_dtype=None,
     **kwargs,
 ):
     broadcasts = []
@@ -102,6 +103,9 @@ def load(
         parallel = SimpleNamespace(get_mesh=lambda name: mesh, get_optional_mesh=lambda name: None)
         args, backend = make_model_loader_args(), (backend_cls or FileBackend)()
         args.use_lora = use_lora
+        if frozen_params_in_forward_dtype is not None:
+            args.fsdp_frozen_params_in_forward_dtype = True
+            args.diffusion_forward_dtype = frozen_params_in_forward_dtype
         if hf_checkpoint_components is not None:
             args.update_weight_target_modules = list(hf_checkpoint_components)
             args.hf_checkpoint_components = hf_checkpoint_components
@@ -111,6 +115,25 @@ def load(
         return models, backend.materialize_requests, broadcasts
     finally:
         dist.destroy_process_group()
+
+
+def test_frozen_shards_in_the_forward_dtype_hold_the_files_values_rounded_once(tmp_path, monkeypatch):
+    """The shards are what FSDP's cast gives the forward from an fp32 master: the file's values rounded to bf16."""
+    save_checkpoint(tmp_path)
+    saved = {}
+    for component in make_model_loader_args().update_weight_target_modules:
+        # fp32 values that bf16 cannot hold, over the integers save_checkpoint wrote
+        saved[component] = torch.randn(4, 3, generator=torch.Generator().manual_seed(0)) + saved_weight(component)
+        save_file(
+            {"block.proj.weight": saved[component]},
+            tmp_path / component / "diffusion_pytorch_model-00001-of-00001.safetensors",
+        )
+    models, _, _ = load(monkeypatch, tmp_path, frozen_params_in_forward_dtype="bf16")
+    for component, model in models.items():
+        weight = model.block.proj.weight
+        assert weight.dtype == torch.bfloat16
+        assert torch.equal(weight.to_local(), saved[component].to(torch.bfloat16))
+        assert not torch.equal(weight.to_local().float(), saved[component])
 
 
 def add_variant_file(path, *, sharded):

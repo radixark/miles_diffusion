@@ -263,6 +263,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--fsdp-frozen-params-in-forward-dtype",
+                action="store_true",
+                help=(
+                    "Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype "
+                    "the forward reads them in, cast once at load, instead of --fsdp-master-dtype: the same "
+                    "forward values from half the memory under an fp32 master and a bf16 forward. Trainable "
+                    "parameters and their optimizer state keep --fsdp-master-dtype."
+                ),
+            )
+            parser.add_argument(
                 "--fsdp-flow-shift",
                 type=parse_stream_flow_shifts,
                 default=None,
@@ -2418,6 +2428,29 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
+def validate_frozen_params_in_forward_dtype_args(args) -> None:
+    if not args.fsdp_frozen_params_in_forward_dtype:
+        return
+    if not args.use_lora and args.ref_load is None and args.teacher_load is None:
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype has nothing to store: this run has no LoRA base and no frozen "
+            "teacher or reference model (no --use-lora, --teacher-load or --ref-load)"
+        )
+    # A narrower master rounds the checkpoint before the forward dtype does; a load straight into the forward dtype
+    # would skip that rounding.
+    if args.fsdp_master_dtype != "fp32":
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype casts frozen parameters down from an fp32 master, got "
+            f"--fsdp-master-dtype {args.fsdp_master_dtype}"
+        )
+    if args.use_lora and not args.train_only and not rollout_merges_lora(args):
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype: this weight sync merges the adapters into the base weights in "
+            "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
+            "--lora-ipc-weight-sync, or drop the flag"
+        )
+
+
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
     """--fsdp-flow-shift's values, and under DMD2, whose critic noises every stream, a shift for each of them."""
     shifts = args.fsdp_flow_shift or {}
@@ -3138,6 +3171,8 @@ def miles_validate_args(args):
 
     validate_dmd2_args(args)
     validate_teacher_from_lora_base_args(args)
+    # after --load-debug-rollout-data has set train_only: such a run syncs no weights
+    validate_frozen_params_in_forward_dtype_args(args)
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:
