@@ -265,7 +265,7 @@ class EncoderOutputs(common.H3TargetOutputs):
     reference_visual_rows: torch.Tensor
     reference_audio_rows: torch.Tensor
     keyframe_frame_indices: list[int] | None  # None without hybrid keyframes
-    keyframe_frame_count: int | None
+    keyframe_clip_frame_count: int | None  # frames of the clip the indices point into
 
 
 @torch.no_grad()
@@ -296,7 +296,7 @@ def compute_encoder_outputs(
         "reference_visual_rows": reference_visual_rows,
         "reference_audio_rows": reference_audio_rows,
         "keyframe_frame_indices": None if keyframes is None else keyframes["semantic_frame_indices"],
-        "keyframe_frame_count": None if keyframes is None else keyframes["frame_count"],
+        "keyframe_clip_frame_count": None if keyframes is None else keyframes["frame_count"],
     }
 
 
@@ -318,7 +318,7 @@ def assemble_train_pair(sample: Sample, encoder_outputs: EncoderOutputs) -> dict
     if encoder_outputs["keyframe_frame_indices"] is not None:
         keyframe_kwargs = {
             "keyframe_frame_indices": encoder_outputs["keyframe_frame_indices"],
-            "frame_count": encoder_outputs["keyframe_frame_count"],
+            "frame_count": encoder_outputs["keyframe_clip_frame_count"],
         }
     packed_layout = minimax_h3_packed_sequence_ref2va_blocks(
         text_len=text_hidden_states.shape[1],
