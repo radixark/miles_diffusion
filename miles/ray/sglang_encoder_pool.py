@@ -57,7 +57,8 @@ class SglangEncoderPool:
             ).remote(gpu_id=int(gpu_ids[i]))
             for i in range(len(roles))
         ]
-        self._coordinator = actor_class.options(num_cpus=1, num_gpus=0).remote()
+        # sglang refuses to start where Ray has hidden every GPU, which it does to an actor that asks for none
+        self._coordinator = actor_class.options(num_cpus=1, num_gpus=0, runtime_env={"env_vars": env_vars}).remote()
 
         self.endpoint = ray.get(self._coordinator.reserve_endpoint.remote(start_port=FIRST_PORT))
         worker_endpoints = ray.get(
