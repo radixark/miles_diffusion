@@ -38,6 +38,11 @@ def validate_args(args: Namespace) -> None:
         raise ValueError(f"H3 canvas dims must be multiples of 32, got {height}x{width}")
 
 
+def _assert_no_conditions(sample: Sample) -> None:
+    if sample.conditions:
+        raise ValueError("H3 t2va SFT takes no reference conditions")
+
+
 def load_encoder(args: Namespace, device: torch.device) -> dict:
     return common.load_encoders(args, device)
 
@@ -57,8 +62,7 @@ def sglang_encoder_requests(sample: Sample, media_clip: dict, args: Namespace) -
         MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY,
     )
 
-    if sample.conditions:
-        raise ValueError("H3 t2va SFT takes no reference conditions")
+    _assert_no_conditions(sample)
     common.assert_target_audio_is_the_clips_own(sample, media_clip["frame_times_seconds"])
     target_clip = {
         "path": sample.target["visual"],
@@ -116,8 +120,7 @@ def compute_encoder_outputs(
         minimax_h3_text_only_ids,
     )
 
-    if sample.conditions:
-        raise ValueError("H3 t2va SFT takes no reference conditions")
+    _assert_no_conditions(sample)
 
     del generator  # the engine encode recipe pins its own VAE sample seed (42)
     device = encoder["device"]

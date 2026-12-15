@@ -30,6 +30,8 @@ from miles.utils.types import Sample
 logger = logging.getLogger(__name__)
 
 ENCODE_GPU_FRACTION = 0.3
+# beside a stage worker's 0.3 on the first encoder GPU; it holds no weights, only a transfer buffer
+SGLANG_CLIENT_GPU_FRACTION = 0.1
 
 # Every args field an encoder reads; the cache key and latent seed depend on exactly these.
 SFT_CACHE_KEY_ARGS = (
@@ -76,14 +78,7 @@ def sft_sample_key(args, sample: Sample) -> tuple[str, int]:
     return _sha256(payload).hex() + ".pt", seed
 
 
-def probe_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
-    """What a clip prepared offline as exactly ``(num_frames - 1) * frame_stride + 1`` frames of ``width x height``
-    square pixels says about itself without being decoded; any other file is an error.
-
-    Returns ``{"num_frames", "fps", "frame_times_seconds", "audio_sample_rate"}``, the kept frames' times on the
-    file timeline so a family can cut the soundtrack over the same interval.
-    """
-    source = visual_source(path)
+def _validated_clip_facts(source, path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
     num_source_frames = (num_frames - 1) * frame_stride + 1
     if source.info.num_frames != num_source_frames:
         raise ValueError(
@@ -110,11 +105,25 @@ def probe_media_clip(path: str, *, height: int, width: int, num_frames: int, fra
     }
 
 
+def probe_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
+    """What a clip prepared offline as exactly ``(num_frames - 1) * frame_stride + 1`` frames of ``width x height``
+    square pixels says about itself, read from its container and frame headers; any other file is an error.
+
+    Returns ``{"num_frames", "fps", "frame_times_seconds", "audio_sample_rate"}``, the kept frames' times on the
+    file timeline so a family can cut the soundtrack over the same interval.
+    """
+    return _validated_clip_facts(
+        visual_source(path), path, height=height, width=width, num_frames=num_frames, frame_stride=frame_stride
+    )
+
+
 def read_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
     """``probe_media_clip``'s facts plus ``"video"``: every ``frame_stride``-th frame, uint8 [C, T, H, W]."""
-    media_clip = probe_media_clip(path, height=height, width=width, num_frames=num_frames, frame_stride=frame_stride)
-    num_source_frames = (num_frames - 1) * frame_stride + 1
-    frames = visual_source(path).decode(0, num_source_frames)[::frame_stride]
+    source = visual_source(path)
+    media_clip = _validated_clip_facts(
+        source, path, height=height, width=width, num_frames=num_frames, frame_stride=frame_stride
+    )
+    frames = source.decode(0, (num_frames - 1) * frame_stride + 1)[::frame_stride]
     return {**media_clip, "video": frames.permute(1, 0, 2, 3)}
 
 
@@ -146,7 +155,9 @@ async def encode_through_sglang_pools(args, endpoint: str, samples: list[Sample]
     encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
 
     async def encode(client, sample: Sample) -> None:
-        media_clip = probe_media_clip(
+        # the probe and the write block; off the loop, the other samples' requests keep moving
+        media_clip = await asyncio.to_thread(
+            probe_media_clip,
             sample.target["visual"],
             height=args.diffusion_height,
             width=args.diffusion_width,
@@ -160,11 +171,25 @@ async def encode_through_sglang_pools(args, endpoint: str, samples: list[Sample]
         encoder_outputs = encoder_module.encoder_outputs_from_sglang(
             sample, media_clip, dict(zip(requests_by_role, replies, strict=True))
         )
-        _write_train_pair(encoder_module.assemble_train_pair(sample, encoder_outputs), sample, cache_dir)
+        pair = encoder_module.assemble_train_pair(sample, encoder_outputs)
+        await asyncio.to_thread(_write_train_pair, pair, sample, cache_dir)
 
     # pairs are cached on the CPU; hostname is where the stage workers push their tensors
     async with EncodingClient(endpoint, device="cpu", hostname=get_current_node_ip()) as client:
         await asyncio.gather(*(encode(client, sample) for sample in samples))
+
+
+@ray.remote
+class SglangEncodeClientActor:
+    """Runs ``encode_through_sglang_pools`` beside the pools: ``EncodingClient`` receives into pinned memory, which
+    needs a visible GPU, and the rollout manager has none."""
+
+    def __init__(self, args, endpoint: str):
+        self.args = args
+        self.endpoint = endpoint
+
+    def encode(self, samples: list[Sample], cache_dir: str) -> None:
+        asyncio.run(encode_through_sglang_pools(self.args, self.endpoint, samples, Path(cache_dir)))
 
 
 @ray.remote
@@ -215,6 +240,7 @@ class SftEncodePool(metaclass=SingletonMeta):
         # the coordinator of the sglang encoder pools under --sft-encoder-backend sglang, which then encode
         # in place of the actors
         self._sglang_endpoint = sglang_endpoint
+        self._sglang_client = None
         self._actors: list | None = None
         # set per generate by RolloutManager; None when the encoders have their own GPUs
         self.train_in_flight: list | None = None
@@ -242,7 +268,16 @@ class SftEncodePool(metaclass=SingletonMeta):
     def encode(self, samples: list[Sample], cache_dir: Path) -> None:
         """Write each sample's train pair into ``cache_dir``."""
         if self._sglang_endpoint is not None:
-            asyncio.run(encode_through_sglang_pools(self._args, self._sglang_endpoint, samples, cache_dir))
+            if self._sglang_client is None:
+                pg, bundle_indices, _ = self._placement_group
+                self._sglang_client = SglangEncodeClientActor.options(
+                    num_cpus=SGLANG_CLIENT_GPU_FRACTION,
+                    num_gpus=SGLANG_CLIENT_GPU_FRACTION,
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pg, placement_group_bundle_index=bundle_indices[0]
+                    ),
+                ).remote(self._args, self._sglang_endpoint)
+            ray.get(self._sglang_client.encode.remote(samples, str(cache_dir)))
             return
         actors = self.actors
         shards = [samples[i :: len(actors)] for i in range(len(actors))]
