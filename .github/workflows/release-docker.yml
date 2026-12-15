@@ -35,7 +35,7 @@ permissions:
 jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles_diffusion'
-    runs-on: self-hosted
+    runs-on: ["docker-build"]
     timeout-minutes: 180
     steps:
       - name: Resolve version and ref

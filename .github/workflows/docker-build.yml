@@ -35,7 +35,7 @@ concurrency:
 
 jobs:
   build-and-push:
-    runs-on: self-hosted
+    runs-on: ["docker-build"]
     steps:
       # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
       - name: Fix workspace ownership
