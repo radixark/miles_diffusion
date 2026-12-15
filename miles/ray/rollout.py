@@ -107,6 +107,11 @@ class RolloutManager:
         self.reward_pools = create_colocated_reward_pools(args, pg, self.reward_slots)
         logger.info("RolloutManager colocated reward slots: %s", self.reward_slots)
         self.encode_pool = SftEncodePool(args, pg) if args.loss_type == "sft_loss" else None
+        self.sglang_encoder_pool = None
+        if args.loss_type == "sft_loss" and args.sft_encoder_backend == "sglang":
+            from miles.backends.sglang_diffusion_utils.sglang_encoder_pool import SglangEncoderPool
+
+            self.sglang_encoder_pool = SglangEncoderPool(args, pg)
         logger.info("RolloutManager: creating lock...")
         self.nodes_per_engine = max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
@@ -152,6 +157,8 @@ class RolloutManager:
             self._metric_checker.dispose()
         if self._health_monitor is not None:
             self._health_monitor.stop()
+        if self.sglang_encoder_pool is not None:
+            self.sglang_encoder_pool.shutdown()
         if self._output_store is not None:
             self._output_store.close()
             if left := sweep_output_store(self.args):

@@ -200,6 +200,31 @@ def load_encoders(args: Namespace, device: torch.device) -> dict:
     }
 
 
+def sglang_encoder_pools() -> dict[str, dict]:
+    """Each pool's sglang stage contract by role; the stage names and output keys are the engine's."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+        MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
+        sft_encoding,
+    )
+
+    return {
+        "text": {
+            "name": sft_encoding.MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+            "outputs": [f"extra.{MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY}"],
+            "components": ["text_encoder", "tokenizer", "processor"],
+            "after": [],
+        },
+        "target": {
+            "name": sft_encoding.MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
+            "outputs": [f"extra.{sft_encoding.MINIMAX_H3_SFT_TARGET_EXTRA_KEY}"],
+            "components": ["video_vae", "audio_vae"],
+            "after": [],
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Target: the clip's frames and soundtrack
 # ---------------------------------------------------------------------------

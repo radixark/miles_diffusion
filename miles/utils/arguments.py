@@ -57,6 +57,15 @@ def parse_stream_flow_shifts(value: str) -> dict[str, float]:
     return stream_flow_shifts
 
 
+def parse_sft_encoder_pool_gpus(value: str) -> dict[str, int]:
+    """``"text=1,target=3"`` -> {"text": 1, "target": 3}."""
+    pool_gpus = {}
+    for term in value.split(","):
+        role, _, num_gpus = term.strip().partition("=")
+        pool_gpus[role] = int(num_gpus)
+    return pool_gpus
+
+
 def _parse_per_stream(value: str, cast) -> dict[str | None, Any]:
     """``"x"`` -> {None: x}, one value for every stream; ``"visual=x,audio=y"`` -> a value per named stream."""
     if "=" not in value:
@@ -905,6 +914,25 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--sft-offload-encoder",
                 action="store_true",
                 help="keep the frozen encoder in host RAM, on the GPU only during encode bursts",
+            )
+            parser.add_argument(
+                "--sft-encoder-backend",
+                type=str,
+                choices=["local", "sglang"],
+                default="local",
+                help=(
+                    "who runs the frozen SFT encoders: local loads them in the encode actors, sglang starts an "
+                    "sglang stage deployment of encoder pools on the --rollout-num-gpus GPUs"
+                ),
+            )
+            parser.add_argument(
+                "--sft-encoder-pool-gpus",
+                type=parse_sft_encoder_pool_gpus,
+                default=None,
+                help=(
+                    "--sft-encoder-backend sglang: GPUs per encoder pool, one stage worker each, e.g. "
+                    '"text=1,target=3"; they add up to --rollout-num-gpus'
+                ),
             )
             parser.add_argument(
                 "--sft-encoder-checkpoint",
@@ -2104,6 +2132,34 @@ def set_default_diffusion_args(args) -> None:
         args.ref_mode = "lora_base" if any(beta > 0 for beta in args.diffusion_kl_beta.values()) else "none"
 
 
+def validate_sft_encoder_backend_args(args, encoder_module) -> None:
+    if args.sft_encoder_backend == "local":
+        if args.sft_encoder_pool_gpus is not None:
+            raise ValueError(
+                "--sft-encoder-pool-gpus sizes the sglang encoder pools; pass --sft-encoder-backend sglang"
+            )
+        return
+    if not hasattr(encoder_module, "sglang_encoder_pools"):
+        raise ValueError(
+            f"--sft-encoder-backend sglang has no encoder pools for {args.diffusion_model_family} "
+            f"{args.diffusion_task}; use --sft-encoder-backend local"
+        )
+    roles = set(encoder_module.sglang_encoder_pools())
+    pool_gpus = args.sft_encoder_pool_gpus or {}
+    if set(pool_gpus) != roles or min(pool_gpus.values()) < 1:
+        raise ValueError(
+            f"--sft-encoder-backend sglang needs --sft-encoder-pool-gpus with at least one GPU for each of "
+            f"{sorted(roles)}, got {args.sft_encoder_pool_gpus}"
+        )
+    if sum(pool_gpus.values()) != args.rollout_num_gpus:
+        raise ValueError(
+            f"--sft-encoder-pool-gpus {pool_gpus} uses {sum(pool_gpus.values())} GPUs; the encoder pools take the "
+            f"--rollout-num-gpus GPUs, which is {args.rollout_num_gpus}"
+        )
+    if args.sft_offload_encoder:
+        raise ValueError("--sft-offload-encoder moves the local encoders; drop it with --sft-encoder-backend sglang")
+
+
 def validate_output_store_args(args) -> None:
     if not args.use_output_store:
         if args.output_store_mooncake_master is not None:
@@ -2851,7 +2907,9 @@ def miles_validate_args(args):
                 )
             from miles.rollout.encoder_hub import get_encoder
 
-            get_encoder(args.diffusion_model_family, args.diffusion_task).validate_args(args)
+            encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
+            encoder_module.validate_args(args)
+            validate_sft_encoder_backend_args(args, encoder_module)
         if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
             raise ValueError("--loss-type sft_loss requires a visual --fsdp-flow-shift for the training sigma grid")
         if not set(args.fsdp_supervised_streams) <= {"visual", "audio"}:

@@ -7,6 +7,8 @@
     --fsdp-flow-shift        "5" is the visual shift, "visual=12,audio=3" keys each stream; visual required, > 0
     --fsdp-supervised-streams comma-separated, visual required, only visual / audio known
     --diffusion-task         must be one of the config's tasks
+    --sft-encoder-backend    sglang needs a family with encoder pools and --sft-encoder-pool-gpus naming every pool,
+                             adding up to --rollout-num-gpus
 """
 
 import shlex
@@ -23,9 +25,11 @@ from miles.backends.fsdp_utils.arguments import load_fsdp_args
 from miles.utils.arguments import (
     get_miles_extra_args_provider,
     miles_validate_args,
+    parse_sft_encoder_pool_gpus,
     parse_stream_flow_shifts,
     parse_stream_names,
     set_default_diffusion_args,
+    validate_sft_encoder_backend_args,
 )
 
 
@@ -122,3 +126,43 @@ def test_external_producer_still_requires_the_convert_hook(args: Namespace) -> N
     args.custom_convert_samples_to_train_data_path = None
     with pytest.raises(ValueError, match="custom-convert-samples-to-train-data-path"):
         miles_validate_args(args)
+
+
+class _PooledEncoder:
+    @staticmethod
+    def sglang_encoder_pools() -> dict:
+        return {"text": {}, "target": {}}
+
+
+def _backend_args(**overrides) -> Namespace:
+    base = dict(
+        sft_encoder_backend="sglang",
+        sft_encoder_pool_gpus=parse_sft_encoder_pool_gpus("text=1,target=3"),
+        rollout_num_gpus=4,
+        sft_offload_encoder=False,
+        diffusion_model_family="h3",
+        diffusion_task="t2va",
+    )
+    return Namespace(**(base | overrides))
+
+
+def test_sglang_encoder_backend_accepts_pools_that_fill_the_rollout_gpus() -> None:
+    assert _backend_args().sft_encoder_pool_gpus == {"text": 1, "target": 3}
+    validate_sft_encoder_backend_args(_backend_args(), _PooledEncoder)
+
+
+@pytest.mark.parametrize(
+    "overrides,encoder_module,message",
+    [
+        ({}, object, "has no encoder pools"),
+        ({"sft_encoder_pool_gpus": None}, _PooledEncoder, "at least one GPU for each"),
+        ({"sft_encoder_pool_gpus": {"text": 4}}, _PooledEncoder, "at least one GPU for each"),
+        ({"sft_encoder_pool_gpus": {"text": 0, "target": 4}}, _PooledEncoder, "at least one GPU for each"),
+        ({"rollout_num_gpus": 8}, _PooledEncoder, "rollout-num-gpus GPUs, which is 8"),
+        ({"sft_offload_encoder": True}, _PooledEncoder, "sft-offload-encoder"),
+        ({"sft_encoder_backend": "local"}, _PooledEncoder, "pass --sft-encoder-backend sglang"),
+    ],
+)
+def test_sglang_encoder_backend_rejects_unservable_pool_layouts(overrides, encoder_module, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_sft_encoder_backend_args(_backend_args(**overrides), encoder_module)
