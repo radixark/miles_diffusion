@@ -294,6 +294,11 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             )
         return {"conditions": sample.conditions}
 
+    @classmethod
+    def train_sequence_length(cls, cond: CondKwargs) -> int:
+        # the packed rows without the padding tail, as compute_noise_pred feeds them
+        return int(cond.h3_packed_layout["cu_seqlens"][1])
+
     def prepare_cond_kwargs(self, cond: CondKwargs | None, device: torch.device) -> dict:
         if cond is None:
             return {}

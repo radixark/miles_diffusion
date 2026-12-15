@@ -12,14 +12,20 @@ import dataclasses
 
 import torch
 
-from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
-from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
+from miles.backends.fsdp_utils.loss_hub.sft import select_component, sft_batch, sft_loss_formula
+from miles.backends.fsdp_utils.loss_hub.types import (
+    DiffusionLossContext,
+    FlowNoiseSchedule,
+    PreparedBatch,
+    PreparedBatches,
+)
 from miles.backends.fsdp_utils.metrics import (
     STEP_SCHEMA,
     record_rollout_train_abs_diff,
     shape_metric_keys,
     step_metric_key,
 )
+from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import stack_train_pair_field
 
@@ -43,9 +49,7 @@ def prepare_critic_batch(
             ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
         )
         return PreparedBatches(actor=scoring, teacher=_teacher_batch(ctx, batch, scoring, pad_to_len=pad_to_len))
-    sft = sft_batch(
-        ctx, _sft_pairs(ctx, batch), microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
-    )
+    sft = _critic_draw(ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len)
     if not _is_scored_before_training(ctx, optim_step_idx):
         return PreparedBatches(actor=sft)
     # Its own draw on this micro-batch, one no training forward shares.
@@ -67,14 +71,136 @@ def scoring_batch(
     draw: str = "sample",
 ) -> PreparedBatch:
     """The critic's SFT draw on the student's x0 at grid points in --dmd2-score-sigma-range."""
-    return sft_batch(
+    return _critic_draw(
         ctx,
-        _sft_pairs(ctx, batch),
+        batch,
         microbatch_id=microbatch_id,
         optim_step_idx=optim_step_idx,
         pad_to_len=pad_to_len,
         grid_index_range=_score_grid_index_range(ctx),
         draw=draw,
+    )
+
+
+def _critic_draw(
+    ctx: DiffusionLossContext,
+    batch: list[dict],
+    *,
+    microbatch_id: int,
+    optim_step_idx: int,
+    pad_to_len: int | None,
+    grid_index_range: tuple[int, int] | None = None,
+    draw: str = "sample",
+) -> PreparedBatch:
+    """sft_batch on the student's x0 of ``batch``, seeded as --dmd2-critic-draw-seed says.
+
+    ``microbatch`` is sft_batch's own seed, the micro-batch number and DP rank. ``sample`` seeds each pair's grid point
+    and noise by its sample index, so a sample draws the same on any rank and at any micro-batch position, which
+    --train-balance-microbatches-by-length moves it between.
+    """
+    if ctx.args.dmd2_critic_draw_seed == "microbatch":
+        return sft_batch(
+            ctx,
+            _sft_pairs(ctx, batch),
+            microbatch_id=microbatch_id,
+            optim_step_idx=optim_step_idx,
+            pad_to_len=pad_to_len,
+            grid_index_range=grid_index_range,
+            draw=draw,
+        )
+    return _sample_seeded_critic_draw(
+        ctx, batch, microbatch_id=microbatch_id, pad_to_len=pad_to_len, grid_index_range=grid_index_range, draw=draw
+    )
+
+
+def _sample_seeded_critic_draw(
+    ctx: DiffusionLossContext,
+    batch: list[dict],
+    *,
+    microbatch_id: int,
+    pad_to_len: int | None,
+    grid_index_range: tuple[int, int] | None,
+    draw: str,
+) -> PreparedBatch:
+    """sft_batch's corruption, with one generator per pair and stream seeded by the pair's sample index.
+
+    As in sft_batch, the streams share one grid index, which the visual generator draws before the visual noise, and
+    a stream other than visual adds its name to the seed.
+    """
+    device = ctx.device
+    config = ctx.train_pipeline_config
+    pairs = _sft_pairs(ctx, batch)
+    stream_names = sorted(pairs[0]["latent"])
+    if any(sorted(pair["latent"]) != stream_names for pair in pairs):
+        raise ValueError(f"Every sample in a critic micro-batch must have the latent streams {stream_names}")
+    noise_schedules = {
+        stream_name: FlowNoiseSchedule.shifted(ctx.args.fsdp_flow_shift[stream_name], config.num_train_timesteps)
+        for stream_name in stream_names
+    }
+    component_name, model, visual_pool = select_component(
+        ctx, noise_schedules["visual"], device, microbatch_id=microbatch_id
+    )
+    if grid_index_range is not None:
+        visual_pool = visual_pool[(visual_pool >= grid_index_range[0]) & (visual_pool <= grid_index_range[1])]
+
+    generators_by_pair = []
+    for pair in batch:
+        seed_parts = (draw, int(ctx.args.seed), ctx.rollout_id, "sample", pair["sample_index"])
+        generators_by_pair.append(
+            {
+                stream_name: torch.Generator(device=device).manual_seed(
+                    stable_hash(*seed_parts) if stream_name == "visual" else stable_hash(*seed_parts, stream_name)
+                )
+                for stream_name in stream_names
+            }
+        )
+    idx = visual_pool[
+        torch.cat(
+            [
+                torch.randint(len(visual_pool), (1,), device=device, generator=generators["visual"])
+                for generators in generators_by_pair
+            ]
+        )
+    ]
+
+    latents, timesteps, sigmas, targets = {}, {}, {}, {}
+    for stream_name in stream_names:
+        x0 = torch.stack([pair["latent"][stream_name] for pair in pairs]).to(device=device, dtype=torch.float32)
+        noise_schedule = noise_schedules[stream_name]
+        timesteps[stream_name] = noise_schedule.timesteps.to(device=device, dtype=torch.float32)[idx]
+        sigmas[stream_name] = noise_schedule.sigmas.to(device=device, dtype=torch.float32)[idx]
+        noise = torch.stack(
+            [
+                torch.randn(x0.shape[1:], device=device, dtype=torch.float32, generator=generators[stream_name])
+                for generators in generators_by_pair
+            ]
+        )
+        sigma_exp = sigmas[stream_name].view(len(pairs), *([1] * (x0.ndim - 1)))
+        latents[stream_name] = (1.0 - sigma_exp) * x0 + sigma_exp * noise
+        targets[stream_name] = noise - x0
+
+    cond_list = [
+        {
+            key: value.to(device) if isinstance(value, torch.Tensor) else value
+            for key, value in pair["cond_kwargs"].items()
+        }
+        for pair in pairs
+    ]
+    return PreparedBatch(
+        latents=latents,
+        timesteps=timesteps,
+        timesteps_for_model={stream_name: config.process_timestep_as_input(t) for stream_name, t in timesteps.items()},
+        model=model,
+        component_name=component_name,
+        guidance_scale=0.0,
+        use_cfg=False,
+        cfg_batching=False,
+        true_cfg_scale=None,
+        pos_cond=config.collate_cond_for_sample_batch(cond_list, device, pad_to_len=pad_to_len),
+        neg_cond=None,
+        joint_cond=None,
+        advantage=torch.ones(len(pairs), device=device, dtype=torch.float32),
+        extras={"target": targets, "sigmas": sigmas},
     )
 
 
