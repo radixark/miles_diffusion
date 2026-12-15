@@ -251,7 +251,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--sft-encoder-checkpoint` | str | – | SFT only: tokenizer/text_encoder/vae source. |
 | `--sft-frame-stride` | int | `1` | SFT encode temporal stride; target videos hold exactly `(num_frames - 1) * stride + 1` frames. |
 | `--sft-offload-encoder` | flag | off | SFT only: keep the frozen encoder in host RAM, on the GPU only during encode bursts. |
-| `--sft-encoder-backend` | enum | `local` | SFT only: where the frozen encoders are loaded. `local`: in the encode actors. `sglang`: in an sglang stage deployment of encoder pools started on the `--rollout-num-gpus` GPUs. |
+| `--sft-encoder-backend` | enum | `local` | SFT only: where the frozen encoders run. `local`: in the encode actors. `sglang`: in an sglang stage deployment of encoder pools started on the `--rollout-num-gpus` GPUs, which must be able to open the dataset's media paths. |
 | `--sft-encoder-pool-gpus` | str | – | With `--sft-encoder-backend sglang`: GPUs per encoder pool, one stage worker each, e.g. `text=1,target=3`; they add up to `--rollout-num-gpus`. |
 
 ### Evaluation

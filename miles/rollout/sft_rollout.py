@@ -7,6 +7,7 @@ sglang engines play in RL: the GPU data producer behind the rollout function, co
 manager placement group.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -22,7 +23,7 @@ from miles.rollout.base_types import RolloutFnTrainOutput
 from miles.utils import tracking_utils
 from miles.utils.media import ImageSource, maybe_download_media, media_fingerprint, visual_source
 from miles.utils.metric_utils import compute_rollout_step
-from miles.utils.misc import SingletonMeta
+from miles.utils.misc import SingletonMeta, get_current_node_ip
 from miles.utils.timer import timer
 from miles.utils.types import Sample
 
@@ -75,11 +76,11 @@ def sft_sample_key(args, sample: Sample) -> tuple[str, int]:
     return _sha256(payload).hex() + ".pt", seed
 
 
-def read_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
-    """Every ``frame_stride``-th frame of a file prepared offline as exactly ``(num_frames - 1) * frame_stride + 1``
-    frames of ``width x height`` square pixels; any other file is an error.
+def probe_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
+    """What a clip prepared offline as exactly ``(num_frames - 1) * frame_stride + 1`` frames of ``width x height``
+    square pixels says about itself without being decoded; any other file is an error.
 
-    Returns ``{"video": uint8 [C, T, H, W], "fps", "frame_times_seconds", "audio_sample_rate"}``, the times on the
+    Returns ``{"num_frames", "fps", "frame_times_seconds", "audio_sample_rate"}``, the kept frames' times on the
     file timeline so a family can cut the soundtrack over the same interval.
     """
     source = visual_source(path)
@@ -99,15 +100,22 @@ def read_media_clip(path: str, *, height: int, width: int, num_frames: int, fram
             f"{path} has non-square pixels (sample aspect ratio {source.info.sample_aspect_ratio}); "
             "resample it to square pixels offline"
         )
-    frames = source.decode(0, num_source_frames)[::frame_stride]
     return {
-        "video": frames.permute(1, 0, 2, 3),
+        "num_frames": num_frames,
         "fps": source.info.fps,
         "frame_times_seconds": (
             None if isinstance(source, ImageSource) else source.info.frame_times_seconds[::frame_stride]
         ),
         "audio_sample_rate": source.info.audio_sample_rate,
     }
+
+
+def read_media_clip(path: str, *, height: int, width: int, num_frames: int, frame_stride: int) -> dict:
+    """``probe_media_clip``'s facts plus ``"video"``: every ``frame_stride``-th frame, uint8 [C, T, H, W]."""
+    media_clip = probe_media_clip(path, height=height, width=width, num_frames=num_frames, frame_stride=frame_stride)
+    num_source_frames = (num_frames - 1) * frame_stride + 1
+    frames = visual_source(path).decode(0, num_source_frames)[::frame_stride]
+    return {**media_clip, "video": frames.permute(1, 0, 2, 3)}
 
 
 def _relocate(obj, device: torch.device):
@@ -119,6 +127,44 @@ def _relocate(obj, device: torch.device):
     if isinstance(obj, (list, tuple)):
         return type(obj)(_relocate(value, device) for value in obj)
     return obj
+
+
+def _write_train_pair(pair: dict, sample: Sample, cache_dir: str | Path) -> None:
+    out_path = Path(cache_dir) / sample.metadata["sft_cache_name"]
+    # Temp-then-rename so an interrupted write never leaves a loadable-looking cache entry.
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    torch.save(pair, tmp_path)
+    os.replace(tmp_path, out_path)
+
+
+async def encode_through_sglang_pools(args, endpoint: str, samples: list[Sample], cache_dir: Path) -> None:
+    """Each sample's train pair, from the sglang encoder pools behind ``endpoint``, into ``cache_dir``."""
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.client import EncodingClient
+
+    from miles.rollout.encoder_hub import get_encoder
+
+    encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
+
+    async def encode(client, sample: Sample) -> None:
+        media_clip = probe_media_clip(
+            sample.target["visual"],
+            height=args.diffusion_height,
+            width=args.diffusion_width,
+            num_frames=args.diffusion_output_num_frames,
+            frame_stride=args.sft_frame_stride,
+        )
+        requests_by_role = encoder_module.sglang_encoder_requests(sample, media_clip, args)
+        replies = await asyncio.gather(
+            *(client.encode(request, role=role) for role, request in requests_by_role.items())
+        )
+        encoder_outputs = encoder_module.encoder_outputs_from_sglang(
+            sample, media_clip, dict(zip(requests_by_role, replies, strict=True))
+        )
+        _write_train_pair(encoder_module.assemble_train_pair(sample, encoder_outputs), sample, cache_dir)
+
+    # pairs are cached on the CPU; hostname is where the stage workers push their tensors
+    async with EncodingClient(endpoint, device="cpu", hostname=get_current_node_ip()) as client:
+        await asyncio.gather(*(encode(client, sample) for sample in samples))
 
 
 @ray.remote
@@ -151,12 +197,7 @@ class SftEncodeActor:
             )
             generator = torch.Generator().manual_seed(sample.seed)
             encoder_outputs = self.encoder_module.compute_encoder_outputs(encoder, sample, media_clip, generator, args)
-            pair = self.encoder_module.assemble_train_pair(sample, encoder_outputs)
-            out_path = Path(cache_dir) / sample.metadata["sft_cache_name"]
-            # Temp-then-rename so an interrupted write never leaves a loadable-looking cache entry.
-            tmp_path = out_path.with_name(out_path.name + ".tmp")
-            torch.save(pair, tmp_path)
-            os.replace(tmp_path, out_path)
+            _write_train_pair(self.encoder_module.assemble_train_pair(sample, encoder_outputs), sample, cache_dir)
         if args.sft_offload_encoder:
             self.encoder = _relocate(encoder, torch.device("cpu"))
             torch.cuda.empty_cache()
@@ -166,11 +207,14 @@ class SftEncodeActor:
 class SftEncodePool(metaclass=SingletonMeta):
     """One encode actor per rollout placement-group bundle: encode is SFT's rollout, seated by RolloutManager."""
 
-    def __init__(self, args, placement_group=None) -> None:
+    def __init__(self, args, placement_group=None, sglang_endpoint: str | None = None) -> None:
         if placement_group is None:
             raise RuntimeError("SftEncodePool is seated by RolloutManager; --loss-type sft_loss was not set.")
         self._args = args
         self._placement_group = placement_group
+        # the coordinator of the sglang encoder pools under --sft-encoder-backend sglang, which then encode
+        # in place of the actors
+        self._sglang_endpoint = sglang_endpoint
         self._actors: list | None = None
         # set per generate by RolloutManager; None when the encoders have their own GPUs
         self.train_in_flight: list | None = None
@@ -194,6 +238,17 @@ class SftEncodePool(metaclass=SingletonMeta):
         ]
         logger.info("SFT encode pool: %d workers at %.2f GPU each", len(self._actors), ENCODE_GPU_FRACTION)
         return self._actors
+
+    def encode(self, samples: list[Sample], cache_dir: Path) -> None:
+        """Write each sample's train pair into ``cache_dir``."""
+        if self._sglang_endpoint is not None:
+            asyncio.run(encode_through_sglang_pools(self._args, self._sglang_endpoint, samples, cache_dir))
+            return
+        actors = self.actors
+        shards = [samples[i :: len(actors)] for i in range(len(actors))]
+        ray.get(
+            [actor.encode.remote(shard, str(cache_dir)) for actor, shard in zip(actors, shards, strict=True) if shard]
+        )
 
     def wait_for_train_step(self) -> None:
         """A prefetched rollout's encode burst must not share a GPU with the train step it overlaps."""
@@ -228,12 +283,7 @@ def generate_rollout(args, rollout_id, data_source, evaluation: bool = False) ->
         pool = SftEncodePool(args)
         pool.wait_for_train_step()
         start = time.time()
-        actors = pool.actors
-        misses = list(missing.values())
-        shards = [misses[i :: len(actors)] for i in range(len(actors))]
-        ray.get(
-            [actor.encode.remote(shard, str(cache_dir)) for actor, shard in zip(actors, shards, strict=True) if shard]
-        )
+        pool.encode(list(missing.values()), cache_dir)
         encode_seconds = time.time() - start
 
     for sample in samples:

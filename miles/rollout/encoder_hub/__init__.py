@@ -16,7 +16,11 @@ Each family module provides:
 A family that ``--sft-encoder-backend sglang`` can serve also provides:
 - ``sglang_encoder_pools()``: each encoder pool's sglang stage by role;
 - ``sglang_stage_specs()``: the stage contracts of the family's sglang pipeline, which hold those stages;
-- ``sglang_encoder_server_args(args)``: the server args every process of the deployment starts with.
+- ``sglang_encoder_server_args(args)``: the server args every process of the deployment starts with;
+- ``sglang_encoder_requests(sample, media_clip, args)``: one ``EncodingClient`` request per pool for a sample, from
+  its probed clip (``sft_rollout.probe_media_clip``): the pools read the media themselves, so its path must be one
+  their nodes can open;
+- ``encoder_outputs_from_sglang(sample, media_clip, replies_by_role)``: the pools' replies as ``EncoderOutputs``.
 """
 
 
