@@ -107,7 +107,8 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
     def text_encoder(input_ids, attention_mask, use_cache):
         return Namespace(last_hidden_state=torch.zeros(1, 3, 5120))
 
-    pair = t2va.encode_sample(
+    sample = Sample(prompt="a dog barks", target={"visual": "clip.mp4"})
+    encoder_outputs = t2va.compute_encoder_outputs(
         {
             "device": torch.device("cpu"),
             "tokenizer": None,
@@ -115,11 +116,13 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
             "vae": None,
             "vae_arch": None,
         },
-        Sample(prompt="a dog barks", target={"visual": "clip.mp4"}),
+        sample,
         {"video": torch.zeros(3, 5, 32, 32, dtype=torch.uint8), "audio_sample_rate": 48000},
         None,
         Namespace(),
     )
+    assert encoder_outputs.keys() == t2va.EncoderOutputs.__required_keys__
+    pair = t2va.assemble_train_pair(sample, encoder_outputs)
     assert pair["latent"].keys() == {"visual", "audio"}
     assert pair["latent"]["audio"].shape[0] == pair["cond_kwargs"]["h3_packed_layout"]["audio_pos"].shape[0] == 18
     assert pair["cond_kwargs"]["h3_target_has_soundtrack"] is True

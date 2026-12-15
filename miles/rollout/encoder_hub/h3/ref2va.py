@@ -256,21 +256,24 @@ def load_encoder(args: Namespace, device: torch.device) -> dict:
     return encoder
 
 
-@torch.no_grad()
-def encode_sample(
-    encoder: dict, sample: Sample, media_clip: dict, generator: torch.Generator, args: Namespace
-) -> dict:
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
-        MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
-        MINIMAX_H3_IMGVID_COND_TIMESTEP,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
-        minimax_h3_packed_sequence_ref2va_blocks,
-    )
+class EncoderOutputs(common.H3TargetOutputs):
+    text_hidden_states: torch.Tensor  # [1, text_len, 5120]
+    text_token_tags: torch.Tensor  # [text_len]
+    # one per reference condition, in condition order, as ``minimax_h3_packed_sequence_ref2va_blocks`` takes them
+    reference_blocks: list[dict]
+    # noise-augmented; keyframe rows first, then each block's
+    reference_visual_rows: torch.Tensor
+    reference_audio_rows: torch.Tensor
+    keyframe_frame_indices: list[int] | None  # None without hybrid keyframes
+    keyframe_frame_count: int | None
 
+
+@torch.no_grad()
+def compute_encoder_outputs(
+    encoder: dict, sample: Sample, media_clip: dict, generator: torch.Generator, args: Namespace
+) -> EncoderOutputs:
     seed = generator.initial_seed()
-    target_audio_rows = common.encode_target_audio(encoder, sample, media_clip)
-    target_visual_rows, latent_t, latent_h, latent_w = common.encode_target_video(encoder, media_clip)
+    target_outputs = common.encode_target(encoder, sample, media_clip)
     batch, plan = _reference_request(sample, media_clip, seed)
     _, frame_count, height, width = media_clip["video"].shape
     resolved = (int(plan.shape["frame_count"]), int(plan.shape["height"]), int(plan.shape["width"]))
@@ -281,25 +284,53 @@ def encode_sample(
         )
     text_payload = _encode_text_and_fill_reference_rows(encoder, batch, plan)
     references = _ordered_reference_rows(plan, batch.extra)
+    reference_visual_rows, reference_audio_rows = _augment_references(
+        references, latent_t=target_outputs["target_latent_t"], seed=seed
+    )
     keyframes = references["keyframes"]
+    return {
+        **target_outputs,
+        "text_hidden_states": text_payload["hidden_states"][None],
+        "text_token_tags": text_payload["text_token_tags"],
+        "reference_blocks": references["blocks"],
+        "reference_visual_rows": reference_visual_rows,
+        "reference_audio_rows": reference_audio_rows,
+        "keyframe_frame_indices": None if keyframes is None else keyframes["semantic_frame_indices"],
+        "keyframe_frame_count": None if keyframes is None else keyframes["frame_count"],
+    }
+
+
+def assemble_train_pair(sample: Sample, encoder_outputs: EncoderOutputs) -> dict:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+        MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
+        MINIMAX_H3_IMGVID_COND_TIMESTEP,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
+        minimax_h3_packed_sequence_ref2va_blocks,
+    )
+
+    text_hidden_states = encoder_outputs["text_hidden_states"]
+    target_visual_rows = encoder_outputs["target_visual_rows"]
+    target_audio_rows = encoder_outputs["target_audio_rows"]
+    reference_visual_rows = encoder_outputs["reference_visual_rows"]
+    reference_audio_rows = encoder_outputs["reference_audio_rows"]
     keyframe_kwargs = {}
-    if keyframes is not None:
+    if encoder_outputs["keyframe_frame_indices"] is not None:
         keyframe_kwargs = {
-            "keyframe_frame_indices": keyframes["semantic_frame_indices"],
-            "frame_count": keyframes["frame_count"],
+            "keyframe_frame_indices": encoder_outputs["keyframe_frame_indices"],
+            "frame_count": encoder_outputs["keyframe_frame_count"],
         }
     packed_layout = minimax_h3_packed_sequence_ref2va_blocks(
-        text_len=int(text_payload["text_len"]),
-        latent_t=latent_t,
-        latent_h=latent_h,
-        latent_w=latent_w,
+        text_len=text_hidden_states.shape[1],
+        latent_t=encoder_outputs["target_latent_t"],
+        latent_h=encoder_outputs["target_latent_h"],
+        latent_w=encoder_outputs["target_latent_w"],
         audio_t=target_audio_rows.shape[0] // 2,
-        ref_blocks=references["blocks"],
+        ref_blocks=encoder_outputs["reference_blocks"],
         **keyframe_kwargs,
     )
     token_tags = packed_layout["token_tags"].clone()
-    token_tags[packed_layout["text_pos"]] = text_payload["text_token_tags"].to(dtype=torch.long, device="cpu")
-    reference_visual_rows, reference_audio_rows = _augment_references(references, latent_t=latent_t, seed=seed)
+    token_tags[packed_layout["text_pos"]] = encoder_outputs["text_token_tags"].to(dtype=torch.long, device="cpu")
     # The trainer scatters these rows into the packed layout; check the counts before they are cached.
     layout_rows = [int(packed_layout[mask].sum()) for mask in ("update_mask", "audio_update_mask")]
     layout_rows += [int((~packed_layout[mask]).sum()) for mask in ("update_mask", "audio_update_mask")]
@@ -311,12 +342,12 @@ def encode_sample(
     return common.train_pair(
         sample,
         {"visual": target_visual_rows, "audio": target_audio_rows},
-        text_payload["hidden_states"][None],
+        text_hidden_states,
         packed_layout,
         token_tags,
         h3_reference_visual=reference_visual_rows,
         h3_reference_audio=reference_audio_rows,
         h3_reference_visual_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
         h3_reference_audio_timestep=MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
-        h3_target_has_soundtrack=media_clip["audio_sample_rate"] is not None,
+        h3_target_has_soundtrack=encoder_outputs["target_has_soundtrack"],
     )

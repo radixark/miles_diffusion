@@ -150,7 +150,8 @@ class SftEncodeActor:
                 frame_stride=args.sft_frame_stride,
             )
             generator = torch.Generator().manual_seed(sample.seed)
-            pair = self.encoder_module.encode_sample(encoder, sample, media_clip, generator, args)
+            encoder_outputs = self.encoder_module.compute_encoder_outputs(encoder, sample, media_clip, generator, args)
+            pair = self.encoder_module.assemble_train_pair(sample, encoder_outputs)
             out_path = Path(cache_dir) / sample.metadata["sft_cache_name"]
             # Temp-then-rename so an interrupted write never leaves a loadable-looking cache entry.
             tmp_path = out_path.with_name(out_path.name + ".tmp")

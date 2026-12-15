@@ -333,9 +333,10 @@ def test_ref2va_pair_has_two_targets_and_cache_can_load_weights_only(monkeypatch
     )
     monkeypatch.setattr(ref2va, "_augment_references", lambda refs, **kwargs: (refs["visual"], refs["audio"]))
     prompt = "A person sings"
-    pair = ref2va.encode_sample(
+    sample = Sample(prompt=prompt, target={"visual": "target.mp4"})
+    encoder_outputs = ref2va.compute_encoder_outputs(
         {"vae": None, "vae_arch": None},
-        Sample(prompt=prompt, target={"visual": "target.mp4"}),
+        sample,
         {
             "fps": 24.0,
             "frame_times_seconds": tuple(index / 24 for index in range(5)),
@@ -345,6 +346,8 @@ def test_ref2va_pair_has_two_targets_and_cache_can_load_weights_only(monkeypatch
         torch.Generator().manual_seed(123),
         SimpleNamespace(),
     )
+    assert encoder_outputs.keys() == ref2va.EncoderOutputs.__required_keys__
+    pair = ref2va.assemble_train_pair(sample, encoder_outputs)
     assert pair["latent"]["visual"].shape == (2, 96)
     assert pair["latent"]["audio"].shape == (4, 32)
     assert pair["cond_kwargs"]["h3_reference_audio"].shape == (6, 32)
@@ -375,7 +378,7 @@ def test_variable_rate_target_averaging_24_fps_is_rejected(monkeypatch):
         "video": torch.zeros(3, 5, 32, 32, dtype=torch.uint8),
     }
     with pytest.raises(ValueError, match="constant 24 fps"):
-        ref2va.encode_sample(
+        ref2va.compute_encoder_outputs(
             {},
             Sample(target={"visual": "target.mp4"}),
             media_clip,
