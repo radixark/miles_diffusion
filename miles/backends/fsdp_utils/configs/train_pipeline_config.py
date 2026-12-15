@@ -183,6 +183,15 @@ class TrainPipelineConfig(abc.ABC):
         """The frame count the engine returns for a request of ``num_frames``; default the same."""
         return num_frames
 
+    @classmethod
+    def train_sequence_length(cls, cond: CondKwargs) -> int:
+        """The rows one train forward attends over for a sample of rollout cond ``cond``, which
+        --train-balance-microbatches-by-length sorts by. Default: the family does not provide it."""
+        raise NotImplementedError(
+            f"{cls.__name__} does not report a sample's train sequence length, which "
+            "--train-balance-microbatches-by-length needs"
+        )
+
     def configure(self, args) -> None:  # noqa: B027  optional no-op hook, not abstract
         """Bind the request constants a family needs at train time; default binds none."""
 

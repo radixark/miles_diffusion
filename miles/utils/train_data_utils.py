@@ -1,5 +1,6 @@
 import logging
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -129,6 +130,50 @@ class TrainDataDPSplitter:
         for pos, grp in enumerate(sample_groups):
             rank_pairs[pos % dp_size].extend(grp)
         return rank_pairs
+
+
+def balance_microbatches_by_cost(
+    shards: list[list[dict[str, Any]]],
+    *,
+    num_optim_steps_per_rollout: int,
+    micro_batch_size: int,
+    cost: Callable[[dict[str, Any]], float],
+) -> list[list[dict[str, Any]]]:
+    """Re-deal each optimizer step's pairs so the micro-batches the ranks run in lockstep hold pairs of similar cost.
+
+    Rank ``r``'s step ``k`` is the ``k``-th of ``num_optim_steps_per_rollout`` equal windows of ``shards[r]``, as the
+    train actor cuts it. Step ``k`` keeps the pairs it holds across the ranks; they are sorted by ``cost``, most
+    expensive first, and micro-batch position ``j`` of every rank takes the ``j``-th run of ``dp_size *
+    micro_batch_size`` of them. FSDP runs a micro-batch position on all ranks in lockstep, so its wall time is that
+    of the costliest of them; grouping neighbours in cost minimizes the sum of those maxima for a fixed group size.
+    Every pair must be a sample of its own: a sample's pairs are not kept together.
+    """
+    dp_size = len(shards)
+    num_pairs_per_rank = len(shards[0])
+    if any(len(shard) != num_pairs_per_rank for shard in shards):
+        raise ValueError(f"DP shards differ in size: {[len(shard) for shard in shards]}")
+    sample_indices = [pair["sample_index"] for shard in shards for pair in shard]
+    if len(set(sample_indices)) != len(sample_indices):
+        raise ValueError("balancing micro-batches by cost needs one train pair per sample")
+    if num_pairs_per_rank % num_optim_steps_per_rollout:
+        raise ValueError(
+            f"{num_pairs_per_rank} pairs per rank do not split into {num_optim_steps_per_rollout} optimizer steps"
+        )
+    window = num_pairs_per_rank // num_optim_steps_per_rollout
+    if window % micro_batch_size:
+        raise ValueError(f"{window} pairs per rank and step do not split into micro-batches of {micro_batch_size}")
+
+    balanced: list[list[dict[str, Any]]] = [[] for _ in range(dp_size)]
+    group_size = dp_size * micro_batch_size
+    for step in range(num_optim_steps_per_rollout):
+        step_pairs = [pair for shard in shards for pair in shard[step * window : (step + 1) * window]]
+        # Stable: pairs of equal cost keep their order.
+        step_pairs = sorted(step_pairs, key=cost, reverse=True)
+        for group_start in range(0, len(step_pairs), group_size):
+            group = step_pairs[group_start : group_start + group_size]
+            for rank in range(dp_size):
+                balanced[rank].extend(group[rank * micro_batch_size : (rank + 1) * micro_batch_size])
+    return balanced
 
 
 def build_microbatch_schedule(

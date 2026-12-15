@@ -155,6 +155,7 @@ def _ctx(teacher_guidance_scale=3.0, critic_scale=1.0):
             dmd2_score_sigma_range=[0.02, 0.98],
             dmd2_critic_loss_space="velocity",
             dmd2_critic_scoring="reuse-critic-step",
+            dmd2_critic_draw_seed="microbatch",
             dmd2_pdmd=False,
             diffusion_resolution_bucket_list=(),
             diffusion_num_frames_bucket_list=(),
@@ -277,6 +278,48 @@ def test_last_step_draws_from_the_scoring_range():
     # The same draw without the range leaves it, so the restriction is exercised.
     unrestricted = sft_batch(ctx, _sft_pairs(ctx, pairs), microbatch_id=0, optim_step_idx=last_step)
     assert not set(unrestricted.extras["sigmas"]["visual"].tolist()) <= set(grid[20:981].tolist())
+
+
+@pytest.mark.parametrize("optim_step_idx", [0, CRITIC_STEPS - 1])
+def test_a_sample_seeded_critic_draw_follows_the_sample(optim_step_idx):
+    """--dmd2-critic-draw-seed sample: a pair draws the same grid point and noise alone, on another rank and at another
+    micro-batch position, as --train-balance-microbatches-by-length may place it."""
+    ctx = _two_stream_ctx(["visual", "audio"])
+    ctx.args.dmd2_critic_draw_seed = "sample"
+    pairs = _pairs(3, with_neg=False)
+    for n, pair in enumerate(pairs):
+        pair["x0"]["audio"] = torch.randn(AUDIO_SHAPE, generator=torch.Generator().manual_seed(50 + n))
+
+    together = dmd2.prepare_critic_batch(ctx, pairs, microbatch_id=0, optim_step_idx=optim_step_idx).actor
+    for position, pair in enumerate(pairs):
+        alone = dmd2.prepare_critic_batch(
+            dataclasses.replace(ctx, dp_rank=3), [pair], microbatch_id=7, optim_step_idx=optim_step_idx
+        ).actor
+        for draws in (
+            lambda batch: batch.latents,
+            lambda batch: batch.timesteps,
+            lambda batch: batch.extras["target"],
+        ):
+            for stream_name in ("visual", "audio"):
+                assert torch.equal(draws(alone)[stream_name][0], draws(together)[stream_name][position])
+
+    # sft_batch's corruption, one grid index shared by the streams, and the scoring range on the last step
+    sigmas = together.extras["sigmas"]
+    for stream_name in ("visual", "audio"):
+        x0 = torch.stack([pair["x0"][stream_name] for pair in pairs])
+        noise = together.extras["target"][stream_name] + x0
+        sigma = sigmas[stream_name].view(-1, *([1] * (x0.ndim - 1)))
+        torch.testing.assert_close(together.latents[stream_name], (1 - sigma) * x0 + sigma * noise)
+    torch.testing.assert_close(_unshifted(sigmas["visual"], FLOW_SHIFT), _unshifted(sigmas["audio"], AUDIO_FLOW_SHIFT))
+    if optim_step_idx == CRITIC_STEPS - 1:
+        grid = FlowNoiseSchedule.shifted(FLOW_SHIFT, 1000).sigmas
+        assert set(sigmas["visual"].tolist()) <= set(grid[20:981].tolist())
+    # neighbouring samples and other rollouts draw anew
+    assert not torch.equal(together.extras["target"]["visual"][0], together.extras["target"]["visual"][1])
+    other_rollout = dmd2.prepare_critic_batch(
+        dataclasses.replace(ctx, rollout_id=ctx.rollout_id + 1), pairs, microbatch_id=0, optim_step_idx=optim_step_idx
+    ).actor
+    assert not torch.equal(other_rollout.extras["target"]["visual"], together.extras["target"]["visual"])
 
 
 def test_score_sigma_range_bounds_the_unshifted_sigma():
