@@ -43,6 +43,7 @@ def load_encoder(args: Namespace, device: torch.device) -> dict:
 
 
 sglang_encoder_pools = common.sglang_encoder_pools
+sglang_stage_specs = common.sglang_stage_specs
 
 
 def sglang_encoder_server_args(args: Namespace) -> dict:

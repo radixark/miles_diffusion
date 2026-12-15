@@ -14,7 +14,8 @@ Each family module provides:
 - ``validate_args(args)``: family-specific encode constraints.
 
 A family that ``--sft-encoder-backend sglang`` can serve also provides:
-- ``sglang_encoder_pools()``: each encoder pool's sglang stage contract by role;
+- ``sglang_encoder_pools()``: each encoder pool's sglang stage by role;
+- ``sglang_stage_specs()``: the stage contracts of the family's sglang pipeline, which hold those stages;
 - ``sglang_encoder_server_args(args)``: the server args every process of the deployment starts with.
 """
 

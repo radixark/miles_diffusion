@@ -109,7 +109,7 @@ class RolloutManager:
         self.encode_pool = SftEncodePool(args, pg) if args.loss_type == "sft_loss" else None
         self.sglang_encoder_pool = None
         if args.loss_type == "sft_loss" and args.sft_encoder_backend == "sglang":
-            from miles.backends.sglang_diffusion_utils.sglang_encoder_pool import SglangEncoderPool
+            from miles.ray.sglang_encoder_pool import SglangEncoderPool
 
             self.sglang_encoder_pool = SglangEncoderPool(args, pg)
         logger.info("RolloutManager: creating lock...")

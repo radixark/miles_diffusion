@@ -2158,6 +2158,11 @@ def validate_sft_encoder_backend_args(args, encoder_module) -> None:
         )
     if args.sft_offload_encoder:
         raise ValueError("--sft-offload-encoder moves the local encoders; drop it with --sft-encoder-backend sglang")
+    if args.colocate:
+        raise ValueError(
+            "--sft-encoder-backend sglang keeps the encoders resident on their GPUs; give them their own with "
+            "--rollout-num-gpus instead of --colocate"
+        )
 
 
 def validate_output_store_args(args) -> None:
@@ -2910,6 +2915,11 @@ def miles_validate_args(args):
             encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
             encoder_module.validate_args(args)
             validate_sft_encoder_backend_args(args, encoder_module)
+        elif args.sft_encoder_backend != "local":
+            raise ValueError(
+                "--sft-encoder-backend sglang serves miles.rollout.sft_rollout.generate_rollout; an external "
+                "--rollout-function-path brings its own encoders"
+            )
         if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
             raise ValueError("--loss-type sft_loss requires a visual --fsdp-flow-shift for the training sigma grid")
         if not set(args.fsdp_supervised_streams) <= {"visual", "audio"}:

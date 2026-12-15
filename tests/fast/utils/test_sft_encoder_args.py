@@ -140,6 +140,7 @@ def _backend_args(**overrides) -> Namespace:
         sft_encoder_pool_gpus=parse_sft_encoder_pool_gpus("text=1,target=3"),
         rollout_num_gpus=4,
         sft_offload_encoder=False,
+        colocate=False,
         diffusion_model_family="h3",
         diffusion_task="t2va",
     )
@@ -160,9 +161,17 @@ def test_sglang_encoder_backend_accepts_pools_that_fill_the_rollout_gpus() -> No
         ({"sft_encoder_pool_gpus": {"text": 0, "target": 4}}, _PooledEncoder, "at least one GPU for each"),
         ({"rollout_num_gpus": 8}, _PooledEncoder, "rollout-num-gpus GPUs, which is 8"),
         ({"sft_offload_encoder": True}, _PooledEncoder, "sft-offload-encoder"),
+        ({"colocate": True}, _PooledEncoder, "instead of --colocate"),
         ({"sft_encoder_backend": "local"}, _PooledEncoder, "pass --sft-encoder-backend sglang"),
     ],
 )
 def test_sglang_encoder_backend_rejects_unservable_pool_layouts(overrides, encoder_module, message) -> None:
     with pytest.raises(ValueError, match=message):
         validate_sft_encoder_backend_args(_backend_args(**overrides), encoder_module)
+
+
+def test_sglang_encoder_backend_is_rejected_for_an_external_producer(args: Namespace) -> None:
+    # The fixture's rollout function is external: no pools would be launched for it to use.
+    args.sft_encoder_backend = "sglang"
+    with pytest.raises(ValueError, match="brings its own encoders"):
+        miles_validate_args(args)
