@@ -125,4 +125,5 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
     pair = t2va.assemble_train_pair(sample, encoder_outputs)
     assert pair["latent"].keys() == {"visual", "audio"}
     assert pair["latent"]["audio"].shape[0] == pair["cond_kwargs"]["h3_packed_layout"]["audio_pos"].shape[0] == 18
+    assert pair["cond_kwargs"]["h3_packed_layout"]["text_pos"].shape[0] == 3
     assert pair["cond_kwargs"]["h3_target_has_soundtrack"] is True

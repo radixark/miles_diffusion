@@ -357,6 +357,7 @@ def test_ref2va_pair_has_two_targets_and_cache_can_load_weights_only(monkeypatch
     assert pair["cond_kwargs"]["h3_reference_audio_timestep"] == 0.75
     assert pack.call_args.kwargs["keyframe_frame_indices"] == [0]
     assert pack.call_args.kwargs["frame_count"] == 107
+    assert pack.call_args.kwargs["text_len"] == 2
     assert pair["prompt"] == prompt
     buffer = io.BytesIO()
     torch.save(pair, buffer)
