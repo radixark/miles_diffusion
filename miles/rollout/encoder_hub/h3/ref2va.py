@@ -221,7 +221,7 @@ def _augment_references(references: dict, *, latent_t: int, seed: int) -> tuple[
             seed=seed,
             noise_aug=MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
         )
-    return reference_visual_rows.cpu(), reference_audio_rows.cpu()
+    return reference_visual_rows, reference_audio_rows
 
 
 # ---------------------------------------------------------------------------
@@ -345,8 +345,8 @@ def assemble_train_pair(sample: Sample, encoder_outputs: EncoderOutputs) -> dict
         text_hidden_states,
         packed_layout,
         token_tags,
-        h3_reference_visual=reference_visual_rows,
-        h3_reference_audio=reference_audio_rows,
+        h3_reference_visual=reference_visual_rows.cpu(),
+        h3_reference_audio=reference_audio_rows.cpu(),
         h3_reference_visual_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
         h3_reference_audio_timestep=MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
         h3_target_has_soundtrack=encoder_outputs["target_has_soundtrack"],
