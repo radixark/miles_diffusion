@@ -65,7 +65,19 @@ class SglangEncoderPool:
         # not on a trainer's: it sits with the first stage worker
         self._coordinator = actor_on_bundle(0, COORDINATOR_GPU)
 
-        self.endpoint = ray.get(self._coordinator.reserve_endpoint.remote(start_port=FIRST_PORT))
+        try:
+            self.endpoint = self._launch(args.sft_encoder_pool_stages, roles, model_server_args)
+        except BaseException:
+            # a worker still loading its encoders would hold its GPU, and keep whoever waits on this constructor
+            # waiting, long after the first failure
+            for actor in (self._coordinator, *self._workers):
+                ray.kill(actor)
+            raise
+        logger.info("SFT encoder pools %s behind %s", args.sft_encoder_pool_gpus, self.endpoint)
+
+    def _launch(self, pool_stages: dict[str, dict], roles: list[str], model_server_args: dict) -> str:
+        """Start every stage worker, then the coordinator; returns the coordinator's endpoint."""
+        coordinator_endpoint = ray.get(self._coordinator.reserve_endpoint.remote(start_port=FIRST_PORT))
         worker_endpoints = ray.get(
             [
                 worker.reserve_endpoint.remote(start_port=FIRST_PORT + 10 * NUM_PORTS_PER_PROCESS * (i + 1))
@@ -75,7 +87,7 @@ class SglangEncoderPool:
         endpoints_by_role: dict[str, list[str]] = {}
         for role, endpoint in zip(roles, worker_endpoints, strict=True):
             endpoints_by_role.setdefault(role, []).append(endpoint)
-        deployment = stage_deployment(args.sft_encoder_pool_stages, endpoints_by_role)
+        deployment = stage_deployment(pool_stages, endpoints_by_role)
 
         ray.get(
             [
@@ -100,21 +112,21 @@ class SglangEncoderPool:
         ray.get(
             self._coordinator.launch.remote(
                 deployment,
-                self.endpoint,
+                coordinator_endpoint,
                 {
                     **model_server_args,
-                    "host": _host(self.endpoint),
+                    "host": _host(coordinator_endpoint),
                     # clients on other nodes dial it; sglang's default is loopback
-                    "scheduler_host": _host(self.endpoint),
-                    "scheduler_port": _port(self.endpoint),
-                    "port": _port(self.endpoint) + 1,
+                    "scheduler_host": _host(coordinator_endpoint),
+                    "scheduler_port": _port(coordinator_endpoint),
+                    "port": _port(coordinator_endpoint) + 1,
                     "strict_ports": True,
                     # the warmup request asks for a generated output, which encoder pools do not have
                     "warmup_mode": "off",
                 },
             )
         )
-        logger.info("SFT encoder pools %s behind %s", args.sft_encoder_pool_gpus, self.endpoint)
+        return coordinator_endpoint
 
     def shutdown(self) -> None:
         ray.get([actor.shutdown.remote() for actor in (self._coordinator, *self._workers)])
