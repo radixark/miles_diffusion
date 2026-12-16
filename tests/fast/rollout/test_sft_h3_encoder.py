@@ -137,14 +137,6 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def sglang_h3_sft_stages():
-    # an sglang-miles without them cannot serve the pools; module scope would skip the in-process tests above too
-    pytest.importorskip(
-        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.sft_encoding"
-    )
-
-
 def _probed_clip(audio_sample_rate):
     return {
         "num_frames": 107,
@@ -160,7 +152,7 @@ def _sample():
     return Sample(prompt="a dog barks", target={"visual": "/data/clip.mp4"})
 
 
-def test_t2va_pool_requests_ask_for_audio_only_when_the_clip_has_a_soundtrack(sglang_h3_sft_stages):
+def test_t2va_pool_requests_ask_for_audio_only_when_the_clip_has_a_soundtrack():
     """The target pool decodes whatever "audio" names: asking it of a silent file fails the sample, and not asking
     it of a sounding one would train zero rows as its soundtrack."""
     args = _args()
@@ -195,7 +187,7 @@ def _pool_replies(text_len: int, audio_payload: dict | None) -> dict:
     return {"text": {"extra.minimax_h3_text_embeddings": text}, "target": {"extra.minimax_h3_sft_target": target}}
 
 
-def test_t2va_pool_replies_become_the_outputs_the_pair_is_assembled_from(sglang_h3_sft_stages):
+def test_t2va_pool_replies_become_the_outputs_the_pair_is_assembled_from():
     """The engine's states come without a batch axis and its audio rows untrimmed; a pair packed from them as they
     arrive would take 5120 for the text length and one audio token too many."""
     import torch
@@ -215,6 +207,6 @@ def test_t2va_pool_replies_become_the_outputs_the_pair_is_assembled_from(sglang_
     assert not silent["target_audio_rows"].any() and silent["target_audio_rows"].shape == (2 * 178, 32)
 
 
-def test_t2va_pool_reply_without_the_soundtrack_it_was_asked_for_is_an_error(sglang_h3_sft_stages):
+def test_t2va_pool_reply_without_the_soundtrack_it_was_asked_for_is_an_error():
     with pytest.raises(KeyError, match="target_audio_payload"):
         t2va.encoder_outputs_from_sglang(_sample(), _probed_clip(48000), _pool_replies(7, None))
