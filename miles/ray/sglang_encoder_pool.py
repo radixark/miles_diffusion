@@ -22,6 +22,8 @@ from miles.rollout.encoder_hub import get_encoder
 logger = logging.getLogger(__name__)
 
 STAGE_WORKER_GPU = 0.3
+# beside the stage worker on the first encoder GPU; it loads no weights
+COORDINATOR_GPU = 0.1
 # Mooncake binds its own ports at random in 15000-17000
 FIRST_PORT = 17001
 
@@ -44,21 +46,24 @@ class SglangEncoderPool:
         pg, bundle_indices, gpu_ids = placement_group
 
         actor_class = ray.remote(SglangStageDeploymentProcess)
+        # each actor pins its sglang process to its bundle's GPU itself
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
-        roles = [role for role, num_gpus in args.sft_encoder_pool_gpus.items() for _ in range(num_gpus)]
-        self._workers = [
-            actor_class.options(
-                num_cpus=STAGE_WORKER_GPU,
-                num_gpus=STAGE_WORKER_GPU,
+
+        def actor_on_bundle(i: int, gpu_fraction: float):
+            return actor_class.options(
+                num_cpus=gpu_fraction,
+                num_gpus=gpu_fraction,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg, placement_group_bundle_index=bundle_indices[i]
                 ),
                 runtime_env={"env_vars": env_vars},
             ).remote(gpu_id=int(gpu_ids[i]))
-            for i in range(len(roles))
-        ]
-        # sglang refuses to start where Ray has hidden every GPU, which it does to an actor that asks for none
-        self._coordinator = actor_class.options(num_cpus=1, num_gpus=0, runtime_env={"env_vars": env_vars}).remote()
+
+        roles = [role for role, num_gpus in args.sft_encoder_pool_gpus.items() for _ in range(num_gpus)]
+        self._workers = [actor_on_bundle(i, STAGE_WORKER_GPU) for i in range(len(roles))]
+        # sglang starts only where it sees a GPU, and whatever the coordinator puts on one belongs on an encoder GPU,
+        # not on a trainer's: it sits with the first stage worker
+        self._coordinator = actor_on_bundle(0, COORDINATOR_GPU)
 
         self.endpoint = ray.get(self._coordinator.reserve_endpoint.remote(start_port=FIRST_PORT))
         worker_endpoints = ray.get(

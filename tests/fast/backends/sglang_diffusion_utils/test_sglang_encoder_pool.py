@@ -2,7 +2,7 @@
 
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
+register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
 import json
 import os
@@ -56,19 +56,21 @@ class Call:
 
 
 class Actor:
-    def __init__(self, port):
+    def __init__(self, port, bundle_index, gpu_id):
         self.reserve_endpoint = Call(f"tcp://10.0.0.1:{port}")
         self.launch = Call(None)
+        self.seat = (bundle_index, gpu_id)
 
 
 class ActorClass:
     ports = iter(range(17001, 18000, 30))
 
-    def options(self, **options):
+    def options(self, scheduling_strategy, **options):
+        self.bundle_index = scheduling_strategy.placement_group_bundle_index
         return self
 
-    def remote(self, **kwargs):
-        return Actor(next(self.ports))
+    def remote(self, gpu_id):
+        return Actor(next(self.ports), self.bundle_index, gpu_id)
 
 
 ray.remote = lambda cls: ActorClass()
@@ -86,8 +88,8 @@ args = Namespace(
         "target": {"stage": "target_stage", "outputs": ["extra.target"]},
     },
 )
-pool = SglangEncoderPool(args, ("placement-group", [0, 1, 2], [0, 1, 2]))
-print(pool.endpoint)
+pool = SglangEncoderPool(args, ("placement-group", [4, 5, 6], [1, 2, 3]))
+print(pool.endpoint, pool._coordinator.seat, [worker.seat for worker in pool._workers])
 """
 
 
@@ -101,5 +103,6 @@ def test_the_pools_are_planned_where_no_gpu_is_visible():
         text=True,
     )
     assert result.returncode == 0, result.stderr[-2000:]
-    # two target workers and one text worker took the first three fake actors; the coordinator is the fourth
-    assert result.stdout.strip().splitlines()[-1] == "tcp://10.0.0.1:17091"
+    # one text and two target workers took the first three fake actors, each on its own bundle and that bundle's
+    # GPU; the coordinator is the fourth and shares the first worker's
+    assert result.stdout.strip().splitlines()[-1] == "tcp://10.0.0.1:17091 (4, 1) [(4, 1), (5, 2), (6, 3)]"
