@@ -129,4 +129,10 @@ class SglangEncoderPool:
         return coordinator_endpoint
 
     def shutdown(self) -> None:
-        ray.get([actor.shutdown.remote() for actor in (self._coordinator, *self._workers)])
+        stopping = [actor.shutdown.remote() for actor in (self._coordinator, *self._workers)]
+        for stopped in stopping:
+            try:
+                ray.get(stopped)
+            except ray.exceptions.RayActorError:
+                # an actor that died took its sglang process with it; the others still have theirs to stop
+                pass
