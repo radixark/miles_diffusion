@@ -146,15 +146,13 @@ def _write_train_pair(pair: dict, sample: Sample, cache_dir: str | Path) -> None
     os.replace(tmp_path, out_path)
 
 
-async def encode_through_sglang_pools(args, endpoint: str, samples: list[Sample], cache_dir: Path) -> None:
-    """Each sample's train pair, from the sglang encoder pools behind ``endpoint``, into ``cache_dir``."""
-    from sglang.multimodal_gen.runtime.disaggregation.deployment.client import EncodingClient
-
+async def encode_through_sglang_pools(args, client, samples: list[Sample], cache_dir: Path) -> None:
+    """Each sample's train pair, from the sglang encoder pools ``client`` reaches, into ``cache_dir``."""
     from miles.rollout.encoder_hub import get_encoder
 
     encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
 
-    async def encode(client, sample: Sample) -> None:
+    async def encode(sample: Sample) -> None:
         # the probe and the write block; off the loop, the other samples' requests keep moving
         media_clip = await asyncio.to_thread(
             probe_media_clip,
@@ -174,22 +172,43 @@ async def encode_through_sglang_pools(args, endpoint: str, samples: list[Sample]
         pair = encoder_module.assemble_train_pair(sample, encoder_outputs)
         await asyncio.to_thread(_write_train_pair, pair, sample, cache_dir)
 
-    # pairs are cached on the CPU; hostname is where the stage workers push their tensors
-    async with EncodingClient(endpoint, device="cpu", hostname=get_current_node_ip()) as client:
-        await asyncio.gather(*(encode(client, sample) for sample in samples))
+    tasks = [asyncio.create_task(encode(sample)) for sample in samples]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # one sample failing fails the rollout: the others stop here and give back what the pools hold for them
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
-@ray.remote
-class SglangEncodeClientActor:
-    """Runs ``encode_through_sglang_pools`` beside the pools: ``EncodingClient`` receives into pinned memory, which
-    needs a visible GPU, and the rollout manager has none."""
+class SglangEncodeClient:
+    """Encodes through the pools from an actor of its own beside them: ``EncodingClient`` receives into pinned memory,
+    which needs a visible GPU, and the rollout manager has none.
+
+    One ``EncodingClient`` serves every rollout: a stage worker keeps memory for each client it has pushed to.
+    """
 
     def __init__(self, args, endpoint: str):
         self.args = args
         self.endpoint = endpoint
+        self._client = None
 
-    def encode(self, samples: list[Sample], cache_dir: str) -> None:
-        asyncio.run(encode_through_sglang_pools(self.args, self.endpoint, samples, Path(cache_dir)))
+    async def encode(self, samples: list[Sample], cache_dir: str) -> None:
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.client import EncodingClient
+
+        if self._client is None:
+            # pairs are cached on the CPU; hostname is where the stage workers push their tensors
+            self._client = EncodingClient(self.endpoint, device="cpu", hostname=get_current_node_ip())
+        try:
+            await encode_through_sglang_pools(self.args, self._client, samples, Path(cache_dir))
+        except BaseException:
+            # a transfer that failed can cost a client one of its receive slots for good: the next rollout gets a
+            # new one. EncodingClient closes only as a context manager.
+            client, self._client = self._client, None
+            await client.__aexit__(None, None, None)
+            raise
 
 
 @ray.remote
@@ -273,13 +292,17 @@ class SftEncodePool(metaclass=SingletonMeta):
         if self._sglang_endpoint is not None:
             if self._sglang_client is None:
                 pg, bundle_indices, _ = self._placement_group
-                self._sglang_client = SglangEncodeClientActor.options(
-                    num_cpus=SGLANG_CLIENT_GPU_FRACTION,
-                    num_gpus=SGLANG_CLIENT_GPU_FRACTION,
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg, placement_group_bundle_index=bundle_indices[0]
-                    ),
-                ).remote(self._args, self._sglang_endpoint)
+                self._sglang_client = (
+                    ray.remote(SglangEncodeClient)
+                    .options(
+                        num_cpus=SGLANG_CLIENT_GPU_FRACTION,
+                        num_gpus=SGLANG_CLIENT_GPU_FRACTION,
+                        scheduling_strategy=PlacementGroupSchedulingStrategy(
+                            placement_group=pg, placement_group_bundle_index=bundle_indices[0]
+                        ),
+                    )
+                    .remote(self._args, self._sglang_endpoint)
+                )
             ray.get(self._sglang_client.encode.remote(samples, str(cache_dir)))
             return
         actors = self.actors
