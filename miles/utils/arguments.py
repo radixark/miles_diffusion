@@ -2165,6 +2165,19 @@ def validate_sft_encoder_backend_args(args, encoder_module) -> None:
         )
 
 
+def resolve_sft_encoder_pool_stages(encoder_module) -> dict[str, dict]:
+    """Each sglang encoder pool's stage and the outputs it exports, by role.
+
+    Read here in the driver: importing a family's sglang pipeline needs a visible GPU, and the rollout manager,
+    which starts the pools, runs without one.
+    """
+    outputs_by_stage = {spec.name: list(spec.outputs) for spec in encoder_module.sglang_stage_specs()}
+    return {
+        role: {"stage": stage, "outputs": outputs_by_stage[stage]}
+        for role, stage in encoder_module.sglang_encoder_pools().items()
+    }
+
+
 def validate_output_store_args(args) -> None:
     if not args.use_output_store:
         if args.output_store_mooncake_master is not None:
@@ -2915,6 +2928,8 @@ def miles_validate_args(args):
             encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
             encoder_module.validate_args(args)
             validate_sft_encoder_backend_args(args, encoder_module)
+            if args.sft_encoder_backend == "sglang":
+                args.sft_encoder_pool_stages = resolve_sft_encoder_pool_stages(encoder_module)
         elif args.sft_encoder_backend != "local":
             raise ValueError(
                 "--sft-encoder-backend sglang serves miles.rollout.sft_rollout.generate_rollout; an external "

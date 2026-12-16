@@ -221,8 +221,11 @@ class SftEncodeActor:
                 frame_stride=args.sft_frame_stride,
             )
             generator = torch.Generator().manual_seed(sample.seed)
-            encoder_outputs = self.encoder_module.compute_encoder_outputs(encoder, sample, media_clip, generator, args)
-            _write_train_pair(self.encoder_module.assemble_train_pair(sample, encoder_outputs), sample, cache_dir)
+            # unnamed, the outputs on the encoder's device are gone before the offload below empties its cache
+            pair = self.encoder_module.assemble_train_pair(
+                sample, self.encoder_module.compute_encoder_outputs(encoder, sample, media_clip, generator, args)
+            )
+            _write_train_pair(pair, sample, cache_dir)
         if args.sft_offload_encoder:
             self.encoder = _relocate(encoder, torch.device("cpu"))
             torch.cuda.empty_cache()
