@@ -38,8 +38,8 @@ class SglangEncoderPool:
     """Owns the deployment's processes from launch to ``shutdown``; ``endpoint`` is the coordinator's."""
 
     def __init__(self, args, placement_group) -> None:
+        # this runs in the rollout manager, which sees no GPU: nothing here may import a family's sglang pipeline
         encoder_module = get_encoder(args.diffusion_model_family, args.diffusion_task)
-        stage_by_role = encoder_module.sglang_encoder_pools()
         model_server_args = encoder_module.sglang_encoder_server_args(args)
         pg, bundle_indices, gpu_ids = placement_group
 
@@ -70,7 +70,7 @@ class SglangEncoderPool:
         endpoints_by_role: dict[str, list[str]] = {}
         for role, endpoint in zip(roles, worker_endpoints, strict=True):
             endpoints_by_role.setdefault(role, []).append(endpoint)
-        deployment = stage_deployment(stage_by_role, encoder_module.sglang_stage_specs(), endpoints_by_role)
+        deployment = stage_deployment(args.sft_encoder_pool_stages, endpoints_by_role)
 
         ray.get(
             [

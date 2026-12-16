@@ -28,6 +28,7 @@ from miles.utils.arguments import (
     parse_sft_encoder_pool_gpus,
     parse_stream_flow_shifts,
     parse_stream_names,
+    resolve_sft_encoder_pool_stages,
     set_default_diffusion_args,
     validate_sft_encoder_backend_args,
 )
@@ -131,7 +132,15 @@ def test_external_producer_still_requires_the_convert_hook(args: Namespace) -> N
 class _PooledEncoder:
     @staticmethod
     def sglang_encoder_pools() -> dict:
-        return {"text": {}, "target": {}}
+        return {"text": "text_stage", "target": "target_stage"}
+
+    @staticmethod
+    def sglang_stage_specs() -> tuple:
+        return (
+            Namespace(name="text_stage", outputs=("extra.text",)),
+            Namespace(name="unplaced_stage", outputs=("latents",)),
+            Namespace(name="target_stage", outputs=("extra.rows", "extra.grid")),
+        )
 
 
 def _backend_args(**overrides) -> Namespace:
@@ -150,6 +159,13 @@ def _backend_args(**overrides) -> Namespace:
 def test_sglang_encoder_backend_accepts_pools_that_fill_the_rollout_gpus() -> None:
     assert _backend_args().sft_encoder_pool_gpus == {"text": 1, "target": 3}
     validate_sft_encoder_backend_args(_backend_args(), _PooledEncoder)
+
+
+def test_each_pools_stage_and_outputs_are_read_from_the_familys_contracts() -> None:
+    assert resolve_sft_encoder_pool_stages(_PooledEncoder) == {
+        "text": {"stage": "text_stage", "outputs": ["extra.text"]},
+        "target": {"stage": "target_stage", "outputs": ["extra.rows", "extra.grid"]},
+    }
 
 
 @pytest.mark.parametrize(

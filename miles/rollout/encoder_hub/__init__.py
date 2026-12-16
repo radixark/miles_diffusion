@@ -15,8 +15,10 @@ Each family module provides:
 
 A family that ``--sft-encoder-backend sglang`` can serve also provides:
 - ``sglang_encoder_pools()``: each encoder pool's sglang stage by role;
-- ``sglang_stage_specs()``: the stage contracts of the family's sglang pipeline, which hold those stages;
-- ``sglang_encoder_server_args(args)``: the server args every process of the deployment starts with.
+- ``sglang_stage_specs()``: the stage contracts of the family's sglang pipeline, which hold those stages. Argument
+  validation reads both into ``args.sft_encoder_pool_stages``, the one place that imports sglang's pipeline for them;
+- ``sglang_encoder_server_args(args)``: the server args every process of the deployment starts with, from ``args``
+  alone.
 """
 
 

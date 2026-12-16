@@ -20,18 +20,17 @@ PING_TIMEOUT_SECONDS = 5
 NUM_PORTS_PER_PROCESS = 3
 
 
-def stage_deployment(stage_by_role: dict[str, str], stage_specs, endpoints_by_role: dict[str, list[str]]) -> dict:
-    """The deployment file's content: each role runs its stage and exports that stage's outputs.
+def stage_deployment(pool_stages: dict[str, dict], endpoints_by_role: dict[str, list[str]]) -> dict:
+    """The deployment file's content: each role runs its pool's stage and exports that stage's outputs.
 
-    ``stage_specs`` are the pipeline's own contracts; the file names stages and leaves their contracts to sglang.
+    ``pool_stages`` is ``args.sft_encoder_pool_stages``; the file names stages and leaves their contracts to sglang.
     """
-    outputs_by_stage = {spec.name: spec.outputs for spec in stage_specs}
     return {
         "roles": {
-            role: {"stages": [stage_by_role[role]], "endpoints": endpoints}
+            role: {"stages": [pool_stages[role]["stage"]], "endpoints": endpoints}
             for role, endpoints in endpoints_by_role.items()
         },
-        "outputs": [output for role in endpoints_by_role for output in outputs_by_stage[stage_by_role[role]]],
+        "outputs": [output for role in endpoints_by_role for output in pool_stages[role]["outputs"]],
     }
 
 
