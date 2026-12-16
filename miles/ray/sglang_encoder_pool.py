@@ -98,7 +98,7 @@ class SglangEncoderPool:
                         **model_server_args,
                         "stage_role": role,
                         "stage_endpoint": endpoint,
-                        # sglang's default is a random port near 5555, which two workers of a node can both draw
+                        # one of this process's own ports, not one two workers of a node can both be given
                         "scheduler_port": _port(endpoint) + 1,
                         # where EncodingClient pulls this worker's tensors from; sglang's default is loopback
                         "disagg_p2p_hostname": _host(endpoint),
