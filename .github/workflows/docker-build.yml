@@ -36,6 +36,7 @@ concurrency:
 jobs:
   build-and-push:
     runs-on: ["docker-build"]
+    timeout-minutes: 180
     steps:
       # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker
       # Hub login out of a concurrent build.
