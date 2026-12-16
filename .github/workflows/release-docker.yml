@@ -57,6 +57,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
+      # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker
+      # Hub login out of a concurrent build.
+      - name: Use a per-job Docker client config
+        run: echo "DOCKER_CONFIG=${RUNNER_TEMP}/docker-config" >> "$GITHUB_ENV"
+
       # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
       - name: Fix workspace ownership
         run: docker run --rm -v "${{ github.workspace }}:/ws" alpine:3 chown -R "$(id -u):$(id -g)" /ws
