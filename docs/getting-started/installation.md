@@ -35,7 +35,9 @@ docker build -f docker/Dockerfile -t miles-diffusion:$(cat docker/version.txt) .
 
 This builds the cu129 image (amd64). The cu13 image is built and pushed with
 `python docker/build.py --variant cu13 --image-repo <your-repo>` (a multi-arch build must push);
-`docker/build.py` holds each variant's build args.
+`docker/build.py` holds each variant's build args. The default `docker` buildx driver cannot build two
+platforms: select a `docker-container` builder first (`docker buildx create --use`), and on an x86 host
+register QEMU for arm64 (`docker run --privileged --rm tonistiigi/binfmt --install arm64`).
 
 Useful build args:
 
