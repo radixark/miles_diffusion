@@ -16,9 +16,9 @@ run-name: Release Branch Cut ${{ inputs.branch_name }}
 #   * No Megatron-LM; the only source dependency is sglang's sglang-miles branch.
 #   * One CUDA 12.9 x86_64 image. The newest dev-cu129-sglang-main-<YYYYMMDD>
 #     tag is frozen as release-vX.Y.Z-ci, after proving it was pushed by a
-#     successful main build whose Dockerfile and requirements.txt equal the
-#     cut point's (the dated tag is overwritten within its day, and a push
-#     build can be cancelled, so `latest` says nothing about the cut point).
+#     successful main build whose Dockerfile, build.py and requirements.txt
+#     equal the cut point's (the dated tag is overwritten within its day, and a
+#     push build can be cancelled, so `latest` says nothing about the cut point).
 #   * The called suites check out the tested SHA, not the branch name.
 
 on:
