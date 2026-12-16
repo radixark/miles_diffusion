@@ -96,10 +96,10 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
     from miles.utils.types import Sample
 
     native = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3"
-    # 5 frames -> 2 latent frames on a 32x32 canvas; the real packer lays out the rows around them.
+    # A latent grid of 3 x 2 x 4, each side different so a swapped side shows; the real packer lays out its 6 rows.
     monkeypatch.setattr(
         f"{native}.reference_encoding.minimax_h3_encode_reference_video_rows",
-        lambda vae, frames, arch: (torch.zeros(2, 96), 2, 2, 2),
+        lambda vae, frames, arch: (torch.zeros(6, 96), 3, 2, 4),
     )
     monkeypatch.setattr(f"{native}.presentation.minimax_h3_text_only_ids", lambda tokenizer, prompt: torch.arange(3))
     monkeypatch.setattr(common, "encode_target_audio", lambda encoder, sample, media_clip: torch.ones(18, 32))
@@ -124,6 +124,9 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
     assert encoder_outputs.keys() == t2va.EncoderOutputs.__required_keys__
     pair = t2va.assemble_train_pair(sample, encoder_outputs)
     assert pair["latent"].keys() == {"visual", "audio"}
-    assert pair["latent"]["audio"].shape[0] == pair["cond_kwargs"]["h3_packed_layout"]["audio_pos"].shape[0] == 18
-    assert pair["cond_kwargs"]["h3_packed_layout"]["text_pos"].shape[0] == 3
+    layout = pair["cond_kwargs"]["h3_packed_layout"]
+    assert pair["latent"]["visual"].shape[0] == layout["img_pos"].shape[0] == 6
+    assert layout["stream_layout"]["target_shape"] == (3, 1, 2)
+    assert pair["latent"]["audio"].shape[0] == layout["audio_pos"].shape[0] == 18
+    assert layout["text_pos"].shape[0] == 3
     assert pair["cond_kwargs"]["h3_target_has_soundtrack"] is True
