@@ -146,3 +146,26 @@ def test_a_failed_launch_stops_every_process_of_the_deployment(monkeypatch):
     with pytest.raises(RuntimeError, match="exited while starting"):
         sglang_encoder_pool.SglangEncoderPool(args, ("placement-group", [0, 1, 2], [0, 1, 2]))
     assert len(actors) == 4 and sorted(map(id, killed)) == sorted(map(id, actors))
+
+
+def test_shutdown_stops_the_other_processes_when_one_actor_is_already_dead(monkeypatch):
+    import ray
+
+    from miles.ray import sglang_encoder_pool
+
+    stopped = []
+
+    def actor(name):
+        return Namespace(shutdown=Namespace(remote=lambda: name))
+
+    def get(name):
+        if name == "dead":
+            raise ray.exceptions.RayActorError()
+        stopped.append(name)
+
+    monkeypatch.setattr(sglang_encoder_pool, "ray", Namespace(get=get, exceptions=ray.exceptions))
+    pool = object.__new__(sglang_encoder_pool.SglangEncoderPool)
+    pool._coordinator, pool._workers = actor("coordinator"), [actor("dead"), actor("target")]
+
+    pool.shutdown()
+    assert stopped == ["coordinator", "target"]
