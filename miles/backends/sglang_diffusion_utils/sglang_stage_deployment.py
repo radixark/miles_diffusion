@@ -10,6 +10,8 @@ import os
 import tempfile
 import time
 
+import psutil
+
 from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import kill_process_tree
 from miles.ray.ray_actor import RayActor
 
@@ -56,6 +58,19 @@ def _ping(endpoint: str) -> None:
         context.destroy(linger=0)
 
 
+def _tree_listens_on(pid: int, port: int) -> bool:
+    """Whether the process ``pid`` or one of its descendants holds the listening socket on ``port``."""
+    root = psutil.Process(pid)
+    for process in (root, *root.children(recursive=True)):
+        try:
+            connections = process.net_connections(kind="tcp")
+        except psutil.NoSuchProcess:
+            continue
+        if any(conn.status == psutil.CONN_LISTEN and conn.laddr.port == port for conn in connections):
+            return True
+    return False
+
+
 class SglangStageDeploymentProcess(RayActor):
     """One sglang process of the deployment on this actor's node: a stage worker on its GPU, or the coordinator."""
 
@@ -70,7 +85,7 @@ class SglangStageDeploymentProcess(RayActor):
         return f"tcp://{ip}:{port}"
 
     def launch(self, deployment: dict, endpoint: str, server_args_kwargs: dict) -> None:
-        """Start the process and return once it answers a ping at ``endpoint``."""
+        """Start the process and return once it, and not some other process, answers a ping at ``endpoint``."""
         with tempfile.NamedTemporaryFile("w", prefix="sft_encoder_pools_", suffix=".json", delete=False) as file:
             json.dump(deployment, file)
         self.deployment_path = file.name
@@ -89,16 +104,32 @@ class SglangStageDeploymentProcess(RayActor):
             ),
         )
         self.process.start()
+        try:
+            self._wait_until_serving(endpoint)
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def _wait_until_serving(self, endpoint: str) -> None:
+        port = int(endpoint.rsplit(":", 1)[1])
         start = time.monotonic()
         while True:
             try:
                 _ping(endpoint)
-                return
             except (TimeoutError, RuntimeError):
                 if not self.process.is_alive():
                     raise RuntimeError(f"the sglang process serving {endpoint} exited while starting") from None
                 logger.info("waiting for sglang at %s, %.0f s so far", endpoint, time.monotonic() - start)
                 time.sleep(2)
+                continue
+            # the port was free when reserved and is bound only once the encoders have loaded; whoever took it
+            # in between would answer here and receive this job's clips
+            if not _tree_listens_on(self.process.pid, port):
+                raise RuntimeError(
+                    f"{endpoint} is answered by a process this actor did not start: its port was taken after "
+                    "it was reserved"
+                )
+            return
 
     def shutdown(self) -> None:
         if self.process is not None:
