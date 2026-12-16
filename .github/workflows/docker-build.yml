@@ -57,6 +57,7 @@ jobs:
 
       - name: Build and push
         env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
           IMAGE_REPO: ${{ inputs.image_repo || 'radixark/miles_diffusion' }}
           IMAGE_TAG: ${{ inputs.tag }}
           UPDATE_LATEST: ${{ github.event_name == 'push' || inputs.update_latest }}

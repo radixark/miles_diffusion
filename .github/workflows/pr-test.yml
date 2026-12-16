@@ -260,6 +260,8 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push
+        env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
         run: python3 docker/build.py --variant cu129 --tag "pr-${{ github.event.pull_request.number }}"
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.

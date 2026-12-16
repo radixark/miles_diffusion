@@ -99,6 +99,7 @@ jobs:
       - name: Build and push v${{ steps.resolve.outputs.version }}
         shell: bash
         env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.resolve.outputs.version }}
           SGLANG_IMAGE_TAG: ${{ steps.lock.outputs.sglang_image_tag }}
           SGLANG_IMAGE_DIGEST: ${{ steps.lock.outputs.sglang_image_digest }}
