@@ -60,7 +60,8 @@ def _sha256(payload: dict) -> bytes:
 
 
 def sft_sample_key(args, sample: Sample) -> tuple[str, int]:
-    """Cache identity includes the prompt, ordered conditions, target, all media files, and the args encoders read.
+    """Cache identity includes the prompt, ordered conditions, target, all media files, the args encoders read, and
+    which encoders they are when not the local ones.
 
     The latent seed depends only on the sample and --seed, so an encoder change (and its version bump) keeps every
     sample's draws and runs before and after it stay comparable.
@@ -74,6 +75,10 @@ def sft_sample_key(args, sample: Sample) -> tuple[str, int]:
         "sample": identity,
         "files": [media_fingerprint(path) for path in sorted(paths)],
     }
+    if args.sft_encoder_backend != "local":
+        # the same pair by intent, from other implementations of the encoders: kept apart from the local encoders'
+        # entries, which keep their names, so a run never trains on a mix of the two
+        payload["encoder_backend"] = args.sft_encoder_backend
     seed = int.from_bytes(_sha256({"seed": int(args.seed), "sample": identity})[8:16], "big") % 2**63
     return _sha256(payload).hex() + ".pt", seed
 
