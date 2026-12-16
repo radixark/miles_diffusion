@@ -37,7 +37,11 @@ def stage_deployment(pool_stages: dict[str, dict], endpoints_by_role: dict[str, 
 def _launch_stage_deployment_process(server_args_kwargs: dict) -> None:
     from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
 
+    # sglang's GPU workers die with this process; this ties it in turn to the actor, so the encoders leave the GPU
+    # even when the actor is killed without reaching shutdown
+    kill_itself_when_parent_died()
     dispatch_launch(ServerArgs.from_kwargs(**server_args_kwargs))
 
 
