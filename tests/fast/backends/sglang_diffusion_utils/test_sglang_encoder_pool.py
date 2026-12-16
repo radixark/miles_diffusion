@@ -12,12 +12,6 @@ from argparse import Namespace
 
 import pytest
 
-# sglang-miles without stage deployments or the H3 SFT stages cannot serve the pools at all
-pytest.importorskip("sglang.multimodal_gen.runtime.disaggregation.deployment")
-pytest.importorskip(
-    "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.sft_encoding"
-)
-
 from miles.backends.sglang_diffusion_utils.sglang_stage_deployment import stage_deployment
 from miles.rollout.encoder_hub.h3 import t2va
 from miles.utils.arguments import resolve_sft_encoder_pool_stages
