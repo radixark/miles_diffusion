@@ -7,6 +7,8 @@
     --fsdp-flow-shift        "5" is the visual shift, "visual=12,audio=3" keys each stream; visual required, > 0
     --fsdp-supervised-streams comma-separated, visual required, only visual / audio known
     --diffusion-task         must be one of the config's tasks
+    --sft-encoder-backend    sglang needs a family with encoder pools and --sft-encoder-pool-gpus naming every pool,
+                             adding up to --rollout-num-gpus
 """
 
 import shlex
@@ -23,9 +25,12 @@ from miles.backends.fsdp_utils.arguments import load_fsdp_args
 from miles.utils.arguments import (
     get_miles_extra_args_provider,
     miles_validate_args,
+    parse_sft_encoder_pool_gpus,
     parse_stream_flow_shifts,
     parse_stream_names,
+    resolve_sft_encoder_pool_stages,
     set_default_diffusion_args,
+    validate_sft_encoder_backend_args,
 )
 
 
@@ -121,4 +126,68 @@ def test_sft_loss_rejects_a_prepare_path(args: Namespace) -> None:
 def test_external_producer_still_requires_the_convert_hook(args: Namespace) -> None:
     args.custom_convert_samples_to_train_data_path = None
     with pytest.raises(ValueError, match="custom-convert-samples-to-train-data-path"):
+        miles_validate_args(args)
+
+
+class _PooledEncoder:
+    @staticmethod
+    def sglang_encoder_pools() -> dict:
+        return {"text": "text_stage", "target": "target_stage"}
+
+    @staticmethod
+    def sglang_stage_specs() -> tuple:
+        return (
+            Namespace(name="text_stage", outputs=("extra.text",)),
+            Namespace(name="unplaced_stage", outputs=("latents",)),
+            Namespace(name="target_stage", outputs=("extra.rows", "extra.grid")),
+        )
+
+
+def _backend_args(**overrides) -> Namespace:
+    base = dict(
+        sft_encoder_backend="sglang",
+        sft_encoder_pool_gpus=parse_sft_encoder_pool_gpus("text=1,target=3"),
+        rollout_num_gpus=4,
+        sft_offload_encoder=False,
+        colocate=False,
+        diffusion_model_family="h3",
+        diffusion_task="t2va",
+    )
+    return Namespace(**(base | overrides))
+
+
+def test_sglang_encoder_backend_accepts_pools_that_fill_the_rollout_gpus() -> None:
+    assert _backend_args().sft_encoder_pool_gpus == {"text": 1, "target": 3}
+    validate_sft_encoder_backend_args(_backend_args(), _PooledEncoder)
+
+
+def test_each_pools_stage_and_outputs_are_read_from_the_familys_contracts() -> None:
+    assert resolve_sft_encoder_pool_stages(_PooledEncoder) == {
+        "text": {"stage": "text_stage", "outputs": ["extra.text"]},
+        "target": {"stage": "target_stage", "outputs": ["extra.rows", "extra.grid"]},
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides,encoder_module,message",
+    [
+        ({}, object, "has no encoder pools"),
+        ({"sft_encoder_pool_gpus": None}, _PooledEncoder, "at least one GPU for each"),
+        ({"sft_encoder_pool_gpus": {"text": 4}}, _PooledEncoder, "at least one GPU for each"),
+        ({"sft_encoder_pool_gpus": {"text": 0, "target": 4}}, _PooledEncoder, "at least one GPU for each"),
+        ({"rollout_num_gpus": 8}, _PooledEncoder, "rollout-num-gpus GPUs, which is 8"),
+        ({"sft_offload_encoder": True}, _PooledEncoder, "sft-offload-encoder"),
+        ({"colocate": True}, _PooledEncoder, "instead of --colocate"),
+        ({"sft_encoder_backend": "local"}, _PooledEncoder, "pass --sft-encoder-backend sglang"),
+    ],
+)
+def test_sglang_encoder_backend_rejects_unservable_pool_layouts(overrides, encoder_module, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_sft_encoder_backend_args(_backend_args(**overrides), encoder_module)
+
+
+def test_sglang_encoder_backend_is_rejected_for_an_external_producer(args: Namespace) -> None:
+    # The fixture's rollout function is external: no pools would be launched for it to use.
+    args.sft_encoder_backend = "sglang"
+    with pytest.raises(ValueError, match="brings its own encoders"):
         miles_validate_args(args)
