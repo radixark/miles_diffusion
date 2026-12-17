@@ -254,6 +254,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--sglang-ulysses-degree 1 "
         "--sglang-ring-degree 1 "
         "--sglang-dit-precision bf16 "
+        # Every request here draws its own prompt (--n-samples-per-prompt 1), so the cross-request
+        # conditioning cache never hits and only accumulates: it snapshots each entry into pinned host
+        # memory, which torch's host allocator keeps for good, and a new block size per unseen shape.
+        "--sglang-disable-conditioning-cache "
         "--update-weight-buffer-size 4294967296 "
     )
 
