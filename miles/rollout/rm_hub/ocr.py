@@ -14,25 +14,23 @@ from .core import AsyncRewardActorPool, record_reward_queue_depth
 logger = logging.getLogger(__name__)
 
 
-def _init_paddleocr(use_gpu: bool):
+def _init_paddleocr():
     # actor-only dependency: the manager imports this module just to dispatch
     from paddleocr import PaddleOCR
 
+    # The images install the CPU build of paddle (requirements.txt).
     return PaddleOCR(
         use_angle_cls=False,
         lang="en",
-        use_gpu=use_gpu,
+        use_gpu=False,
         show_log=False,
     )
 
 
 class OcrScorer:
-    def __init__(self, use_gpu: bool = False):
-        """
-        OCR reward calculator
-        :param use_gpu: Whether to use GPU acceleration for PaddleOCR
-        """
-        self.ocr = _init_paddleocr(use_gpu)
+    def __init__(self):
+        """OCR reward calculator"""
+        self.ocr = _init_paddleocr()
 
     @torch.no_grad()
     def __call__(self, images: list[Image.Image] | list[np.ndarray], prompts: list[str]) -> list[float]:
@@ -86,8 +84,8 @@ class OcrScorer:
 class OcrRewardActor:
     required_media = frozenset({"visual"})
 
-    def __init__(self, use_gpu: bool = False):
-        self.scorer = OcrScorer(use_gpu=use_gpu)
+    def __init__(self):
+        self.scorer = OcrScorer()
 
     def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[float]:
         assert len(outputs) == 1, f"OCR scores one image per call, got {len(outputs)}"
@@ -103,7 +101,7 @@ class AsyncOcrPool(AsyncRewardActorPool, metaclass=SingletonMeta):
         super().__init__(
             args=args,
             actor_cls=OcrRewardActor,
-            actor_kwargs={"use_gpu": False},
+            actor_kwargs={},
             num_workers=args.ocr_num_workers,
             batch_size=1,
             num_gpus_per_worker=0,

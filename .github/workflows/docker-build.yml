@@ -1,6 +1,7 @@
 name: Docker Build & Push
 
-# Ported from radixark/miles docker-build.yml, reduced to the single cu129 variant.
+# Ported from radixark/miles docker-build.yml. Builds the cu129 variant of docker/build.py; the cu13 variant has its
+# own workflow (docker-build-cu13.yml) so its failures never mark this run, which release-branch-cut.yml reads, failed.
 
 on:
   workflow_dispatch:
@@ -25,6 +26,7 @@ on:
       - main
     paths:
       - 'docker/Dockerfile'
+      - 'docker/build.py'
       - 'requirements.txt'
 
 concurrency:
@@ -33,8 +35,14 @@ concurrency:
 
 jobs:
   build-and-push:
-    runs-on: self-hosted
+    runs-on: ["docker-build"]
+    timeout-minutes: 180
     steps:
+      # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker
+      # Hub login out of a concurrent build.
+      - name: Use a per-job Docker client config
+        run: echo "DOCKER_CONFIG=${RUNNER_TEMP}/docker-config" >> "$GITHUB_ENV"
+
       # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
       - name: Fix workspace ownership
         run: docker run --rm -v "${{ github.workspace }}:/ws" alpine:3 chown -R "$(id -u):$(id -g)" /ws
@@ -50,18 +58,14 @@ jobs:
 
       - name: Build and push
         env:
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
           IMAGE_REPO: ${{ inputs.image_repo || 'radixark/miles_diffusion' }}
           IMAGE_TAG: ${{ inputs.tag }}
           UPDATE_LATEST: ${{ github.event_name == 'push' || inputs.update_latest }}
         run: |
-          [ -z "${IMAGE_TAG}" ] && IMAGE_TAG="dev-cu129-sglang-main-$(date +%Y%m%d)"
-          # --no-cache --pull: the Dockerfile fetches branch tips, so cached layers would pin stale sources.
-          docker build --no-cache --pull -f docker/Dockerfile . -t "${IMAGE_REPO}:${IMAGE_TAG}"
-          docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-          if [ "${UPDATE_LATEST}" = "true" ]; then
-            docker tag "${IMAGE_REPO}:${IMAGE_TAG}" "${IMAGE_REPO}:latest"
-            docker push "${IMAGE_REPO}:latest"
-          fi
+          python3 docker/build.py --variant cu129 --image-repo "${IMAGE_REPO}" \
+            ${IMAGE_TAG:+--tag "${IMAGE_TAG}"} \
+            $([ "${UPDATE_LATEST}" = "true" ] && echo --latest)
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.
       - name: Prune local build leftovers

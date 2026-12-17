@@ -16,9 +16,9 @@ run-name: Release Branch Cut ${{ inputs.branch_name }}
 #   * No Megatron-LM; the only source dependency is sglang's sglang-miles branch.
 #   * One CUDA 12.9 x86_64 image. The newest dev-cu129-sglang-main-<YYYYMMDD>
 #     tag is frozen as release-vX.Y.Z-ci, after proving it was pushed by a
-#     successful main build whose Dockerfile and requirements.txt equal the
-#     cut point's (the dated tag is overwritten within its day, and a push
-#     build can be cancelled, so `latest` says nothing about the cut point).
+#     successful main build whose Dockerfile, build.py and requirements.txt
+#     equal the cut point's (the dated tag is overwritten within its day, and a
+#     push build can be cancelled, so `latest` says nothing about the cut point).
 #   * The called suites check out the tested SHA, not the branch name.
 
 on:
@@ -106,9 +106,9 @@ jobs:
             "$RUNNER_TEMP/docker-build-run.json" "$RUNNER_TEMP/tags.json" > "$RUNNER_TEMP/picked.env"
           cat "$RUNNER_TEMP/picked.env"
           source "$RUNNER_TEMP/picked.env"
-          if ! git diff --quiet "$image_build_sha" "$COMMIT_SHA" -- docker/Dockerfile requirements.txt; then
-            echo "::error::docker/Dockerfile or requirements.txt differ between the image build ($image_build_sha) and the cut point ($COMMIT_SHA); dispatch docker-build.yml on main and re-run"
-            git diff --stat "$image_build_sha" "$COMMIT_SHA" -- docker/Dockerfile requirements.txt
+          if ! git diff --quiet "$image_build_sha" "$COMMIT_SHA" -- docker/Dockerfile docker/build.py requirements.txt; then
+            echo "::error::docker/Dockerfile, docker/build.py or requirements.txt differ between the image build ($image_build_sha) and the cut point ($COMMIT_SHA); dispatch docker-build.yml on main and re-run"
+            git diff --stat "$image_build_sha" "$COMMIT_SHA" -- docker/Dockerfile docker/build.py requirements.txt
             exit 1
           fi
           cat "$RUNNER_TEMP/picked.env" >> "$GITHUB_OUTPUT"

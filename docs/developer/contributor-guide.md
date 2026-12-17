@@ -155,7 +155,7 @@ their `ScriptArgs` dataclass: CI drives them the same way you do.
 The recorded series live in `tests/ci/fixtures/e2e_standards/`. Because these runs use
 `--deterministic-mode`, comparison is **strict, bit for bit** — which is exactly what makes them
 useful, and also why any intentional numeric change requires re-recording the standard via the
-`record-e2e-standards` workflow. A PR that changes the image (`docker/Dockerfile` or `requirements.txt`) records
+`record-e2e-standards` workflow. A PR that changes the image (`docker/Dockerfile`, `docker/build.py` or `requirements.txt`) records
 in its own: pass `ci_image_tag=pr-<number>`.
 
 If your PR legitimately changes numerics, say so in the PR body and re-record. Do not loosen a
@@ -183,10 +183,11 @@ YAML / case-conflict / large-file / private-key checks and `requirements-txt-fix
 
 ## Docker changes
 
-A PR touching `docker/Dockerfile` or `requirements.txt` triggers an image build; every GPU suite
+A PR touching `docker/Dockerfile`, `docker/build.py` or `requirements.txt` triggers an image build; every GPU suite
 then runs inside `radixark/miles_diffusion:pr-<num>` instead of `latest`, and a failed build stops
 the matrix. The fresh build outranks a `ci-image-tag:` directive in the PR body. Fork PRs skip
-the build and run on the `ci-image-tag:` image if their body names one, else on `latest`. The tag is deleted when the PR closes.
+the build and run on the `ci-image-tag:` image if their body names one, else on `latest`. The same PR also builds the
+cu13 image (`pr-<num>-cu13`, amd64 + arm64) as a separate check that no suite waits on. The tags are deleted when the PR closes.
 
 ## PR conventions
 

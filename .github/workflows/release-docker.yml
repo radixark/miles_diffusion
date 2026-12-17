@@ -1,7 +1,7 @@
 name: Release Docker Image
 
-# Ported from radixark/miles (.github/workflows/release-docker.yml) with
-# docker-build.yml's build body; runbook: docs/developer/release.md.
+# Ported from radixark/miles (.github/workflows/release-docker.yml); builds
+# docker/build.py's cu129 variant; runbook: docs/developer/release.md.
 #
 # release-tag.yml dispatches this workflow explicitly after its GITHUB_TOKEN
 # tag push; independently pushed matching tags and manual retries also run it.
@@ -35,7 +35,7 @@ permissions:
 jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles_diffusion'
-    runs-on: self-hosted
+    runs-on: ["docker-build"]
     timeout-minutes: 180
     steps:
       - name: Resolve version and ref
@@ -56,6 +56,11 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker
+      # Hub login out of a concurrent build.
+      - name: Use a per-job Docker client config
+        run: echo "DOCKER_CONFIG=${RUNNER_TEMP}/docker-config" >> "$GITHUB_ENV"
 
       # Container CI jobs leave root-owned files in the shared workspace; reclaim it before checkout cleans.
       - name: Fix workspace ownership
@@ -94,21 +99,19 @@ jobs:
       - name: Build and push v${{ steps.resolve.outputs.version }}
         shell: bash
         env:
-          IMAGE: radixark/miles_diffusion:v${{ steps.resolve.outputs.version }}
+          BUILD_GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.resolve.outputs.version }}
           SGLANG_IMAGE_TAG: ${{ steps.lock.outputs.sglang_image_tag }}
           SGLANG_IMAGE_DIGEST: ${{ steps.lock.outputs.sglang_image_digest }}
           SGLANG_COMMIT: ${{ steps.lock.outputs.sglang_commit }}
           MILES_DIFFUSION_COMMIT: ${{ steps.lock.outputs.miles_diffusion_commit }}
         run: |
-          # --no-cache --pull as in docker-build.yml: cached layers would pin
-          # stale sources; the base image is pinned by digest so --pull cannot
-          # move it.
-          docker build --no-cache --pull -f docker/Dockerfile . \
+          # build.py builds with --no-cache --pull; the base image is pinned by
+          # digest so --pull cannot move it.
+          python3 docker/build.py --variant cu129 --tag "v${VERSION}" \
             --build-arg "SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG}@${SGLANG_IMAGE_DIGEST}" \
             --build-arg "SGLANG_DIFFUSION_COMMIT=${SGLANG_COMMIT}" \
-            --build-arg "MILES_DIFFUSION_COMMIT=${MILES_DIFFUSION_COMMIT}" \
-            -t "${IMAGE}"
-          docker push "${IMAGE}"
+            --build-arg "MILES_DIFFUSION_COMMIT=${MILES_DIFFUSION_COMMIT}"
 
       # Each no-cache build leaves a full new layer set locally; keep the runner disk from filling up.
       - name: Prune local build leftovers
