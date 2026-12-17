@@ -140,6 +140,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--train-backend` | enum | `fsdp` | Only value. |
 | `--fsdp-master-dtype` | enum | `fp32` | `fp32` / `bf16` / `fp16`. Load, shard, and optimizer-state precision. |
 | `--fsdp-reduce-dtype` | enum | `fp32` | `bf16` matches flow_grpo's all-bf16 policy but adds cross-rank add-noise. |
+| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
 | `--diffusion-forward-dtype` | enum | `bf16` | `bf16` / `fp16` / `fp32`. |
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
