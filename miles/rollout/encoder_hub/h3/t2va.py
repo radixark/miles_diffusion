@@ -38,6 +38,11 @@ def validate_args(args: Namespace) -> None:
         raise ValueError(f"H3 canvas dims must be multiples of 32, got {height}x{width}")
 
 
+def _assert_no_conditions(sample: Sample) -> None:
+    if sample.conditions:
+        raise ValueError("H3 t2va SFT takes no reference conditions")
+
+
 def load_encoder(args: Namespace, device: torch.device) -> dict:
     return common.load_encoders(args, device)
 
@@ -49,6 +54,58 @@ sglang_stage_specs = common.sglang_stage_specs
 def sglang_encoder_server_args(args: Namespace) -> dict:
     # every partition ships the same encoders; the engine reads one, and FL2VA is t2va's
     return {"model_path": args.sft_encoder_checkpoint, "model_variant": "fl2va"}
+
+
+def sglang_encoder_requests(sample: Sample, media_clip: dict, args: Namespace) -> dict[str, dict]:
+    """One request per encoder pool; ``media_clip`` is the probed clip, which the target pool decodes itself."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+        MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY,
+    )
+
+    _assert_no_conditions(sample)
+    common.assert_target_audio_is_the_clips_own(sample, media_clip["frame_times_seconds"])
+    target_clip = {
+        "path": sample.target["visual"],
+        "num_frames": media_clip["num_frames"],
+        "width": args.diffusion_width,
+        "height": args.diffusion_height,
+    }
+    audio_request = common.target_audio_request(
+        frame_times_seconds=media_clip["frame_times_seconds"],
+        duration_seconds=media_clip["num_frames"] / common.H3_FPS,
+        audio_sample_rate=media_clip["audio_sample_rate"],
+    )
+    if audio_request is not None:
+        target_clip["audio"] = audio_request
+    return {
+        "text": {"prompt": sample.prompt},
+        "target": {"prompt": sample.prompt, "extra": {MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY: target_clip}},
+    }
+
+
+def encoder_outputs_from_sglang(sample: Sample, media_clip: dict, replies_by_role: dict[str, dict]) -> EncoderOutputs:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+        MINIMAX_H3_SFT_TARGET_EXTRA_KEY,
+        MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY,
+    )
+
+    text = replies_by_role["text"][f"extra.{MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY}"]["positive"]
+    target = replies_by_role["target"][f"extra.{MINIMAX_H3_SFT_TARGET_EXTRA_KEY}"]
+    target_has_soundtrack = media_clip["audio_sample_rate"] is not None
+    return {
+        "target_visual_rows": target["target_visual_rows"],
+        "target_latent_t": target["target_latent_t"],
+        "target_latent_h": target["target_latent_h"],
+        "target_latent_w": target["target_latent_w"],
+        "target_audio_rows": common.target_audio_rows(
+            target["target_audio_payload"] if target_has_soundtrack else None,
+            duration_seconds=media_clip["num_frames"] / common.H3_FPS,
+            path=sample.target["visual"],
+        ),
+        "target_has_soundtrack": target_has_soundtrack,
+        # the engine's states are [text_len, 5120]
+        "text_hidden_states": text["hidden_states"][None],
+    }
 
 
 class EncoderOutputs(common.H3TargetOutputs):
@@ -63,8 +120,7 @@ def compute_encoder_outputs(
         minimax_h3_text_only_ids,
     )
 
-    if sample.conditions:
-        raise ValueError("H3 t2va SFT takes no reference conditions")
+    _assert_no_conditions(sample)
 
     del generator  # the engine encode recipe pins its own VAE sample seed (42)
     device = encoder["device"]
