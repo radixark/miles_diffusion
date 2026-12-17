@@ -336,6 +336,32 @@ def test_loaded_reference_and_teacher_are_independent_and_frozen(
                 torch.testing.assert_close(parameter, frozen_parameters_before_update[role, name])
 
 
+def test_the_attention_output_cache_budget_reaches_the_trainable_models_alone(unsharded_model_loader):
+    """A flag that parsed and never reached the backend would keep nothing without a word; a frozen model has no
+    backward to keep anything for."""
+    parallel, _ = unsharded_model_loader
+    cache_max_nbytes = []
+
+    class CachingBackend(TinyBackend):
+        def enable_gradient_checkpointing(self, model):
+            pass
+
+        def enable_attention_output_cache(self, model, *, max_nbytes):
+            cache_max_nbytes.append(max_nbytes)
+
+    args, backend, config = make_model_loader_args(), CachingBackend(), TinyPipelineConfig()
+    args.use_lora = False
+    args.gradient_checkpointing = True
+    args.gradient_checkpointing_attention_output_cache_gib = 1.5
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="actor", lora_adapter_paths=None, trainable=True
+    )
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="reference", lora_adapter_paths=None
+    )
+    assert cache_max_nbytes == [3 * 2**29] * len(args.update_weight_target_modules)
+
+
 def test_lora_base_forward_restores_adapters_and_actor_gradients(tmp_path, unsharded_model_loader):
     parallel, _ = unsharded_model_loader
     adapter_paths = save_component_lora_adapters(tmp_path)

@@ -1,5 +1,6 @@
 import argparse
 import dataclasses
+import math
 from dataclasses import dataclass
 
 import yaml
@@ -39,6 +40,9 @@ class FSDPArgs:
 
     # Precision
     gradient_checkpointing: bool = False
+    # GiB of attention outputs a training forward keeps from its first pass, so that the recomputation of a
+    # checkpointed block runs no attention kernel: same gradients, memory for time. 0 keeps none.
+    gradient_checkpointing_attention_output_cache_gib: float = 0.0
 
     # FSDP configuration
     fsdp_cpu_offload: bool = (
@@ -130,6 +134,36 @@ def validate_attention_args(args):
         f"torch.use_deterministic_algorithms with no deterministic hook here. Use a "
         f"native (SDPA) backend or one of {sorted(INSTALLED_FLASH_ATTN)}."
     )
+
+
+def validate_attention_output_cache_args(args, train_pipeline_config_cls) -> None:
+    """Fail fast on a --gradient-checkpointing-attention-output-cache-gib that no training forward would use."""
+    cache_gib = args.gradient_checkpointing_attention_output_cache_gib
+    if cache_gib == 0:
+        return
+    flag = "--gradient-checkpointing-attention-output-cache-gib"
+    if not math.isfinite(cache_gib) or cache_gib < 0:
+        raise ValueError(f"{flag} takes a finite number of GiB, 0 or more, got {cache_gib}")
+    if not args.gradient_checkpointing:
+        raise ValueError(f"{flag} keeps attention outputs for gradient checkpointing: add --gradient-checkpointing")
+    # Each forward would hold its cache until the next one ends, for a backward that never runs.
+    if args.debug_skip_optimizer_step:
+        raise ValueError(f"{flag} keeps attention outputs for the backward, which --debug-skip-optimizer-step skips")
+    family, backends = train_pipeline_config_cls.__name__, train_pipeline_config_cls.attention_output_cache_backends
+    if not backends:
+        raise ValueError(f"{family} has no attention output cache (attention_output_cache_backends is empty)")
+    if args.model_backend_path != train_pipeline_config_cls.model_backend_path:
+        raise ValueError(
+            f"{family} keeps attention outputs on its own model backend, "
+            f"{train_pipeline_config_cls.model_backend_path}, not on --model-backend-path {args.model_backend_path}"
+        )
+    if args.fsdp_attention_backend not in backends:
+        raise ValueError(
+            f"{family} keeps attention outputs on --fsdp-attention-backend {' / '.join(backends)} only, "
+            f"got {args.fsdp_attention_backend!r}"
+        )
+    if args.sequence_parallel_size > 1:
+        raise ValueError(f"{flag} has not run under sequence parallelism: drop it or --sequence-parallel-size")
 
 
 def validate_sp_config(world_size, sequence_parallel_size, ulysses_degree=0):
