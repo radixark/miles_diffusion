@@ -26,6 +26,7 @@ from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
 from miles.utils.output_store import parse_size, plugin_keeps_read_buffers
+from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 
 logger = logging.getLogger(__name__)
 
@@ -1385,6 +1386,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 help="Keep teacher parameter shards in pinned CPU memory between FSDP forwards.",
             )
+            parser.add_argument(
+                "--teacher-from-lora-base",
+                action="store_true",
+                help=(
+                    "Run the teacher's forwards on the model that trains LoRA over --teacher-load, with its adapters "
+                    "disabled, instead of loading that checkpoint a second time."
+                ),
+            )
             return parser
 
         def add_router_arguments(parser):
@@ -2156,6 +2165,48 @@ def validate_reference_model_args(args) -> None:
         raise ValueError("--teacher-cpu-offload requires --teacher-load")
     if args.ref_mode == "lora_base" and not args.use_lora:
         raise ValueError("--ref-mode lora_base requires --use-lora")
+
+
+def validate_teacher_from_lora_base_args(args) -> None:
+    """--teacher-from-lora-base: the frozen base of every trainer group that runs the teacher is --teacher-load."""
+    if not args.teacher_from_lora_base:
+        return
+    if args.teacher_load is None:
+        raise ValueError("--teacher-from-lora-base requires --teacher-load, the checkpoint the teacher is")
+    if not args.use_lora:
+        raise ValueError("--teacher-from-lora-base requires --use-lora: full-parameter training has no frozen base")
+    if args.teacher_lora_adapter_paths is not None:
+        raise ValueError(
+            "--teacher-from-lora-base runs --teacher-load without adapters; drop --teacher-lora-adapter-path"
+        )
+    if args.teacher_cpu_offload:
+        raise ValueError("--teacher-from-lora-base loads no teacher model; drop --teacher-cpu-offload")
+    # PEFT's pissa, olora, corda and loftq inits rewrite the base weights they adapt, also when a saved adapter loads
+    if args.lora_adapter_paths is None:
+        if args.lora_init_weights not in ("gaussian", "kaiming-uniform"):
+            raise ValueError(
+                "--teacher-from-lora-base needs a LoRA init that leaves the base weights as loaded (gaussian or "
+                f"kaiming-uniform), got --lora-init-weights {args.lora_init_weights}"
+            )
+    else:
+        from peft import PeftConfig
+
+        for adapter_path in args.lora_adapter_paths:
+            adapter_config = PeftConfig.from_pretrained(adapter_path)
+            # a saved kaiming-uniform init is True
+            if adapter_config.init_lora_weights not in (True, False, "gaussian") or adapter_config.layer_replication:
+                raise ValueError(
+                    f"--teacher-from-lora-base needs an adapter that leaves the base model as loaded; {adapter_path} "
+                    f"has init_lora_weights={adapter_config.init_lora_weights!r} and "
+                    f"layer_replication={adapter_config.layer_replication!r}"
+                )
+    for trainer in compute_trainer_configs(args):
+        trainer_args = compute_trainer_args(args, trainer)
+        if trainer_args.teacher_load is not None and trainer_args.hf_checkpoint != trainer_args.teacher_load:
+            raise ValueError(
+                f"--teacher-from-lora-base: the {trainer.role} group trains LoRA over {trainer_args.hf_checkpoint}, "
+                f"not over --teacher-load {trainer_args.teacher_load}; drop the flag to load the teacher on its own"
+            )
 
 
 def rollout_merges_lora(args) -> bool:
@@ -3086,6 +3137,7 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
+    validate_teacher_from_lora_base_args(args)
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:

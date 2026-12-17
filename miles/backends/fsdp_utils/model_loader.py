@@ -106,6 +106,19 @@ def load_fsdp_models(
     return models
 
 
+@contextmanager
+def eval_mode_context(model: torch.nn.Module):
+    """Run a trained model in the mode ``load_fsdp_models`` gives a frozen one."""
+    training_by_module = {module: module.training for module in model.modules()}
+    model.eval()
+    try:
+        yield
+    finally:
+        # per module: a family may keep some of them in eval mode while it trains
+        for module, training in training_by_module.items():
+            module.training = training
+
+
 def finish_fsdp_lazy_init(model: torch.nn.Module) -> None:
     """Run FSDP's one-time lazy init now instead of at the first forward.
 
