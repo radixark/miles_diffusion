@@ -2,8 +2,10 @@
 
 One packed attention sequence of video, audio and text rows; no cross-attention. Parameter names, their order and
 shapes are those of diffusers' ``MiniMaxH3Transformer3DModel``, whose checkpoint it loads; the forward takes the same
-tensors and computes the same values in the same order. One operation differs: the modulation tables are gathered
-through float32 (``_select_rows``), which changes their bfloat16 gradients on CUDA.
+tensors and computes the same values. One operation differs in its result: a trained modulation table is gathered
+through float32 (``_select_rows``), which changes its bfloat16 gradient on CUDA. The rotary embedding and the
+modulation are written differently to the same bits, for fewer passes over the sequence: the first per half of its
+channels, the second with 1 + scale taken on the table before its rows are selected.
 """
 
 from __future__ import annotations
@@ -75,14 +77,20 @@ class AttentionOutputCache:
 
 
 def _apply_rotary_emb(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Rotate the leading ``cos.shape[-1]`` channels of every head; ``hidden_states`` is [B, S, heads, head_dim]."""
-    rotary_dim = cos.shape[-1]
-    rotary, passed = hidden_states[..., :rotary_dim], hidden_states[..., rotary_dim:]
+    """Rotate the leading ``cos.shape[-1]`` channels of every head; ``hidden_states`` is [B, S, heads, head_dim].
+
+    diffusers computes ``rotary * cos + cat(-x2, x1) * sin`` over the halves (x1, x2) of the rotated channels, then
+    concatenates the result with the other channels. The two halves are written out here, x1 * cos - x2 * sin and
+    x2 * cos + x1 * sin: the same bits, since negating an operand only negates a product, without the negation and
+    with one concatenation instead of two.
+    """
+    half = cos.shape[-1] // 2
+    x1, x2, passed = hidden_states[..., :half], hidden_states[..., half : 2 * half], hidden_states[..., 2 * half :]
     cos = cos.to(hidden_states.dtype)[None, :, None, :]
     sin = sin.to(hidden_states.dtype)[None, :, None, :]
-    x1, x2 = rotary.chunk(2, dim=-1)
-    rotary = rotary * cos + torch.cat((-x2, x1), dim=-1) * sin
-    return torch.cat((rotary, passed), dim=-1).contiguous()
+    return torch.cat(
+        (x1 * cos[..., :half] - x2 * sin[..., :half], x2 * cos[..., half:] + x1 * sin[..., half:], passed), dim=-1
+    )
 
 
 class RotaryPosEmbed(nn.Module):
@@ -182,8 +190,23 @@ class FeedForward(nn.Module):
 
 def _select_rows(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """``table.index_select(0, indices)`` with the gradient summed in float32: every sequence row of one timestep and
-    modality selects the same table row, and CUDA's bfloat16 ``index_add_`` rounds that sum after each of them."""
+    modality selects the same table row, and CUDA's bfloat16 ``index_add_`` rounds that sum after each of them.
+
+    A table no gradient reaches (a frozen AdaLN under LoRA, a no-grad forward) has no such sum: its rows are selected
+    as they are, without a float32 copy of every sequence row."""
+    if not table.requires_grad:
+        return table.index_select(0, indices)
     return table.float().index_select(0, indices).to(table.dtype)
+
+
+def _modulate(
+    hidden_states: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, indices: torch.Tensor
+) -> torch.Tensor:
+    """``hidden_states * (1 + scale[indices]) + shift[indices]``, each row of the sequence by its row of the tables.
+
+    1 + scale is taken on the table's few rows before they are selected: every selected row gets the value it would
+    get after, and the tables' gradients the same sums, without that pass over the sequence."""
+    return hidden_states * _select_rows(1.0 + scale, indices) + _select_rows(shift, indices)
 
 
 class AdaLayerNormModulation(nn.Module):
@@ -210,8 +233,7 @@ class AdaLayerNormOut(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, timestep_indices: torch.Tensor) -> torch.Tensor:
         shift, scale = self.linear(F.silu(temb).to(self.linear.weight.dtype)).chunk(2, dim=-1)
-        hidden_states = self.norm(hidden_states)
-        return hidden_states * (1.0 + _select_rows(scale, timestep_indices)) + _select_rows(shift, timestep_indices)
+        return _modulate(self.norm(hidden_states), scale, shift, timestep_indices)
 
 
 class TokenRefinerBlock(nn.Module):
@@ -276,19 +298,13 @@ class TransformerBlock(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(temb)
 
         residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = hidden_states * (1.0 + _select_rows(scale_msa, adaln_indices)) + _select_rows(
-            shift_msa, adaln_indices
-        )
+        hidden_states = _modulate(self.norm1(hidden_states), scale_msa, shift_msa, adaln_indices)
         hidden_states = residual + _select_rows(gate_msa, adaln_indices) * self.attn(
             hidden_states, rotary_emb, attention_output_cache
         )
 
         residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = hidden_states * (1.0 + _select_rows(scale_mlp, adaln_indices)) + _select_rows(
-            shift_mlp, adaln_indices
-        )
+        hidden_states = _modulate(self.norm2(hidden_states), scale_mlp, shift_mlp, adaln_indices)
         return residual + _select_rows(gate_mlp, adaln_indices) * self.ff(hidden_states)
 
 
