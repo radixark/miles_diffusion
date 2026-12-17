@@ -309,7 +309,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `dover` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -347,6 +347,12 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--dover-batch-size` | int | `1` | Videos per actor call, each with three technical clips and one aesthetic clip. |
 | `--dover-checkpoint-path` | str | – | Local DOVER or DOVER++ checkpoint; unset downloads `teowu/DOVER/DOVER.pth`. |
 | `--dover-score-type` | enum | `overall` | `overall` / `aesthetic` / `technical`, using DOVER's official [0, 1] calibration. |
+| `--audiobox-num-workers` | int | `1` | |
+| `--audiobox-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--audiobox-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--audiobox-batch-size` | int | `8` | Samples per actor call; their 10 s windows are stacked into one forward. |
+| `--audiobox-checkpoint-path` | str | – | `facebook/audiobox-aesthetics` repo id or a local dir; unset downloads the HF repo. |
+| `--audiobox-score-type` | enum | `pq` | `pq` / `pc` / `ce` / `cu`: the aesthetic axis GRPO trains on. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |
 | `--rollout-fetch-in-parser` | flag | off | Parser actors pick the least-loaded engine through the miles router, then fetch and parse its response in place, skipping the router's data plane and the manager's event loop. Requires `--use-miles-router` and at least as many parser workers as concurrency slots. |

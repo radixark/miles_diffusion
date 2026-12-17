@@ -24,7 +24,7 @@ line_length = 119
 
 [tool.ruff]
 line-length = 320  # TODO
-extend-exclude = ["flow_grpo"]
+extend-exclude = ["flow_grpo", "miles/rollout/rm_hub/_audiobox"]
 
 [tool.ruff.lint]
 select = [
