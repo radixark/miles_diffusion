@@ -154,6 +154,7 @@ that does not divide evenly is not an error — the extra samples of each rollou
 | `--micro-batch-size-sample` × `--micro-batch-size-tstep` | samples × timesteps | 2D tile per DiT forward; overrides the flat knob with `S × T` |
 | `--diffusion-train-iter-order` | — | Tile visit order (2D only) |
 | `--train-dp-split-mode` | — | `contiguous` or `stride` dealing of pairs to DP ranks |
+| `--train-balance-microbatches-by-length` | — | DMD2: re-deal each step's samples to ranks and positions by length |
 
 Most GRPO recipes use the 2D tile — it states "S samples × T timesteps per forward" directly, which
 the flat knob cannot express. The NFT and SFT recipes, Cosmos3, and the 5-GPU Wan2.2 recipe use the

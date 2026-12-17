@@ -1,9 +1,11 @@
+import functools
 import itertools
 import logging
 import multiprocessing
 import random
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +34,13 @@ from miles.utils.output_store import connect_output_store, store_refs_of, sweep_
 from miles.utils.ray_utils import Box
 from miles.utils.timer import timer
 from miles.utils.tracking_utils import init_tracking
-from miles.utils.train_data_utils import TrainDataDPSplitter, reorder_train_pairs_for_tiling
+from miles.utils.train_data_utils import (
+    TrainDataDPSplitter,
+    balance_microbatches_by_cost,
+    reorder_train_pairs_for_tiling,
+)
 from miles.utils.train_metric_utils import log_perf_data_raw
+from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 from miles.utils.types import Sample
 
 from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, ROLLOUT_ENGINE_GPU, Lock
@@ -84,6 +91,9 @@ class RolloutManager:
         )
         self.conversion = resolve_conversion(self.args)
         self.train_data_dp_splitter = TrainDataDPSplitter()
+        self.balance_microbatches = (
+            _microbatch_balancer(self.args) if self.args.train_balance_microbatches_by_length else None
+        )
         logger.info(f"import {self.args.rollout_function_path} as generate_rollout function.")
         logger.info(f"import {self.args.eval_function_path} as eval_generate_rollout function.")
 
@@ -213,6 +223,9 @@ class RolloutManager:
         logger.info("RolloutManager generate done: rollout_id=%s", rollout_id)
         dp_size = self.train_parallel_config["dp_size"]
         shards = self.train_data_dp_splitter.split_by_dp(data, dp_size, mode=self.args.train_dp_split_mode)
+        if self.balance_microbatches is not None:
+            balanced = self.balance_microbatches([shard["train_data"] for shard in shards])
+            shards = [{**shard, "train_data": train_data} for shard, train_data in zip(shards, balanced, strict=True)]
         if self.args.micro_batch_size_sample is not None:
             shards = [
                 {
@@ -581,6 +594,31 @@ def _mux_audio(video_path: str, audio: torch.Tensor, sample_rate: int, path: str
         ],
         input=pcm,
         check=True,
+    )
+
+
+def _microbatch_balancer(args) -> Callable[[list[list[dict]]], list[list[dict]]]:
+    """balance_microbatches_by_cost by the family's train sequence length, over the optimizer steps of the train group
+    that steps most often.
+
+    Every other group's step must be a run of that group's steps: DMD2's critic steps --dmd2-critic-steps-per-rollout
+    times and its student once, on the critic's last step, so keeping each critic step's samples keeps the student's.
+    """
+    num_steps = [
+        compute_trainer_args(args, trainer).num_steps_per_rollout for trainer in compute_trainer_configs(args)
+    ]
+    finest = max(num_steps)
+    if any(finest % steps for steps in num_steps):
+        raise ValueError(
+            f"--train-balance-microbatches-by-length needs the train groups' optimizer steps per rollout to nest, "
+            f"got {num_steps}"
+        )
+    train_sequence_length = load_function(args.train_pipeline_config_path).train_sequence_length
+    return functools.partial(
+        balance_microbatches_by_cost,
+        num_optim_steps_per_rollout=finest,
+        micro_batch_size=args.micro_batch_size,
+        cost=lambda pair: train_sequence_length(pair["denoising_env"].pos_cond_kwargs),
     )
 
 
