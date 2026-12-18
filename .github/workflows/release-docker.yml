@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       ref:
-        description: 'Tag or branch to build from (defaults to v{version})'
+        description: 'Release tag (omit or supply v{version})'
         required: false
         type: string
         default: ''
@@ -35,27 +35,34 @@ permissions:
 jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles_diffusion'
+    environment: release
     runs-on: ["docker-build"]
     timeout-minutes: 180
     steps:
       - name: Resolve version and ref
         id: resolve
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REF: ${{ inputs.ref }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            REF="${{ github.event.inputs.ref }}"
-            [ -z "$REF" ] && REF="v${VERSION}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="$INPUT_VERSION"
+            REF="${INPUT_REF:-v${VERSION}}"
           else
             VERSION="${GITHUB_REF_NAME#v}"
-            REF="${GITHUB_REF_NAME}"
+            REF="$GITHUB_REF_NAME"
           fi
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((rc|\.post)[0-9]+)?$ ]]; then
             echo "::error::Invalid version: $VERSION"
             exit 1
           fi
+          if [[ "$REF" != "v${VERSION}" ]]; then
+            echo "::error::Expected the release tag v${VERSION}"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$REF" >> "$GITHUB_OUTPUT"
 
       # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker
       # Hub login out of a concurrent build.
@@ -70,6 +77,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.ref }}
+          persist-credentials: false
 
       - name: Read release lockfile
         id: lock
