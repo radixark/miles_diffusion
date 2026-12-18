@@ -56,3 +56,11 @@ def test_release_writers_use_the_release_environment() -> None:
     ):
         workflow = yaml.safe_load((WORKFLOWS / filename).read_text())
         assert workflow["jobs"][job]["environment"] == "release"
+
+
+def test_rolling_images_require_release_approval_on_dispatch() -> None:
+    for filename in ("docker-build.yml", "docker-build-cu13.yml"):
+        jobs = yaml.safe_load((WORKFLOWS / filename).read_text())["jobs"]
+        assert jobs["build-and-push"]["environment"] == (
+            "${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}"
+        )
