@@ -54,6 +54,16 @@ on:
         type: boolean
         default: false
   workflow_call:
+    secrets:
+      # Only PR image builds use these. Release cuts pass just the test secrets.
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      HF_TOKEN:
+        required: false
+      WANDB_API_KEY:
+        required: false
     inputs:
       ref:
         description: 'Exact commit to test (e.g. the release branch tip the lockfile was committed on).'
@@ -251,6 +261,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
 
       - name: Login to Docker Hub
@@ -285,6 +296,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           ref: ${{ format('refs/pull/{0}/merge', github.event.pull_request.number) }}
 
       - name: Set up QEMU
@@ -375,7 +387,6 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.ci-gate.outputs.docs_only == 'true' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
 
   # Stage B: CPU-only slower bucket (currently empty; reserved for future
   # CPU tests that don't fit stage-a-cpu's fast budget). Runs after stage A.
@@ -393,7 +404,6 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.ci-gate.outputs.docs_only == 'true' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
 
   # Stage B GPU: fast-gpu bucket, runs once stage-a-cpu is green (fast-fail:
   # broken imports shouldn't burn GPU runner slots). The always()/result
@@ -420,7 +430,9 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
 
   # Stage B GPU: 4-GPU distributed tests on the 5gpu runner.
   stage-b-5-gpu-h200:
@@ -443,7 +455,9 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
 
   # Fan-in so each stage-c needs one job instead of every stage-b.
   stage-b:
@@ -478,7 +492,9 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
 
   # Stage C GPU: e2e suite on the 5gpu runner.
   stage-c-5-gpu-h200:
@@ -501,4 +517,6 @@ jobs:
         ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'run-ci-image') || contains(github.event.pull_request.labels.*.name, 'run-ci-all')) && '--match-all-labels' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.nightly) && '--nightly' || '' }}
         ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}

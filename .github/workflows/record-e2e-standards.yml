@@ -28,6 +28,9 @@ on:
         type: string
         default: ''
 
+permissions:
+  contents: read
+
 jobs:
   record:
     uses: ./.github/workflows/_run-ci.yml
@@ -38,4 +41,6 @@ jobs:
       upload_standards: true
       execute_command: >-
         python tests/ci/e2e_metrics_registry.py record --test ${{ inputs.test }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}

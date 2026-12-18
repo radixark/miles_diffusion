@@ -1,2 +1,6 @@
-.github/CODEOWNERS @Ying1123 @guapisolo @Rockdu
+/.github/ @guapisolo @Rockdu
+/.github/CODEOWNERS @Ying1123 @guapisolo @Rockdu
+/.pre-commit-config.yaml @guapisolo @Rockdu
+/docker/ @guapisolo @Rockdu
+/tests/ci/*.py @guapisolo @Rockdu
 /miles/ @guapisolo @Rockdu @zhihengy
