@@ -156,6 +156,8 @@ def execute(args: ScriptArgs, rows_dir: str, dover_checkpoint: str) -> None:
         "--sglang-ulysses-degree 1 "
         "--sglang-ring-degree 1 "
         "--sglang-dit-precision bf16 "
+        # the conditioning cache pins a snapshot per unseen shape, and multiref rollouts keep bringing new ones
+        "--sglang-disable-conditioning-cache "
         "--update-weight-buffer-size 2147483648 "
         f"--use-output-store --output-store-mooncake-master {get_host_info()[1]}:50071 "
         "--rollout-video-dtype uint8 "
