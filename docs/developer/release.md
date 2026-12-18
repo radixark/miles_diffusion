@@ -43,6 +43,9 @@ sources, not byte-identical images.
   review deployments. Naming the environment in YAML alone does not enforce approval.
   Approve the branch cut and any cherry-pick in Actions. Tagging and Docker publishing each
   require a separate approval.
+- Both rolling Docker builds (cu129 and cu13) use `release` for manual dispatches. For automatic
+  builds, restrict the `publish` environment to the `main` branch without required reviewers or
+  a wait timer so a merge can still publish the CI images unattended.
 
 - Authenticate `gh` to `radixark/miles_diffusion` with permission to run workflows, push release
   refs, and open pull requests. GitHub Actions in this repository cannot open pull requests, so
