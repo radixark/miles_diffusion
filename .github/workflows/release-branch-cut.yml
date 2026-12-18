@@ -217,7 +217,9 @@ jobs:
     with:
       ref: ${{ needs.cut-release-branch.outputs.tested_sha }}
       ci_image_tag: ${{ needs.cut-release-branch.outputs.ci_image_tag }}
-    secrets: inherit
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
 
   # Finalizer: stamps the verdict onto the exact tested commit so
   # release-tag.yml can gate on per-SHA evidence instead of run archaeology.
