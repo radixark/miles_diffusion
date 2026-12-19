@@ -1,12 +1,16 @@
-"""API actors return one numeric score per input; the OpenAI actor handles images.
+"""API actors return one numeric score per input; the OpenAI actor handles images, and videos by sampled frames.
 
 Mental model:
 
     GeneratedMedia -> actor -> prompt + PNG request -> validated numeric score
+    video, num_frames unset -> rejected before HTTP
+    video, num_frames = N   -> prompt + up to N evenly spaced frames, in temporal order, in one request
+    openai_api_rm           -> picks those frames before the pool, so only they cross the object store
     custom_api_rm -> singleton pool -> GeneratedMedia in, scores and queue depth out
 
 Covered: the shared scoring contract; OpenAI image/prompt pairing and client configuration;
-fatal HTTP errors; image-only input; reward dispatch; YAML rubric loading and credential safety.
+fatal HTTP errors; image-only input by default and frame sampling with num_frames; reward dispatch;
+YAML rubric loading and credential safety.
 Ray worker configuration is covered by test_api_reward_pool.py.
 """
 
@@ -210,14 +214,89 @@ def test_invalid_response_never_becomes_a_reward(content, sdk_transport):
     assert len(requests) == 1
 
 
-def test_video_is_rejected_before_http(sdk_transport):
+_CLIP_RUBRIC = "Rate from 0 to 4 how well the clip follows the prompt. Return JSON with score."
+
+
+def _video(num_total_frames):
+    """A video whose frame i is the constant gray level i + 1, so a decoded pixel names the frame it came from."""
+    frames = [torch.full((3, 8, 8), (i + 1) / 255) for i in range(num_total_frames)]
+    return GeneratedMedia(visual=torch.stack(frames, dim=1))
+
+
+@pytest.mark.parametrize(
+    "visual, message",
+    [
+        (_video(2).visual, "video of 2 frames: set num_frames"),
+        (torch.zeros(3, 8, 8), "expected a 4D CFHW tensor"),  # not a video: the layout error stays the one raised
+    ],
+)
+def test_video_is_rejected_before_http_without_num_frames(sdk_transport, visual, message):
     def handler(request):
         pytest.fail("Unsupported media must not be sent to the API")
 
     sdk_transport(handler)
     actor = OpenAIImageRewardActor(**asdict(_config()))
-    with pytest.raises(ValueError):
-        actor.score_batch([GeneratedMedia(visual=torch.zeros(3, 2, 8, 8))], ["1"])
+    with pytest.raises(ValueError, match=message):
+        actor.score_batch([GeneratedMedia(visual=visual)], ["1"])
+
+
+@pytest.mark.parametrize(
+    "num_total_frames, num_frames, expected_frames",
+    [
+        (9, 3, [0, 4, 8]),  # both ends and the middle
+        (6, 4, [0, 2, 3, 5]),  # positions between frames round to the nearest one
+        (9, 1, [4]),  # one frame is the middle one
+        (2, 4, [0, 1]),  # a clip shorter than num_frames is sent whole
+        (1, 4, [0]),  # an image stays one frame
+    ],
+)
+def test_num_frames_sends_evenly_spaced_frames_in_one_request(
+    sdk_transport, tmp_path, num_total_frames, num_frames, expected_frames
+):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        return _response(3)
+
+    sdk_transport(handler)
+    path = tmp_path / "rm.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"model": "judge", "api_key_env": "TEST_RM_KEY", "prompt": _CLIP_RUBRIC, "num_frames": num_frames}
+        )
+    )
+    actor = OpenAIImageRewardActor(**load_api_rm_config(str(path)).actor_kwargs)
+    assert actor.score_batch([_video(num_total_frames)], ["a prompt"]) == [3.0]
+
+    ((system, user),) = requests
+    assert system["content"] == _CLIP_RUBRIC
+    text, *images = user["content"]
+    assert text == {"type": "text", "text": "a prompt"}
+    sent_frames = []
+    for image in images:
+        assert image["type"] == "image_url"
+        data_url = image["image_url"]["url"]
+        assert data_url.startswith("data:image/png;base64,")
+        frame = Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1])))
+        sent_frames.append(frame.getpixel((0, 0))[0] - 1)
+    assert sent_frames == expected_frames
+
+
+@pytest.mark.asyncio
+async def test_openai_api_rm_selects_frames_before_shipping(monkeypatch):
+    """Only the num_frames frames should cross the object store, not the whole video."""
+    pool = AsyncMock()
+    pool.score.return_value = ([1.0], 0)
+    monkeypatch.setattr(openai_api_module, "AsyncOpenAIPool", lambda args: pool)
+    args = _args()
+    args._openai_api_rm_config.actor_kwargs["num_frames"] = 2
+    video = _video(5).visual
+
+    await openai_api_rm(args, [Sample(prompt="p", generated_output=video)])
+
+    (shipped,), _ = pool.score.await_args.args
+    assert torch.equal(shipped.visual, video[:, [0, 4]])
 
 
 @pytest.mark.asyncio
@@ -279,6 +358,23 @@ def test_invalid_api_concurrency_is_rejected_at_startup(tmp_path, concurrency):
     path = tmp_path / "rm.yaml"
     path.write_text(yaml.safe_dump({"model": "judge", "api_key_env": "TEST_RM_KEY", "max_concurrency": concurrency}))
     with pytest.raises(ValueError, match="max_concurrency must be a positive integer"):
+        load_api_rm_config(str(path))
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        *[
+            ({"prompt": _CLIP_RUBRIC, "num_frames": n}, "num_frames must be a positive integer")
+            for n in (0, -1, True, 1.5, "3")
+        ],
+        ({"num_frames": 3}, "num_frames needs a prompt of its own"),  # the built-in rubric describes a single image
+    ],
+)
+def test_invalid_num_frames_is_rejected_at_startup(tmp_path, settings, message):
+    path = tmp_path / "rm.yaml"
+    path.write_text(yaml.safe_dump({"model": "judge", "api_key_env": "TEST_RM_KEY", **settings}))
+    with pytest.raises(ValueError, match=message):
         load_api_rm_config(str(path))
 
 
