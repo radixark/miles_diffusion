@@ -413,7 +413,9 @@ class FSDPTrainRayActor(TrainRayActor):
             )
 
         # ------------- Recompute old log-probs (impl-consistent PPO ratio) -------------
-        if self.args.diffusion_recompute_old_log_prob:
+        # Also for a loss whose hooks ask for the pass: its formula stores there what it reads from these weights.
+        recompute_old = self.args.diffusion_recompute_old_log_prob or self.loss_hooks.recompute_old
+        if recompute_old:
             with timer("recompute_old_log_prob"), torch.no_grad():
                 # write_old_log_prob returns before recording; this is never reduced.
                 unused_metrics = new_metric_buffer(
@@ -446,7 +448,7 @@ class FSDPTrainRayActor(TrainRayActor):
             for optim_step_idx, microbatch_ranges in enumerate(microbatch_schedule):
                 self.optimizer.zero_grad(set_to_none=True)
 
-                old_log_prob_from_new = self.args.diffusion_recompute_old_log_prob and optim_step_idx == 0
+                old_log_prob_from_new = recompute_old and optim_step_idx == 0
 
                 num_local_pairs = sum(pair_hi - pair_lo for pair_lo, pair_hi in microbatch_ranges)
 

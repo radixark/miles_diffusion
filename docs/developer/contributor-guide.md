@@ -18,7 +18,7 @@ miles_diffusion/
 │   │   │   ├── actor.py           # FSDPTrainRayActor: wrap, forward, loss, step
 │   │   │   ├── configs/           # TrainPipelineConfig per model family
 │   │   │   ├── models/            # native/: native model packages (ltx, h3); diffusers/: parallel plans
-│   │   │   ├── loss_hub/          # loss hooks per (loss_type, role): flow_grpo / nft / sft / dmd2
+│   │   │   ├── loss_hub/          # loss hooks per (loss_type, role): flow_grpo / nft / sft / dmd2 / art
 │   │   │   ├── sequence_parallel/ # USP = Ulysses × Ring
 │   │   │   ├── monkey_patches/    # FSDP2 param-dtype patch (torch 2.11 gated)
 │   │   │   ├── mixed_precision.py # per-parameter dtype map compilation

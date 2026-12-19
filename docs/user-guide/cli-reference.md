@@ -104,7 +104,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Default | What |
 |---|---|---|
-| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `sft_loss`, `custom_loss`, `dmd2`; selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
+| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `sft_loss`, `custom_loss`, `dmd2`, `art` (DiffusionART); selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
 | `--advantage-estimator` | `grpo` | Only `grpo` today. |
 | `--diffusion-clip-range` | `1e-4` | PPO ratio clip. |
 | `--diffusion-adv-clip-max` | `5.0` | Advantage clamp. |
@@ -273,7 +273,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`. |
+| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2` / `art`. |
 | `--advantage-estimator` | enum | `grpo` | |
 | `--disable-grpo-std-normalization` | flag | off | Subtract the group mean only; skip dividing by the group std. Std normalization is also skipped when `n_samples_per_prompt == 1`, since a one-sample group has no std. With `--globalize-reward-mean` the batch mean is subtracted instead, and the batch-wide std from `--globalize-reward-std` is skipped too. |
 | `--globalize-reward-mean` | flag | off | Leave **off** for flow_grpo parity. |
@@ -300,6 +300,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-nft-timestep-strategy-path` | str | `…nft.drop_random_steps` | `(args, num_steps, generator) -> list[int]` returning the denoising steps each sample trains on, in training order; `generator` is seeded per sample. Built in: `drop_random_steps` (random order), `drop_final_steps` (schedule order, noisiest first). The final clean output (σ = 0) is never a training step. |
 | `--diffusion-nft-num-dropped-timesteps` | int | `0` | Steps the built-in strategies drop: random ones per sample for `drop_random_steps`, the final (lowest-noise) ones for `drop_final_steps`. |
 | `--no-diffusion-nft-adaptive-weight` | flag | off | |
+| `--diffusion-art-mask-threshold` | float | `1e-5` | `art` trust region: a pair whose velocity has moved from `v_old` by this much, as the per-element KL between their Flow-GRPO SDE steps at noise level 0.8, is left out of the loss while the update would push it further out. Logs the KL as `train/art_step_kl` and the share of pairs left out as `train/art_masked_frac`. |
 | `--dmd2-critic-steps-per-rollout` | int | `5` | Critic optimizer steps per rollout under `dmd2`, before the actor's single step. Each DP shard must split into this many steps. The last step's samples are scored by the critic before that step's update, and the actor trains on them only. |
 | `--dmd2-teacher-guidance-scale` | float | – | Required by `dmd2`: the teacher's CFG scale when scoring the student's samples; `1` runs it unguided. |
 | `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through each stream's `--fsdp-flow-shift`. The default is the reference DMD2 range. |
@@ -472,7 +473,7 @@ not meant for manual runs.
 | `--diffusion-sde-type` | Backend | Dynamics |
 |---|---|---|
 | `sde` | `FlowSdeStepBackend` | Flow-matching SDE over the rollout's recorded sigmas. |
-| `ode` | none | Deterministic rollout (NFT, DMD2); Flow-GRPO does not score an `ode` stream. |
+| `ode` | none | Deterministic rollout (NFT, DMD2, DiffusionART); Flow-GRPO does not score an `ode` stream. |
 | `cps` | `CpsSdeStepBackend` | CPS kernel over the rollout's recorded sigmas, log-prob without constants. |
 
 `--sde-step-backend-path` overrides the mapping with your own `SdeStepBackend` subclass.

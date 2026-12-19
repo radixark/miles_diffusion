@@ -33,7 +33,7 @@ signatures they expect, and the defaults they replace — in the same spirit as
 | **Model family** | `--train-pipeline-config-path` | Family `TrainPipelineConfig` |
 | | `--model-backend-path` | Model load / FSDP backend |
 
-`--loss-type` (`policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`) selects the train-side
+`--loss-type` (`policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2` / `art`) selects the train-side
 hooks of each trainer group from the loss hub, and picks the default expand path; see § Training.
 
 ***
@@ -348,6 +348,7 @@ and optionally a train-input and a train-output hook:
 | `custom_loss` | your expand (or convert) | your prepare | your formula | yours |
 | `dmd2`, actor | `data_conversion_hub.dmd2.expand_samples_to_train_pairs` | `loss_hub.dmd2.prepare_generator_batch` | `dmd2_loss_formula` | `select_scored_pairs` / – |
 | `dmd2`, critic | (the actor's pairs) | `loss_hub.dmd2.prepare_critic_batch` | `critic_loss_formula` | – / `score_last_step_samples` |
+| `art` | Flow-GRPO built-in | `prepare_flow_grpo_batch` | `art_loss_formula` | `attach_reward_guidance` / – |
 
 `sft_loss` requires the convert and rollout-log paths, plus `--train-only` and a rollout function
 that runs no engines (e.g. `miles.rollout.sft_rollout.generate_rollout`; see
@@ -364,6 +365,21 @@ it recomputes the student's x0 at the rollout's step and moves it along their di
 Under `--dmd2-critic-scoring original` the last step is plain SFT and its prepare hook also returns the
 scoring batch, at its own draw, as the teacher's stage and as the critic's actor-forward stage
 (`PreparedBatches.teacher` / `.actor_forward`); the formula keeps the x0 of those two forwards instead.
+
+`art` is DiffusionART ([arXiv:2610.12572](https://arxiv.org/abs/2610.12572), code `vanzll/DiffusionART`) on
+Flow-GRPO's pairs. Its train-input hook gives each pair its prompt's reward guidance, the unit-RMS covariance
+of the prompt's rewards and final x0, and deals the rank's samples round-robin to the optimizer steps. The
+formula regresses the velocity toward `v_old` minus that guidance, weighted by sigma, and leaves out a pair
+that has moved from `v_old` by `--diffusion-art-mask-threshold` while the update would push it further out. It
+reads the raw rewards, so the advantage flags and `--diffusion-clip-range` do not apply; a rollout whose prompts
+all have equal rewards (`train/art_guided_frac` 0) still takes its optimizer steps with a zero loss (momentum and
+weight decay still act), where the reference skips it. `v_old` is the trainer's prediction before the rollout's first optimizer step (the
+reference caches the rollout's own): its hooks ask (`LossHooks.recompute_old`) for the no-grad pass over the later
+steps' pairs that `--diffusion-recompute-old-log-prob` runs for Flow-GRPO, and the formula stores it there. It
+needs an `ode` rollout from the actor's weights with every step trained through `sde_window`, no reference
+model, plain `--micro-batch-size` without a shape strategy, at most 2 optimizer steps per rollout, at least 2
+samples per prompt split evenly over those steps, and the contiguous DP split with whole prompts per rank; it
+trains the primary stream only and does not run under `train_diffusion_async.py`.
 
 DiT forward always stays in the FSDP actor; the loss hook only computes the
 objective.

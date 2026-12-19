@@ -91,6 +91,7 @@ And one knob controls the trajectory→pair fan-out itself: `--diffusion-step-st
 each engine request (the built-in `sde_window` or `epoch_global_random_choice` in `miles/rollout/step_strategy_hub.py`,
 or your own function). Training the full 10-step schedule would multiply the pair count by 10× in the example below.
 NFT (`--loss-type nft`) instead trains `(x0, t)` pairs at the steps `--diffusion-nft-timestep-strategy-path` picks per sample.
+DiffusionART (`--loss-type art`) trains the pairs of every step of an ODE rollout and needs no log-prob.
 
 Here is a full example with the numbers:
 
