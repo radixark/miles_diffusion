@@ -48,7 +48,10 @@ def test_stop_at_random_step_ships_x_i_and_its_x0_prediction():
     stops = set()
     for seed in range(32):
         sde, ret, stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False),
+            Sample(),
+            num_steps=4,
+            seed=seed,
         )
         assert sde is None
         assert ret == [stop, stop + 1]
@@ -60,10 +63,16 @@ def test_trainer_backward_simulation_also_ships_the_initial_noise():
     """Same stop step per seed as the engine's simulation, plus step 0, which step 0's own x_i already is."""
     for seed in range(32):
         _, engine_ret, engine_stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False),
+            Sample(),
+            num_steps=4,
+            seed=seed,
         )
         sde, ret, stop = stop_at_random_step(
-            Namespace(dmd2_backward_simulation="trainer", dmd2_skip_engine_denoising=False), Sample(), num_steps=4, seed=seed
+            Namespace(dmd2_backward_simulation="trainer", dmd2_skip_engine_denoising=False),
+            Sample(),
+            num_steps=4,
+            seed=seed,
         )
         assert sde is None and stop == engine_stop
         assert ret == ([0, 1] if stop == 0 else [0, stop, stop + 1])
