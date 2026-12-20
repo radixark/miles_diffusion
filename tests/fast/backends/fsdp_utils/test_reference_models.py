@@ -155,7 +155,9 @@ def load_actor_forward_method(reshard_model=reshard_model):
 
     def forward_train_pair_batch(harness, *args, **kwargs):
         # The production forward every stage runs, bound to the harness.
-        harness._compute_noise_pred = lambda model, batch_in: namespace["_compute_noise_pred"](harness, model, batch_in)
+        harness._compute_noise_pred = lambda model, batch_in: namespace["_compute_noise_pred"](
+            harness, model, batch_in
+        )
         return namespace["_forward_train_pair_batch"](harness, *args, **kwargs)
 
     return forward_train_pair_batch

@@ -43,13 +43,22 @@ FULL_TIMESTEPS = [1000.0, 750.0, 500.0, 250.0]
 AUDIO_SIGMAS = [1.0, 0.6, 0.3, 0.1, 0.0]
 AUDIO_TIMESTEPS = [1000.0, 600.0, 300.0, 100.0]
 
-VISUAL_ONLY = Namespace(primary_stream="visual", forward_extra_streams=[], dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False)
+VISUAL_ONLY = Namespace(
+    primary_stream="visual",
+    forward_extra_streams=[],
+    dmd2_backward_simulation="engine",
+    dmd2_skip_engine_denoising=False,
+)
 VISUAL_AND_AUDIO = Namespace(
-    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="engine",
+    primary_stream="visual",
+    forward_extra_streams=["audio"],
+    dmd2_backward_simulation="engine",
     dmd2_skip_engine_denoising=False,
 )
 TRAINER_SIMULATION = Namespace(
-    primary_stream="visual", forward_extra_streams=["audio"], dmd2_backward_simulation="trainer",
+    primary_stream="visual",
+    forward_extra_streams=["audio"],
+    dmd2_backward_simulation="trainer",
     dmd2_skip_engine_denoising=False,
 )
 
