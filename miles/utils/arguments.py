@@ -2496,6 +2496,34 @@ def validate_dmd2_args(args) -> None:
             f"--dmd2-backward-simulation trainer replays each sample's step i alone: set --micro-batch-size 1, "
             f"got {args.micro_batch_size}"
         )
+    if args.dmd2_backward_simulation == "trainer" and args.rollout_weights == "ema":
+        raise ValueError(
+            "--dmd2-backward-simulation trainer replays the online student weights and does not support "
+            "--rollout-weights ema"
+        )
+
+
+def resolve_dmd2_rollout_step_grids(args, cfg_cls) -> dict[str, tuple[tuple[float, ...], tuple[float, ...]]]:
+    """Resolve and validate the family's per-stream ``(timesteps, sigmas)`` grids once for
+    ``--dmd2-skip-engine-denoising``, stored as plain float tuples so ``args`` stays serializable."""
+    try:
+        grids = cfg_cls.rollout_step_grids(args)
+    except NotImplementedError as exc:
+        raise ValueError(str(exc)) from exc
+    expected_streams = (args.primary_stream, *args.forward_extra_streams)
+    missing = [stream_name for stream_name in expected_streams if stream_name not in grids]
+    if missing:
+        raise ValueError(f"{cfg_cls.__name__}.rollout_step_grids did not return grids for streams {missing}")
+    resolved: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {}
+    for stream_name in expected_streams:
+        timesteps, sigmas = grids[stream_name]
+        if len(timesteps) != args.diffusion_num_steps or len(sigmas) != args.diffusion_num_steps + 1:
+            raise ValueError(
+                f"{cfg_cls.__name__}.rollout_step_grids[{stream_name!r}] returned {len(timesteps)} timesteps and "
+                f"{len(sigmas)} sigmas for --diffusion-num-steps {args.diffusion_num_steps}"
+            )
+        resolved[stream_name] = (tuple(timesteps.tolist()), tuple(sigmas.tolist()))
+    return resolved
 
 
 def _known_pairs_per_sample(args, conversion_fn) -> int | None:
@@ -3161,6 +3189,9 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
+    args.dmd2_rollout_step_grids = (
+        resolve_dmd2_rollout_step_grids(args, cfg_cls) if args.dmd2_skip_engine_denoising else None
+    )
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:

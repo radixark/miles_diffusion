@@ -338,7 +338,7 @@ def buffer_filter(
 `--loss-type` picks the default expand path and selects each trainer group's hooks from the loss hub,
 `miles.backends.fsdp_utils.loss_hub.LOSS_HOOKS`, keyed by `(loss_type, role)`. A group's hooks are
 its prepare, its loss formula (the function `--custom-loss-function-path` names under `custom_loss`),
-and optionally a train-input and a train-output hook:
+and optionally a train-input, train-output, and simulate hook:
 
 | `--loss-type` | Expand pairs | Prepare | Loss formula | Train-input / train-output |
 |---|---|---|---|---|
@@ -346,8 +346,8 @@ and optionally a train-input and a train-output hook:
 | `nft` | `data_conversion_hub.nft.expand_samples_to_train_pairs` | `loss_hub.nft.prepare_nft_batch` | `nft_loss_formula` | – |
 | `sft_loss` | none; convert `sft_rollout.convert_samples_to_train_data` | `loss_hub.sft.prepare_sft_batch` | `sft_loss_formula` | – |
 | `custom_loss` | your expand (or convert) | your prepare | your formula | yours |
-| `dmd2`, actor | `data_conversion_hub.dmd2.expand_samples_to_train_pairs` | `loss_hub.dmd2.prepare_generator_batch` | `dmd2_loss_formula` | `select_scored_pairs` / – |
-| `dmd2`, critic | (the actor's pairs) | `loss_hub.dmd2.prepare_critic_batch` | `critic_loss_formula` | – / `score_last_step_samples` |
+| `dmd2`, actor | `data_conversion_hub.dmd2.expand_samples_to_train_pairs` | `loss_hub.dmd2.prepare_generator_batch` | `dmd2_loss_formula` | `select_scored_pairs` / – (simulate: `simulate_backward`) |
+| `dmd2`, critic | (the actor's pairs) | `loss_hub.dmd2.prepare_critic_batch` | `critic_loss_formula` | `take_simulated_samples` / `score_last_step_samples` |
 
 `sft_loss` requires the convert and rollout-log paths, plus `--train-only` and a rollout function
 that runs no engines (e.g. `miles.rollout.sft_rollout.generate_rollout`; see
@@ -364,6 +364,9 @@ it recomputes the student's x0 at the rollout's step and moves it along their di
 Under `--dmd2-critic-scoring original` the last step is plain SFT and its prepare hook also returns the
 scoring batch, at its own draw, as the teacher's stage and as the critic's actor-forward stage
 (`PreparedBatches.teacher` / `.actor_forward`); the formula keeps the x0 of those two forwards instead.
+Under `--dmd2-backward-simulation trainer`, the actor's `simulate` hook (`simulate_backward`) runs without
+grad before any group trains and hands the student's simulated `latent` and `x0` to both groups as
+`ctx.external_data["simulation"]`.
 
 DiT forward always stays in the FSDP actor; the loss hook only computes the
 objective.

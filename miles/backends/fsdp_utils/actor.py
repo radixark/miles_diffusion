@@ -363,6 +363,8 @@ class FSDPTrainRayActor(TrainRayActor):
 
         with inverse_timer("train_wait"), timer("simulate"):
             rollout_data = ray.get(rollout_data_ref[self.parallel_state.get_mesh("dp").get_local_rank()].inner)
+            if self.args.debug_rollout_only:
+                return
             if self.args.use_output_store:
                 materialize_stored_tensors(rollout_data["train_data"], store=self._output_store)
             loss_ctx = self._loss_context(rollout_id, external_data={})

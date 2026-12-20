@@ -30,8 +30,7 @@ def _sgl_d_time_shift_sigmas():
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("sglang is not installed")
     path = Path(next(iter(spec.submodule_search_locations))) / TIME_REQUEST
-    if not path.is_file():
-        pytest.skip(f"this sglang has no {TIME_REQUEST}")
+    assert path.is_file(), f"installed sglang is missing {TIME_REQUEST}: {path}"
     module_spec = importlib.util.spec_from_file_location("sgl_d_minimax_h3_time_request", path)
     module = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(module)

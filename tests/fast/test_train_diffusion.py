@@ -96,6 +96,7 @@ def _train(monkeypatch, roles, **args):
         save_interval=1,
         rollout_global_dataset=False,
         dmd2_backward_simulation="engine",
+        debug_rollout_only=False,
     )
     train_diffusion.train(Namespace(**{**defaults, **args}))
     return events
@@ -145,3 +146,17 @@ def test_the_actor_simulates_the_student_before_every_group_trains(monkeypatch, 
     )
 
     assert events == _expected(roles, offload_train, simulation=True)
+
+
+def test_debug_rollout_only_skips_actor_simulation(monkeypatch):
+    roles = ["critic", "actor"]
+    events = _train(
+        monkeypatch,
+        roles,
+        loss_type="dmd2",
+        offload_train=False,
+        dmd2_backward_simulation="trainer",
+        debug_rollout_only=True,
+    )
+
+    assert events == _expected(roles, offload_train=False, simulation=False)

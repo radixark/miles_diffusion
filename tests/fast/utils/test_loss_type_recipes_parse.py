@@ -575,3 +575,37 @@ def test_dmd2_trainer_groups_get_their_hooks_by_role(parse):
 def test_a_hook_path_outside_custom_loss_fails_validation(parse):
     with pytest.raises(ValueError, match="read only under --loss-type custom_loss"):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --teacher-load teacher --custom-loss-function-path my.formula")
+
+
+def test_dmd2_skip_engine_denoising_validates_family_step_grids_at_parse(monkeypatch):
+    def parse_real(argv: str) -> Namespace:
+        monkeypatch.setattr(sys, "argv", shlex.split(argv))
+        args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+        set_default_diffusion_args(args)
+        miles_validate_args(args)
+        return args
+
+    with pytest.raises(ValueError, match="does not rebuild the rollout's step grids"):
+        parse_real(
+            ARGV_BY_LOSS_TYPE["dmd2"].replace("main=3.0", "visual=3.0")
+            + " --dmd2-backward-simulation trainer --dmd2-skip-engine-denoising"
+        )
+
+    h3_argv = (
+        "test --hf-checkpoint MiniMaxAI/MiniMax-H3 --diffusion-task t2va --prompt-data prompts.jsonl "
+        "--update-weight-target-module transformer --hf-checkpoint-component transformer=transformer "
+        "--sglang-model-variant fl2va --rollout-batch-size 4 --n-samples-per-prompt 2 --global-batch-size 8 "
+        "--num-rollout 1 --num-steps-per-rollout 1 --actor-num-gpus-per-node 2 --rollout-num-gpus 2 "
+        "--rollout-num-gpus-per-engine 1 --micro-batch-size 1 --rm-type none --loss-type dmd2 "
+        "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        "--teacher-load MiniMaxAI/MiniMax-H3 --dmd2-teacher-guidance-scale 1.0 --dmd2-critic-steps-per-rollout 2 "
+        "--diffusion-num-steps 4 --diffusion-height 768 --diffusion-width 1344 --diffusion-output-num-frames 120 "
+        "--diffusion-flow-shift 12.0 --diffusion-audio-flow-shift 3.0 --fsdp-flow-shift visual=12.0,audio=3.0 "
+        "--fsdp-supervised-streams visual,audio --diffusion-sde-type ode --diffusion-guidance-scale 1.0 "
+        "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
+        "--dmd2-backward-simulation trainer --dmd2-skip-engine-denoising"
+    )
+    args = parse_real(h3_argv)
+    assert set(args.dmd2_rollout_step_grids) == {"visual", "audio"}
+    assert len(args.dmd2_rollout_step_grids["visual"][0]) == 4
+    assert len(args.dmd2_rollout_step_grids["visual"][1]) == 5

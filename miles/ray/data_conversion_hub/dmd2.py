@@ -8,7 +8,6 @@ import torch
 from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
 from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
 from miles.rollout.step_strategy_hub import dmd2_stop_step
-from miles.utils.misc import load_function
 from miles.utils.types import DiTTrajectory, Sample
 
 
@@ -31,7 +30,13 @@ def expand_samples_to_train_pairs(
     """
     trainer_simulation = args.dmd2_backward_simulation == "trainer"
     step_grids = (
-        load_function(args.train_pipeline_config_path).rollout_step_grids(args)
+        {
+            stream_name: (
+                torch.tensor(timesteps, dtype=torch.float32),
+                torch.tensor(sigmas, dtype=torch.float32),
+            )
+            for stream_name, (timesteps, sigmas) in args.dmd2_rollout_step_grids.items()
+        }
         if args.dmd2_skip_engine_denoising
         else None
     )

@@ -58,7 +58,7 @@ def train(args):
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         )
         train_outputs = {}
-        if args.loss_type == "dmd2" and args.dmd2_backward_simulation == "trainer":
+        if args.loss_type == "dmd2" and args.dmd2_backward_simulation == "trainer" and not args.debug_rollout_only:
             logger.info(f"train: rollout {rollout_id} actor simulate start")
             train_outputs["simulation"] = ray.get(actor_model.async_simulate(rollout_id, rollout_data_ref))
             logger.info(f"train: rollout {rollout_id} actor simulate done")

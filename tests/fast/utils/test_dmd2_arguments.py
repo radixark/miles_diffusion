@@ -18,7 +18,12 @@ from argparse import Namespace
 
 import pytest
 
-from miles.utils.arguments import set_default_diffusion_args, validate_dmd2_args, validate_flow_shifts
+from miles.utils.arguments import (
+    resolve_dmd2_rollout_step_grids,
+    set_default_diffusion_args,
+    validate_dmd2_args,
+    validate_flow_shifts,
+)
 
 
 def _args(**overrides):
@@ -47,6 +52,7 @@ def _args(**overrides):
         sequence_parallel_size=2,
         dmd2_backward_simulation="engine",
         dmd2_skip_engine_denoising=False,
+        rollout_weights="actor",
     )
     values.update(overrides)
     return Namespace(**values)
@@ -194,6 +200,7 @@ def test_flow_shifts_that_cannot_noise_the_streams_are_rejected(overrides, messa
         ({"micro_batch_size": 8}, "whole --micro-batch-size 8 micro-batches"),
         # The simulation steps one sample per forward, so a two-sample micro-batch would not replay it.
         ({"dmd2_backward_simulation": "trainer", "micro_batch_size": 2}, "set --micro-batch-size 1, got 2"),
+        ({"dmd2_backward_simulation": "trainer", "rollout_weights": "ema"}, "does not support --rollout-weights ema"),
         ({"dmd2_skip_engine_denoising": True}, "add --dmd2-backward-simulation trainer"),
     ],
 )
@@ -203,3 +210,62 @@ def test_unsupported_dmd2_args_are_rejected(overrides, message):
     with pytest.raises(ValueError, match=message):
         validate_dmd2_args(args)
     assert vars(args) == original
+
+
+def test_resolve_dmd2_rollout_step_grids_rejects_families_without_grids():
+    from miles.backends.fsdp_utils.configs.sd3 import SD3TrainPipelineConfig
+
+    args = _args(
+        dmd2_backward_simulation="trainer",
+        dmd2_skip_engine_denoising=True,
+        diffusion_num_steps=4,
+    )
+    with pytest.raises(ValueError, match="does not rebuild the rollout's step grids"):
+        resolve_dmd2_rollout_step_grids(args, SD3TrainPipelineConfig)
+
+
+def test_resolve_dmd2_rollout_step_grids_checks_streams_lengths_and_h3_shift():
+    import torch
+
+    from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+
+    h3_args = _args(
+        primary_stream="visual",
+        forward_extra_streams=["audio"],
+        dmd2_backward_simulation="trainer",
+        dmd2_skip_engine_denoising=True,
+        diffusion_num_steps=4,
+        diffusion_flow_shift=12.0,
+        diffusion_audio_flow_shift=3.0,
+        debug_rollout_only=True,
+    )
+    resolved = resolve_dmd2_rollout_step_grids(h3_args, H3TrainPipelineConfig)
+    expected = H3TrainPipelineConfig.rollout_step_grids(h3_args)
+    assert set(resolved) == {"visual", "audio"}
+    for stream_name, (exp_t, exp_s) in expected.items():
+        t_vals, s_vals = resolved[stream_name]
+        assert torch.equal(torch.tensor(t_vals, dtype=torch.float32), exp_t)
+        assert torch.equal(torch.tensor(s_vals, dtype=torch.float32), exp_s)
+
+    missing_shift = _args(**{**vars(h3_args), "diffusion_flow_shift": None})
+    with pytest.raises(ValueError, match="needs --diffusion-flow-shift"):
+        resolve_dmd2_rollout_step_grids(missing_shift, H3TrainPipelineConfig)
+
+    class _MissingStream:
+        @classmethod
+        def rollout_step_grids(cls, args):
+            return {"visual": (torch.zeros(4), torch.zeros(5))}
+
+    with pytest.raises(ValueError, match="did not return grids for streams \\['audio'\\]"):
+        resolve_dmd2_rollout_step_grids(h3_args, _MissingStream)
+
+    class _WrongLength:
+        @classmethod
+        def rollout_step_grids(cls, args):
+            return {
+                "visual": (torch.zeros(3), torch.zeros(4)),
+                "audio": (torch.zeros(4), torch.zeros(5)),
+            }
+
+    with pytest.raises(ValueError, match="returned 3 timesteps and 4 sigmas for --diffusion-num-steps 4"):
+        resolve_dmd2_rollout_step_grids(h3_args, _WrongLength)

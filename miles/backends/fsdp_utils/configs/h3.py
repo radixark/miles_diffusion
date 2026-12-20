@@ -252,6 +252,10 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     def rollout_step_grids(cls, args: Namespace) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
         """Each stream's rollout steps on its own time-shift grid (visual --diffusion-flow-shift, audio
         --diffusion-audio-flow-shift): sgl-d's float32 sigmas and, as its rollout replays them, sigma x 1000."""
+        if args.diffusion_flow_shift is None:
+            raise ValueError(
+                "H3 --dmd2-skip-engine-denoising needs --diffusion-flow-shift to rebuild the visual rollout step grid"
+            )
         grids = {}
         for stream_name, shift in (("visual", args.diffusion_flow_shift), ("audio", args.diffusion_audio_flow_shift)):
             sigmas = _h3_time_shift_sigmas(args.diffusion_num_steps, float(shift))

@@ -210,24 +210,16 @@ def test_a_response_of_the_other_simulation_is_rejected(args, make_sample, messa
         expand_samples_to_train_pairs(args, [make_sample()], [0.0], [0.0])
 
 
-class _GridConfig:
-    """A family whose visual grid is FULL_SIGMAS / FULL_TIMESTEPS and audio grid AUDIO_SIGMAS / AUDIO_TIMESTEPS."""
-
-    @classmethod
-    def rollout_step_grids(cls, args):
-        return {
-            "visual": (torch.tensor(FULL_TIMESTEPS), torch.tensor(FULL_SIGMAS)),
-            "audio": (torch.tensor(AUDIO_TIMESTEPS), torch.tensor(AUDIO_SIGMAS)),
-        }
-
-
 NOISE_ONLY = Namespace(
     primary_stream="visual",
     forward_extra_streams=["audio"],
     dmd2_backward_simulation="trainer",
     dmd2_skip_engine_denoising=True,
     diffusion_num_steps=4,
-    train_pipeline_config_path=f"{__name__}._GridConfig",
+    dmd2_rollout_step_grids={
+        "visual": (tuple(FULL_TIMESTEPS), tuple(FULL_SIGMAS)),
+        "audio": (tuple(AUDIO_TIMESTEPS), tuple(AUDIO_SIGMAS)),
+    },
 )
 
 
