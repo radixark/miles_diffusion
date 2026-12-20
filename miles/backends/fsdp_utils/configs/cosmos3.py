@@ -165,15 +165,17 @@ class Cosmos3TrainPipelineConfig(TrainPipelineConfig):
         scale = true_cfg_scale if true_cfg_scale is not None else guidance_scale
         return noise_pred_neg + scale * (noise_pred_pos - noise_pred_neg)
 
-    def postprocess_model_after_materialize(self, model: torch.nn.Module) -> None:
-        # The UND tower sits inside the training graph, so it must be explicitly frozen.
-        for name, param in model.named_parameters():
-            if "lora_" not in name and not _is_gen_param(name):
-                param.requires_grad_(False)
-
-        # Cast the timestep sinusoid to the MLP weight dtype before linear_1, exactly as sglang-d does.
+    def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
+        # Cast the timestep sinusoid to the MLP weight dtype before linear_1, exactly as sglang-d does. FSDP2
+        # prepends its own pre-forward hook, so the dtype read here is that of the unsharded weight.
         def _cast_to_weight_dtype(module, args):
             dtype = module.linear_1.weight.dtype
             return tuple(a.to(dtype) if torch.is_tensor(a) else a for a in args)
 
         model.time_embedder.register_forward_pre_hook(_cast_to_weight_dtype)
+
+    def postprocess_model_after_lora(self, model: torch.nn.Module) -> None:
+        # The UND tower sits inside the training graph, so it must be explicitly frozen.
+        for name, param in model.named_parameters():
+            if "lora_" not in name and not _is_gen_param(name):
+                param.requires_grad_(False)

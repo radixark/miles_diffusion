@@ -201,6 +201,5 @@ class QwenImageTrainPipelineConfig(TrainPipelineConfig):
             combined = combined * (pos_norm / combined_norm)
         return combined
 
-    def postprocess_model_after_materialize(self, model: torch.nn.Module) -> None:
-        """Postprocess the model after FSDP wrap + weight materialization."""
+    def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
         _rebuild_pos_embed_freqs_on_cuda(model)

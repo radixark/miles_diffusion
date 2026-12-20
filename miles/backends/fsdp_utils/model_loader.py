@@ -51,6 +51,7 @@ def load_fsdp_models(
                 master_dtype=master_dtype,
                 materialize_weights=materialize_weights,
             )
+        train_pipeline_config.postprocess_model_after_build(model)
         if args.fsdp_attention_backend is not None:
             model_backend.set_attention_backend(model, args.fsdp_attention_backend)
         if trainable and args.gradient_checkpointing:
@@ -59,6 +60,7 @@ def load_fsdp_models(
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
+        train_pipeline_config.postprocess_model_after_lora(model)
         model.train(trainable)
         if not trainable:
             model.requires_grad_(False)
@@ -86,7 +88,6 @@ def load_fsdp_models(
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
-        train_pipeline_config.postprocess_model_after_materialize(model)
         if parallel_state.get_optional_mesh("sp") is not None:
             apply_sequence_parallel(
                 model,
