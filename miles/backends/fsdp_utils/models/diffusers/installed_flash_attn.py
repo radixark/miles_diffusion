@@ -25,6 +25,8 @@ INSTALLED_FLASH_ATTN = {
     "_flash_3": ("flash_attn_interface", "_flash_3_hub"),
     "_flash_4": ("flash_attn.cute", "flash_4_hub"),
 }
+# --fsdp-attention-backend value -> the keyword that makes its flash_attn_func return (out, lse)
+FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD = {"_flash_3": "return_attn_probs", "_flash_4": "return_lse"}
 
 
 def installed_flash_attn_takes_deterministic(backend: str) -> bool:
