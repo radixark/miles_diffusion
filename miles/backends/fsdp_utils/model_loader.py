@@ -51,6 +51,7 @@ def load_fsdp_models(
                 master_dtype=master_dtype,
                 materialize_weights=materialize_weights,
             )
+        train_pipeline_config.postprocess_model_after_build(model)
         if args.fsdp_attention_backend is not None:
             model_backend.set_attention_backend(model, args.fsdp_attention_backend)
         if trainable and args.gradient_checkpointing:
@@ -90,7 +91,6 @@ def load_fsdp_models(
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
-        train_pipeline_config.postprocess_model_after_materialize(model)
         if parallel_state.get_optional_mesh("sp") is not None:
             apply_sequence_parallel(
                 model,

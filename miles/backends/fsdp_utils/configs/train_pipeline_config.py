@@ -291,6 +291,8 @@ class TrainPipelineConfig(abc.ABC):
     ) -> torch.Tensor:
         """Apply classifier-free guidance. Model-specific (e.g. rescale or not)."""
 
-    def postprocess_model_after_materialize(self, model: torch.nn.Module) -> None:
-        """Postprocess the model after FSDP wrap + weight materialization (default: no-op)."""
+    def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
+        """Adjust a built component before its attention backend, gradient checkpointing and LoRA are set
+        (default: no-op). Every role's component gets it; on ranks that do not load the weights its parameters are
+        still on meta, so it must not read their values."""
         return None
