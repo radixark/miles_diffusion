@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from miles.ray.data_conversion_hub.streams import own_row
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
@@ -27,7 +28,8 @@ def _clean_x0_from_sample(sample: Sample) -> torch.Tensor:
                 f"step {num_steps}; NFT needs x0"
             )
     x0 = traj.latents[-1]
-    return x0.detach().cpu().float() if isinstance(x0, torch.Tensor) else x0
+    # Keep producer dtype: the trainer casts x0 to fp32 on consumption so inline and output-store stay bitwise equal.
+    return own_row(x0)
 
 
 # ---- Timestep strategies: (args, num_steps, generator) -> the sampling-step indices to train on, in training

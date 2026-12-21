@@ -117,6 +117,23 @@ class TestNftHooks:
         out = expand_samples_to_train_pairs(_args(diffusion_nft_num_dropped_timesteps=2), samples, [0.0], [0.0])
         assert [pair["timestep"] for pair in out["train_data"]] == pytest.approx([1.0, 0.8, 0.6])
 
+    def test_nft_conversion_keeps_producer_dtype_op_free(self):
+        class _Traj:
+            def __init__(self):
+                self.sigmas = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+                self.timesteps = self.sigmas * 1000
+                self.latents = torch.randn(3, 2, 2, dtype=torch.bfloat16)
+                self.latent_step_indices = None
+
+        class _Env:
+            pos_cond_kwargs = {}
+            neg_cond_kwargs = None
+
+        samples = [Sample(index=0, prompt="a", dit_trajectory=_Traj(), denoising_env=_Env())]
+        out = expand_samples_to_train_pairs(_args(), samples, [1.0], [1.0])
+        # Producer dtype stays bfloat16 through transport; trainer casts on consumption.
+        assert out["train_data"][0]["x0"].dtype == torch.bfloat16
+
     def test_custom_timestep_strategy_picks_the_train_steps(self):
         # grid [1.0, 0.75, 0.5, 0.25, 0.0], strategy keeps steps {0, 3} -> trains at {1.0, 0.25}
         class _Traj:
