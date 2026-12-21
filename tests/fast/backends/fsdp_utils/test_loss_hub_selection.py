@@ -3,6 +3,7 @@
     (loss_type, role) ──► LossHooks(prepare, formula, train_input, train_output)
       policy_loss / actor   Flow-GRPO prepare + formula, no input / output hook
       nft / actor           NFT prepare + formula
+      ram / actor           NFT prepare + RAM formula
       sft_loss / actor      SFT prepare + formula
       dmd2 / actor          generator prepare + DMD2 formula, train_input = select_scored_pairs
       dmd2 / critic         critic prepare + critic formula, train_output = score_last_step_samples
@@ -33,6 +34,10 @@ HOOK_PATHS_BY_LOSS_TYPE_AND_ROLE = {
     ("nft", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.nft.prepare_nft_batch",
         formula="miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula",
+    ),
+    ("ram", "actor"): dict(
+        prepare="miles.backends.fsdp_utils.loss_hub.nft.prepare_nft_batch",
+        formula="miles.backends.fsdp_utils.loss_hub.ram.ram_loss_formula",
     ),
     ("sft_loss", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.sft.prepare_sft_batch",

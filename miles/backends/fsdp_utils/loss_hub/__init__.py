@@ -19,6 +19,7 @@ from miles.backends.fsdp_utils.loss_hub.dmd2 import (
 )
 from miles.backends.fsdp_utils.loss_hub.flow_grpo import flow_grpo_loss_formula, prepare_flow_grpo_batch
 from miles.backends.fsdp_utils.loss_hub.nft import nft_loss_formula, prepare_nft_batch
+from miles.backends.fsdp_utils.loss_hub.ram import ram_loss_formula
 from miles.backends.fsdp_utils.loss_hub.sft import prepare_sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.utils.misc import load_function
@@ -50,6 +51,7 @@ class LossHooks:
 LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("policy_loss", "actor"): LossHooks(prepare_flow_grpo_batch, flow_grpo_loss_formula),
     ("nft", "actor"): LossHooks(prepare_nft_batch, nft_loss_formula),
+    ("ram", "actor"): LossHooks(prepare_nft_batch, ram_loss_formula),
     ("sft_loss", "actor"): LossHooks(prepare_sft_batch, sft_loss_formula),
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),

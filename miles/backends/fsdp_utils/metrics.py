@@ -36,6 +36,8 @@ SCHEMA = {
     "nft_adv_mean": MetricReduce.MEAN,
     "nft_t_mean": MetricReduce.MEAN,
     "nft_num_timesteps": MetricReduce.MEAN,
+    "ram_target_sq_mean": MetricReduce.MEAN,
+    "ram_ref_gap_sq_mean": MetricReduce.MEAN,
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,

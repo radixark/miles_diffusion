@@ -104,7 +104,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Default | What |
 |---|---|---|
-| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `sft_loss`, `custom_loss`, `dmd2`; selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
+| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `ram`, `sft_loss`, `custom_loss`, `dmd2`; selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
 | `--advantage-estimator` | `grpo` | Only `grpo` today. |
 | `--diffusion-clip-range` | `1e-4` | PPO ratio clip. |
 | `--diffusion-adv-clip-max` | `5.0` | Advantage clamp. |
@@ -148,7 +148,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). The ring degree is SP ÷ this. |
 | `--ring-algorithm` | str | `rotate` | How a ring stage (ring degree > 1) attends, in every call of the run. `rotate`: torch's ring attention; needs torch ≥ 2.11, a ring-capable attention backend and a sequence length the SP size divides. `gather`: each member gathers the others' keys and values and attends once, on `--fsdp-attention-backend`, whatever the length. MiniMax H3 runs a ring stage only with `gather`. |
 | `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. On diffusers models `_flash_3` / `_flash_4` run the flash-attn package installed in the image, with a backward; diffusers downloads nothing. MiniMax H3's native package takes `native`, `_flash_3` and `_flash_4`, on the same installed packages. |
-| `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
+| `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; `ram` requires the primary stream's shift and draws its pairs' noise levels with it; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
 | `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
 | `--gradient-checkpointing` | flag | off | |
 | `--gradient-checkpointing-attention-output-cache-gib` | float | `0` | With `--gradient-checkpointing`: GiB per GPU of attention outputs a training forward keeps from its first pass until its backward, so that a checkpointed block is recomputed without its attention kernel, to the same gradients. A block whose output no longer fits recomputes it; the trainer logs how many blocks the first forward kept. MiniMax H3's native package only, on `_flash_3` / `_flash_4` and without sequence parallelism; it keeps all 50 blocks' in about 6.8 GiB per 10,000 rows of the packed sequence. |
@@ -271,18 +271,18 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`. |
+| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `ram` / `sft_loss` / `custom_loss` / `dmd2`. |
 | `--advantage-estimator` | enum | `grpo` | |
 | `--disable-grpo-std-normalization` | flag | off | Subtract the group mean only; skip dividing by the group std. Std normalization is also skipped when `n_samples_per_prompt == 1`, since a one-sample group has no std. With `--globalize-reward-mean` the batch mean is subtracted instead, and the batch-wide std from `--globalize-reward-std` is skipped too. |
 | `--globalize-reward-mean` | flag | off | Leave **off** for flow_grpo parity. |
 | `--globalize-reward-std` | flag | off | **On** for flow_grpo's PickScore recipe. |
 | `--diffusion-clip-range` | float | `1e-4` | |
-| `--diffusion-adv-clip-max` | float | `5.0` | Under `nft` this also sets the advantage-to-`r` slope. |
+| `--diffusion-adv-clip-max` | float | `5.0` | Under `nft` this also sets the advantage-to-`r` slope. `ram` does not clip the advantage. |
 | `--diffusion-recompute-old-log-prob` | flag | off | Recompute old log-probs with the trainer forward instead of trusting the rollout's. `policy_loss` only. |
 | `--diffusion-score-centering` | flag | off | Experimental: cancels the train/rollout drift in the PPO gradient with a closed-form centering term ([SDE Step Backend §5](../advanced/sde-backend.md#5-score-centering-experimental)); needs `--diffusion-sde-type sde` and `--diffusion-debug-mode`, not with `--diffusion-recompute-old-log-prob`. |
-| `--diffusion-kl-beta` | str | `0.0` | Weight of the pull toward the `--ref-mode` model, one value or one per stream (`visual=0,audio=0.0001`). A scored Flow-GRPO stream adds the squared gap of its step means over `2·std²` ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)); an `ode` stream, and every pair under `nft`, adds the velocity MSE `mean((v_θ − v_ref)²)`, which DiffusionNFT's code weights by `1e-4`. |
+| `--diffusion-kl-beta` | str | `0.0` | Weight of the pull toward the `--ref-mode` model, one value or one per stream (`visual=0,audio=0.0001`). A scored Flow-GRPO stream adds the squared gap of its step means over `2·std²` ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)); an `ode` stream, and every pair under `nft`, adds the velocity MSE `mean((v_θ − v_ref)²)`, which DiffusionNFT's code weights by `1e-4`. Rejected under `ram`, whose target already pulls toward that model. |
 | `--diffusion-log-prob-weight` | str | – | Weight of each scored stream's per-element mean log-prob in the Flow-GRPO ratio, applied as typed: one value or one per scored stream (`visual=0.5,audio=0.5`). Unset: each stream's share of the latent elements ([SDE Step Backend](../advanced/sde-backend.md#per-latent-stream)). |
-| `--ref-mode` | enum | – | KL reference: `none` / `lora_base` (actor with adapters disabled) / `ref` (the model from `--ref-load`). Auto: `lora_base` when any stream's KL > 0. |
+| `--ref-mode` | enum | – | KL reference, and the model `ram` builds its target on: `none` / `lora_base` (actor with adapters disabled) / `ref` (the model from `--ref-load`). Auto: `lora_base` under `ram` or when any stream's KL > 0. |
 | `--ref-load` | str | – | HF pipeline checkpoint of an independent frozen reference model. Requires `--ref-mode ref`. |
 | `--ref-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--ref-load`, one per `--update-weight-target-module` entry, in order. |
 | `--ref-cpu-offload` | flag | off | Keep the reference shards in pinned CPU memory between forwards (FSDP `CPUOffloadPolicy`). |
@@ -298,6 +298,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-nft-timestep-strategy-path` | str | `…nft.drop_random_steps` | `(args, num_steps, generator) -> list[int]` returning the denoising steps each sample trains on, in training order; `generator` is seeded per sample. Built in: `drop_random_steps` (random order), `drop_final_steps` (schedule order, noisiest first). The final clean output (σ = 0) is never a training step. |
 | `--diffusion-nft-num-dropped-timesteps` | int | `0` | Steps the built-in strategies drop: random ones per sample for `drop_random_steps`, the final (lowest-noise) ones for `drop_final_steps`. |
 | `--no-diffusion-nft-adaptive-weight` | flag | off | |
+| `--diffusion-ram-reward-multiplier` | float | `100.0` | `ram` only: `c` in the velocity target `v_ref + c·A·((ε − x0) − v_old)`; a larger value follows the reward further from the reference model. The reference code uses 100 for OCR and GenEval and 1000 for PickScore. |
+| `--diffusion-ram-num-targets` | int | `8` | `ram` only: noise levels each rollout sample is trained at, drawn anew per sample with density `2s` before the `--fsdp-flow-shift` warp. |
 | `--dmd2-critic-steps-per-rollout` | int | `5` | Critic optimizer steps per rollout under `dmd2`, before the actor's single step. Each DP shard must split into this many steps. The last step's samples are scored by the critic before that step's update, and the actor trains on them only. |
 | `--dmd2-teacher-guidance-scale` | float | – | Required by `dmd2`: the teacher's CFG scale when scoring the student's samples; `1` runs it unguided. |
 | `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through each stream's `--fsdp-flow-shift`. The default is the reference DMD2 range. |
@@ -388,7 +390,7 @@ Every one takes a dotted path.
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--use-ema` | flag | off | Maintains an EMA copy as `π_old`. Needs a consumer: `--rollout-weights ema`, or `--loss-type nft`, which trains against it and requires both this flag and `--rollout-weights ema`. |
+| `--use-ema` | flag | off | Maintains an EMA copy as `π_old`. Needs a consumer: `--rollout-weights ema`, or `--loss-type nft` / `ram`, which train against it and require both this flag and `--rollout-weights ema`. |
 | `--rollout-weights` | enum | `actor` | `actor` / `ema`: which weights get pushed to rollout. `ema` requires `--use-ema`. |
 | `--ema-decay-init` | float | `0.001` | Decay during the flat period, counted in actor optimizer steps. |
 | `--ema-decay-ramp` | float | `0.001` | Increase per actor optimizer step after the flat period; the ramp restarts from zero. |
@@ -464,7 +466,7 @@ not meant for manual runs.
 | `--diffusion-sde-type` | Backend | Dynamics |
 |---|---|---|
 | `sde` | `FlowSdeStepBackend` | Flow-matching SDE over the rollout's recorded sigmas. |
-| `ode` | none | Deterministic rollout (NFT, DMD2); Flow-GRPO does not score an `ode` stream. |
+| `ode` | none | Deterministic rollout (NFT, RAM, DMD2); Flow-GRPO does not score an `ode` stream. |
 | `cps` | `CpsSdeStepBackend` | CPS kernel over the rollout's recorded sigmas, log-prob without constants. |
 
 `--sde-step-backend-path` overrides the mapping with your own `SdeStepBackend` subclass.

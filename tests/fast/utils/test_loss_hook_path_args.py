@@ -22,7 +22,7 @@ def _args(loss_type, **paths):
     return Namespace(loss_type=loss_type, **{**dict.fromkeys(HOOK_PATH_NAMES), **paths})
 
 
-@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "sft_loss", "dmd2"])
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "sft_loss", "dmd2", "ram"])
 @pytest.mark.parametrize("name", HOOK_PATH_NAMES)
 def test_hook_paths_outside_custom_loss_are_rejected(loss_type, name):
     with pytest.raises(ValueError, match=f"--{name.replace('_', '-')} is read only under --loss-type custom_loss"):

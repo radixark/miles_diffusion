@@ -90,7 +90,8 @@ Two independent knobs control physical batching, one per side of the loop:
 And one knob controls the trajectory→pair fan-out itself: `--diffusion-step-strategy-path` picks the SDE step subset for
 each engine request (the built-in `sde_window` or `epoch_global_random_choice` in `miles/rollout/step_strategy_hub.py`,
 or your own function). Training the full 10-step schedule would multiply the pair count by 10× in the example below.
-NFT (`--loss-type nft`) instead trains `(x0, t)` pairs at the steps `--diffusion-nft-timestep-strategy-path` picks per sample.
+NFT (`--loss-type nft`) instead trains `(x0, t)` pairs at the steps `--diffusion-nft-timestep-strategy-path` picks per sample;
+RAM (`--loss-type ram`) trains them at `--diffusion-ram-num-targets` noise levels drawn per sample, off the sampling schedule.
 
 Here is a full example with the numbers:
 
