@@ -41,7 +41,7 @@ from .loss_hub import DiffusionLossContext, PreparedBatches, get_loss_hooks
 from .lr_scheduler import get_lr_scheduler
 from .metrics import new_metric_buffer
 from .mixed_precision import parse_dtype_from_str
-from .model_loader import load_fsdp_models
+from .model_loader import eval_mode_context, load_fsdp_models
 from .parallel import create_fsdp_parallel_state
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,20 @@ class FSDPTrainRayActor(TrainRayActor):
                 cpu_offload=args.ref_cpu_offload,
             )
         self.teacher_models = {}
-        if args.teacher_load is not None:
+        # A group without --teacher-load runs no teacher: under dmd2, the actor's.
+        self.teacher_is_lora_base = args.teacher_from_lora_base and args.teacher_load is not None
+        if self.teacher_is_lora_base:
+            for module_name, model in self.models.items():
+                trained_base_parameter_names = [
+                    name
+                    for name, parameter in model.named_parameters()
+                    if parameter.requires_grad and "lora_" not in name
+                ]
+                assert not trained_base_parameter_names, (
+                    f"--teacher-from-lora-base: {module_name} trains its base parameters {trained_base_parameter_names}, "
+                    "which the teacher's forward reads"
+                )
+        elif args.teacher_load is not None:
             self.teacher_models = load_fsdp_models(
                 args,
                 self.model_backend,
@@ -559,7 +572,14 @@ class FSDPTrainRayActor(TrainRayActor):
         # The frozen teacher runs before the training forward, so its gather never overlaps the activations.
         teacher_pred = None
         teacher_batch = prepared_batches.teacher
-        if teacher_batch is not None:
+        if teacher_batch is not None and self.teacher_is_lora_base:
+            teacher = self.models[teacher_batch.component_name]
+            # adapters off, eval mode: the forward of the teacher --teacher-load would load
+            with torch.no_grad(), teacher.disable_adapter(), eval_mode_context(teacher):
+                teacher_pred = _compute_noise_pred(teacher, teacher_batch)
+                # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
+                reshard_model(teacher)
+        elif teacher_batch is not None:
             if teacher_batch.component_name not in self.teacher_models:
                 raise ValueError("the prepared batches ask for a teacher forward, which needs --teacher-load")
             teacher = self.teacher_models[teacher_batch.component_name]

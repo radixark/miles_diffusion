@@ -545,6 +545,11 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "must be finite and positive",
             id="the flow-shift rules",
         ),
+        pytest.param(
+            "--diffusion-sde-type sde --teacher-from-lora-base",
+            "requires --teacher-load",
+            id="the LoRA-base teacher rules",
+        ),
     ],
 )
 def test_the_validators_run_on_a_parsed_command_line(parse, flags, match):
