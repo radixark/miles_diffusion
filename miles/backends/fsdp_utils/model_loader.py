@@ -60,7 +60,6 @@ def load_fsdp_models(
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
-        train_pipeline_config.postprocess_model_after_lora(model)
         model.train(trainable)
         if not trainable:
             model.requires_grad_(False)

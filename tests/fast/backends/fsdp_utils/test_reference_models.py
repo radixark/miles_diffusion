@@ -11,7 +11,7 @@
     loaded adapter r/alpha ---> IPC publication metadata (ignores CLI init defaults)
     FSDP boundary          ---> TinyBlock containing the complete LoRA projection
     checkpoint_path        ---> backend loads base; loader applies the role's LoRA
-    family hooks           ---> after build: the bare component; after LoRA: its PEFT model; both before FSDP
+    family hook            ---> the bare component, before attention backend, checkpointing, LoRA and FSDP
 
 The CPU tests exercise real PEFT checkpoint loading and the production actor forward,
 whose inputs and predictions are {"visual": tensor} stream dicts.
@@ -97,9 +97,6 @@ class TinyPipelineConfig:
         self.noise_pred_calls = []
 
     def postprocess_model_after_build(self, model):
-        pass
-
-    def postprocess_model_after_lora(self, model):
         pass
 
     def compute_noise_pred(self, *, model, latents_input, **kwargs):
@@ -340,20 +337,15 @@ def test_loaded_reference_and_teacher_are_independent_and_frozen(
                 torch.testing.assert_close(parameter, frozen_parameters_before_update[role, name])
 
 
-def test_family_hooks_run_on_the_built_component_and_on_its_lora_model_before_fsdp(
-    unsharded_model_loader, monkeypatch
-):
-    # A forward the family swaps in after LoRA would miss a PEFT-wrapped target, and one after FSDP would miss
-    # the attention backend and checkpointing set on the modules it replaces.
+def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unsharded_model_loader, monkeypatch):
+    # A forward the family swaps in after LoRA would miss a PEFT-wrapped target, and one after the attention
+    # backend and checkpointing are set would drop them on the modules it replaces.
     parallel, _ = unsharded_model_loader
     events = []
 
     class RecordingPipelineConfig(TinyPipelineConfig):
         def postprocess_model_after_build(self, model):
             events.append(("after_build", type(model).__name__))
-
-        def postprocess_model_after_lora(self, model):
-            events.append(("after_lora", type(model).__name__))
 
     class RecordingBackend(TinyBackend):
         def set_attention_backend(self, model, backend):
@@ -381,7 +373,6 @@ def test_family_hooks_run_on_the_built_component_and_on_its_lora_model_before_fs
         ("after_build", "TinyComponent"),
         ("attention_backend", "flash"),
         ("gradient_checkpointing", "TinyComponent"),
-        ("after_lora", "PeftModel"),
         ("fsdp", "PeftModel"),
     ]
 
