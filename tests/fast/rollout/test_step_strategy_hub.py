@@ -78,12 +78,12 @@ def test_trainer_backward_simulation_also_ships_the_initial_noise():
         assert ret == ([0, 1] if stop == 0 else [0, stop, stop + 1])
 
 
-def test_skipping_engine_denoising_stops_the_engine_at_step_0_with_the_noise_alone():
+def test_skipping_engine_denoising_stops_the_engine_before_step_0_with_the_noise_alone():
     """The stop step moves to the trainer, which draws the one the other modes send for the same seed."""
     skip = Namespace(dmd2_backward_simulation="trainer", dmd2_skip_engine_denoising=True)
     for seed in range(32):
         _, _, engine_stop = stop_at_random_step(
             Namespace(dmd2_backward_simulation="engine", dmd2_skip_engine_denoising=False), Sample(), 4, seed
         )
-        assert stop_at_random_step(skip, Sample(), num_steps=4, seed=seed) == (None, [0], 0)
+        assert stop_at_random_step(skip, Sample(), num_steps=4, seed=seed) == (None, [0], -1)
         assert dmd2_stop_step(seed, 4) == engine_stop

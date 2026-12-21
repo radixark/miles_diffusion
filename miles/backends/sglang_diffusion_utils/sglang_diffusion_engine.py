@@ -18,7 +18,7 @@ except ImportError:
     from sglang.srt.utils.common import kill_process_tree
 
 from miles.ray.ray_actor import RayActor
-from miles.utils.arguments import rollout_merges_lora
+from miles.utils.arguments import rollout_merges_lora, rollout_skips_dit
 from miles.utils.http_utils import get_host_info
 from miles.utils.output_store import sglang_output_store_server_args
 
@@ -398,6 +398,8 @@ def _compute_server_args(args, host, port, nccl_port):
 
     if args.use_output_store:
         kwargs.update(sglang_output_store_server_args(args, local_hostname=host.strip("[]")))
+    if rollout_skips_dit(args):
+        kwargs["skip_dit_load"] = True
     if rollout_merges_lora(args):
         kwargs["lora_target_modules"] = args.lora_target_modules
     # dit_precision / vae_precision are PipelineConfig fields, not ServerArgs, so forward them explicitly (only when changed from the class default, to avoid clobbering a subclass override).

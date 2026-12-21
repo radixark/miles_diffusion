@@ -1252,10 +1252,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--dmd2-skip-engine-denoising",
                 action="store_true",
-                help="Under --dmd2-backward-simulation trainer, the engine stops at step 0 and returns only the "
-                "initial noise: one DiT forward per sample instead of the student's steps 0..i, which only fed the "
-                "train/engine_*_mean_abs_diff drift metrics, so those are not logged. The trainer draws each sample's "
-                "stop step from its seed and takes the step grids from the model family's rollout schedule.",
+                help="Under --dmd2-backward-simulation trainer, the engine stops before step 0 "
+                "(rollout_stop_step_index=-1, zero DiT forwards) and returns only the initial noise and conditioning; "
+                "train/engine_*_mean_abs_diff drift metrics are not logged. When --eval-interval is unset, the rollout "
+                "engine skips loading DiT weights (--skip-dit-load) and skips weight sync. The trainer draws each "
+                "sample's stop step from its seed and takes the step grids from the model family's rollout schedule.",
             )
             parser.add_argument(
                 "--critic-load",
@@ -2215,9 +2216,19 @@ def validate_reference_model_args(args) -> None:
         raise ValueError("--ref-mode lora_base requires --use-lora")
 
 
+def rollout_skips_dit(args) -> bool:
+    """Whether the rollout engine never runs a DiT forward and should skip loading DiT weights."""
+    return bool(getattr(args, "dmd2_skip_engine_denoising", False) and getattr(args, "eval_interval", None) is None)
+
+
 def rollout_merges_lora(args) -> bool:
     """The rollout gets only lora_A/lora_B and merges them: with --lora-ipc-weight-sync, or LoRA without --colocate."""
-    return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
+    return (
+        args.use_lora
+        and not args.train_only
+        and not rollout_skips_dit(args)
+        and (args.lora_ipc_weight_sync or not args.colocate)
+    )
 
 
 def validate_score_centering_args(args) -> None:
@@ -2445,7 +2456,7 @@ def validate_dmd2_args(args) -> None:
         if args.dmd2_backward_simulation != "engine":
             raise ValueError("--dmd2-backward-simulation picks who samples the student of --loss-type dmd2")
         if args.dmd2_skip_engine_denoising:
-            raise ValueError("--dmd2-skip-engine-denoising stops the engine of --loss-type dmd2 at step 0")
+            raise ValueError("--dmd2-skip-engine-denoising skips engine denoising of --loss-type dmd2")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
@@ -2489,6 +2500,13 @@ def validate_dmd2_args(args) -> None:
     if args.dmd2_skip_engine_denoising and args.dmd2_backward_simulation != "trainer":
         raise ValueError(
             "--dmd2-skip-engine-denoising leaves the student's steps to the trainer: add --dmd2-backward-simulation trainer"
+        )
+    if args.dmd2_skip_engine_denoising and (
+        getattr(args, "rm_type", "none") != "none" or getattr(args, "custom_rm_path", None) is not None
+    ):
+        raise ValueError(
+            "--dmd2-skip-engine-denoising skips engine denoising and cannot decode media for a reward model; "
+            "use --rm-type none without --custom-rm-path"
         )
     # The simulation steps one sample per forward, so only one-sample micro-batches replay its step i bit for bit.
     if args.dmd2_backward_simulation == "trainer" and args.micro_batch_size != 1:

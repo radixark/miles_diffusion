@@ -17,9 +17,9 @@
     engine_x0, the initial noise as initial_latent and the timesteps and sigmas of steps 0..i as
     trajectory_timesteps and trajectory_sigmas, and no latent or x0, which the student's simulation fills.
 
-    --dmd2-skip-engine-denoising: the request stops at step 0 and returns [x_0] at [0]; the pair takes its stop step
-    from the sample's seed (dmd2_stop_step) and steps 0..i of each stream's grid from the family's rollout_step_grids,
-    whose step 0 must equal the engine's; it carries no engine x_i or x0.
+    --dmd2-skip-engine-denoising: the request stops before step 0 (stop=-1, zero DiT forwards) and returns [x_0] at
+    [0]; the pair takes its stop step from the sample's seed (dmd2_stop_step) and steps 0..i of each stream's grid from
+    the family's rollout_step_grids, whose step 0 must equal the engine's; it carries no engine x_i or x0.
     Under a shape strategy a pair carries its sample's (height, width) as resolution, under
     --diffusion-num-frames-buckets its frame count as num_frames; otherwise neither.
 """
@@ -233,11 +233,11 @@ NOISE_ONLY = Namespace(
 
 
 def _noise_only_trajectory(value, sigmas=FULL_SIGMAS, timesteps=FULL_TIMESTEPS, shape=(2, 3)):
-    """The engine stopped at step 0: the noise -value at [0] on the grid cut after sigma_0."""
+    """The engine stopped before step 0 (stop=-1): the noise -value at [0] with step-0 (t_0, sigma_0)."""
     return DiTTrajectory(
         latents=torch.full(shape, -float(value)).unsqueeze(0),
-        timesteps=torch.tensor(timesteps[:1] + [0.0]),
-        sigmas=torch.tensor(sigmas[:1] + [0.0]),
+        timesteps=torch.tensor(timesteps[:1]),
+        sigmas=torch.tensor(sigmas[:1]),
         latent_step_indices=torch.tensor([0]),
     )
 

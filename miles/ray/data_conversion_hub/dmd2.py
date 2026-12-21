@@ -132,12 +132,13 @@ def _noise_only_fields(
 def _check_noise_only_rollout(
     sample: Sample, stream_name: str, traj: DiTTrajectory | None, timesteps: torch.Tensor, sigmas: torch.Tensor
 ) -> None:
-    """The engine stopped at step 0 and returned its noise alone, at the step-0 point of the trainer's grid."""
+    """The engine stopped before step 0 and returned its noise alone, at the step-0 point of the trainer's grid."""
     returned = None if traj is None or traj.latent_step_indices is None else traj.latent_step_indices.tolist()
     if returned != [0]:
         raise ValueError(
             f"sample {sample.index} returned steps {returned} of the stream {stream_name!r}; "
-            "--dmd2-skip-engine-denoising needs a rollout stopped at step 0 that returns only the initial noise, [0]"
+            "--dmd2-skip-engine-denoising needs a 0-step rollout (rollout_stop_step_index=-1) that returns only the "
+            "initial noise, [0]"
         )
     # Step 0 is the one grid point the engine reports; it pins the trainer's grid to the engine's.
     engine_point = (float(traj.timesteps[0]), float(traj.sigmas[0]))

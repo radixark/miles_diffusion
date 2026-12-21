@@ -38,6 +38,8 @@ def add_sglang_diffusion_arguments(parser):
         "enable_return_routed_experts",
         # pinned to "manual" in _compute_server_args
         "performance_mode",
+        # owned by rollout_skips_dit(args) in _compute_server_args
+        "skip_dit_load",
     ]
 
     def new_add_argument_wrapper(*name_or_flags, **kwargs):

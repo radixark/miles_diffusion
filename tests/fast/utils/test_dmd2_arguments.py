@@ -20,6 +20,8 @@ import pytest
 
 from miles.utils.arguments import (
     resolve_dmd2_rollout_step_grids,
+    rollout_merges_lora,
+    rollout_skips_dit,
     set_default_diffusion_args,
     validate_dmd2_args,
     validate_flow_shifts,
@@ -87,7 +89,7 @@ def test_dmd2_critic_defaults_to_the_teacher_and_the_actor_lr(user, expected):
         ("critic_lr", 8e-6, "configure the critic group of --loss-type dmd2"),
         ("dmd2_pdmd", True, "projects the student update of --loss-type dmd2"),
         ("dmd2_backward_simulation", "trainer", "picks who samples the student of --loss-type dmd2"),
-        ("dmd2_skip_engine_denoising", True, "stops the engine of --loss-type dmd2 at step 0"),
+        ("dmd2_skip_engine_denoising", True, "skips engine denoising of --loss-type dmd2"),
     ],
 )
 def test_dmd2_flags_without_dmd2_are_rejected(flag, value, message):
@@ -202,6 +204,18 @@ def test_flow_shifts_that_cannot_noise_the_streams_are_rejected(overrides, messa
         ({"dmd2_backward_simulation": "trainer", "micro_batch_size": 2}, "set --micro-batch-size 1, got 2"),
         ({"dmd2_backward_simulation": "trainer", "rollout_weights": "ema"}, "does not support --rollout-weights ema"),
         ({"dmd2_skip_engine_denoising": True}, "add --dmd2-backward-simulation trainer"),
+        (
+            {"dmd2_backward_simulation": "trainer", "dmd2_skip_engine_denoising": True, "rm_type": "hps"},
+            "cannot decode media for a reward model",
+        ),
+        (
+            {
+                "dmd2_backward_simulation": "trainer",
+                "dmd2_skip_engine_denoising": True,
+                "custom_rm_path": "pkg.rm",
+            },
+            "cannot decode media for a reward model",
+        ),
     ],
 )
 def test_unsupported_dmd2_args_are_rejected(overrides, message):
@@ -269,3 +283,13 @@ def test_resolve_dmd2_rollout_step_grids_checks_streams_lengths_and_h3_shift():
 
     with pytest.raises(ValueError, match="returned 3 timesteps and 4 sigmas for --diffusion-num-steps 4"):
         resolve_dmd2_rollout_step_grids(h3_args, _WrongLength)
+
+
+def test_rollout_skips_dit_only_when_skipping_engine_denoising_without_eval():
+    assert rollout_skips_dit(Namespace(dmd2_skip_engine_denoising=True, eval_interval=None)) is True
+    assert rollout_skips_dit(Namespace(dmd2_skip_engine_denoising=True, eval_interval=10)) is False
+    assert rollout_skips_dit(Namespace(dmd2_skip_engine_denoising=False, eval_interval=None)) is False
+
+    base_lora = dict(use_lora=True, train_only=False, lora_ipc_weight_sync=True, colocate=True)
+    assert rollout_merges_lora(Namespace(**base_lora, dmd2_skip_engine_denoising=True, eval_interval=None)) is False
+    assert rollout_merges_lora(Namespace(**base_lora, dmd2_skip_engine_denoising=True, eval_interval=10)) is True
