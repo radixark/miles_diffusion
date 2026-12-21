@@ -13,7 +13,8 @@ gets its own ``rollout/reward/<name>_mean`` panel while ``--reward-key`` picks w
 on. Each named reward scores the whole batch once. Local rewards keep their own placement flags
 (``--<rm>-reward-colocate``, ``--<rm>-num-gpus-per-worker``). Weights apply to raw scores,
 whose scales differ: HPSv2.1 ~0.3, HPSv3 mu unbounded (roughly -10..16), PickScore/26 ~0.85, OCR in [0, 1],
-CLAP cosine in [-1, 1], AudioBox Aesthetics on the human 1-10 scale, default OpenAI API rubric in [0, 4].
+GenEval at most 1 and below 0 for many extra objects, CLAP cosine in [-1, 1], AudioBox Aesthetics on the human
+1-10 scale, default OpenAI API rubric in [0, 4].
 API rewards use their YAML settings and do not consume local GPU reward slots.
 """
 
@@ -26,6 +27,7 @@ from .api import custom_api_rm
 from .audiobox import audiobox_rm
 from .clap import clap_rm
 from .dover import dover_rm
+from .geneval import geneval_rm
 from .hps import hps_rm
 from .hpsv3 import hpsv3_rm
 from .ocr import ocr_rm
@@ -35,6 +37,7 @@ from .pickscore import pickscore_rm
 _REWARDS = {
     "hps": hps_rm,
     "hpsv3": hpsv3_rm,
+    "geneval": geneval_rm,
     "pickscore": pickscore_rm,
     "ocr": ocr_rm,
     "clap": clap_rm,

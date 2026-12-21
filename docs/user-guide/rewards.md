@@ -1,6 +1,6 @@
 ---
 title: Rewards
-description: Built-in reward models (PickScore, HPS, HPSv3, OCR, CLAP, DOVER, API rewards), rm_hub dispatch, and prompt data format.
+description: Built-in reward models (PickScore, HPS, HPSv3, GenEval, OCR, CLAP, DOVER, API rewards), rm_hub dispatch, and prompt data format.
 ---
 Miles-diffusion scores generated images (or video frames, or the soundtrack) after each rollout
 microgroup. Reward computation lives in `miles/rollout/rm_hub/` and is invoked
@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides global `--rm-type` |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -139,6 +139,60 @@ Example from `scripts/run_diffusion_grpo_sd3_hpsv3_sglang.py`:
 --hpsv3-num-workers 1 \
 --hpsv3-batch-size 8 \
 --hpsv3-reward-colocate
+```
+
+### GenEval (`--rm-type geneval`)
+
+Implementation: `miles/rollout/rm_hub/geneval.py`.
+
+[GenEval](https://github.com/djghosh13/geneval) checks the objects, counts, colours and positions a prompt asks for:
+
+- Detector: Mask2Former (Swin-S, COCO instances). The official mmdet checkpoint is loaded into transformers' Mask2Former,
+  so neither mmdet nor mmcv is needed
+- Colours: `openai/clip-vit-large-patch14` zero-shot over ten colours, on each object cut out on a grey background
+
+The expected objects come from the prompt row's metadata, in the format of GenEval's own prompt files; the prompt text is
+not read:
+
+```json
+{"input": "a photo of a pink dining table", "metadata": {"tag": "colors", "include": [{"class": "dining table", "count": 1, "color": "pink"}]}}
+{"input": "a photo of a bus below a cat", "metadata": {"tag": "position", "include": [{"class": "cat", "count": 1}, {"class": "bus", "count": 1, "position": ["below", 0]}]}}
+```
+
+`class` is one of GenEval's 80 names (COCO's, with `computer mouse`, `tv remote` and `computer keyboard`), and
+`position` gives the relation (`left of`, `right of`, `above`, `below`) and the index of the clause it is measured
+from. The tag `counting` raises the detection threshold from 0.3 to 0.9. A row without `tag` and `include`, or with a
+clause GenEval cannot check, is an error; `exclude` clauses are ignored, as in Flow-GRPO's reward.
+
+The reward is the partial score Flow-GRPO trains on: the mean over the asked counts, colours and positions, where a
+count or colour scores `1 − |expected − found| / expected`. It is 1 when everything matches; a count of more than twice
+the asked number scores below 0. `tests/fast-gpu/test_geneval_alignment.py` checks detections and rewards against the
+official code.
+
+Three things follow GenEval's own evaluation rather than Flow-GRPO's client and
+[reward server](https://github.com/yifan123/reward-server), so an image's reward can differ from theirs: the detector
+gets its channels in the order it was trained with, CLIP runs its own QuickGELU activation, and images are not
+compressed to JPEG first. JPEG alone changed the reward of 11 of 100 SD3.5 images, and their mean by less than 0.01.
+
+GenEval says nothing about how an image looks: trained on it alone, a model can drift to plain objects on flat
+backgrounds. Combine it with a quality reward (see [Combining rewards](#combining-rewards)).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--geneval-num-workers` | 1 | Ray actor count |
+| `--geneval-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--geneval-batch-size` | 8 | Batch size per actor call |
+| `--geneval-checkpoint-path` | None | Local copy of the mmdet `.pth`; unset downloads it from `download.openmmlab.com` |
+| `--geneval-reward-colocate` | False | Seat the `--geneval-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
+Example from `scripts/run_diffusion_grpo_sd3_geneval_pickscore_sglang.py`:
+
+```bash
+--custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
+--custom-rm-args geneval=1,pickscore=20 --reward-key weighted \
+--geneval-num-workers 1 \
+--geneval-batch-size 8 \
+--geneval-reward-colocate
 ```
 
 ### CLAP (`--rm-type clap`)
@@ -293,7 +347,7 @@ built on first use.
 directly; `--custom-rm-args` is an opaque string the framework hands to that function
 through `args`, so the function owns its own config grammar. The shipped example
 `miles/rollout/rm_hub/weighted_mixture_rm.py` reads `name=weight,name=weight`, with names
-from `hps`, `hpsv3`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `custom_api`, `openai_api`:
+from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `custom_api`, `openai_api`:
 
 ```bash
 --custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
@@ -308,7 +362,7 @@ The example returns a dict per sample (`{"hps": ..., "pickscore": ..., "weighted
 `rollout/reward/<name>_mean` panel, so the components stay visible while the sum is optimized.
 
 Weights apply to raw scores (HPSv2.1 ≈ 0.25–0.35, HPSv3 μ unbounded and roughly −10 to +16,
-PickScore/26 ≈ 0.8–0.9, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale,
+PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale,
 default OpenAI API rubric ∈ [0, 4]), so pick them with the
 scales in mind. A zero weight keeps a reward as a monitor only, e.g.
 `--custom-rm-args "hpsv3=1.0,hps=0,pickscore=0" --reward-key hpsv3` trains on HPSv3 and plots the
@@ -318,7 +372,8 @@ quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `a
 
 A shipped recipe uses it: `scripts/run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` trains SD3.5 on
 0.8 OCR + 0.2 PickScore with `--rollout-shuffle`; see [SD3](../models/sd3/sd3.md) § 5.4 for the
-recipe and numbers and § 9 for the curves. Shuffling matters more than usual there: with 8 prompts per rollout one hard
+recipe and numbers and § 9 for the curves. `scripts/run_diffusion_grpo_sd3_geneval_pickscore_sglang.py` trains on
+GenEval + 20 × PickScore. Shuffling matters more than usual there: with 8 prompts per rollout one hard
 batch moves the per-rollout mean visibly.
 
 ### OCR (`--rm-type ocr`)
@@ -383,13 +438,14 @@ generate_and_rm_microgroup()
     → all pickscore?   pickscore_rm (batched)
     → all hps?         hps_rm (batched)
     → all hpsv3?       hpsv3_rm (batched)
+    → all geneval?     geneval_rm (batched, expected objects from metadata)
     → all clap?        clap_rm (batched, scores the waveform)
     → all dover?       dover_rm (batched video clips)
     → all audiobox?    audiobox_rm (batched, scores the waveform on the selected aesthetic axis)
     → all ocr?         ocr_rm (batched, one image per actor call)
     → all custom_api?  custom_api_rm (batched, one request per actor call)
     → all openai_api?  openai_api_rm (batched, one request per actor call)
-    → else             per-sample async_rm → ocr / pickscore / hps / hpsv3 / clap / dover / audiobox / custom_api / openai_api / NotImplementedError
+    → else             per-sample async_rm → ocr / pickscore / hps / hpsv3 / geneval / clap / dover / audiobox / custom_api / openai_api / NotImplementedError
   → sample.reward = score
 
 # after the rollout, in the RolloutManager Ray actor:
@@ -424,7 +480,7 @@ file order; `--rollout-shuffle` permutes them once per epoch (seeded by `--rollo
 | Field | CLI mapping | Notes |
 |---|---|---|
 | Prompt text | `--input-key input` | Non-empty string; rows without one are skipped |
-| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override |
+| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override; `--rm-type geneval` requires `tag` and `include` |
 
 ### Dataset subsets
 
