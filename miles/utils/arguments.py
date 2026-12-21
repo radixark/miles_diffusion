@@ -2969,10 +2969,15 @@ def miles_validate_args(args):
         args.colocate = False
         args.offload_train = args.offload_rollout = False
 
-    from miles.backends.fsdp_utils.arguments import validate_hybrid_shard_args, validate_sp_args
+    from miles.backends.fsdp_utils.arguments import (
+        validate_attention_output_cache_args,
+        validate_hybrid_shard_args,
+        validate_sp_args,
+    )
 
     validate_sp_args(args)
     validate_hybrid_shard_args(args)
+    validate_attention_output_cache_args(args, cfg_cls)
 
     # Offload defaults on under --colocate; an explicit --no-offload-* is kept.
     if args.colocate:

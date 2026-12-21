@@ -354,6 +354,9 @@ def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unshar
         def enable_gradient_checkpointing(self, model):
             events.append(("gradient_checkpointing", type(model).__name__))
 
+        def enable_attention_output_cache(self, model, *, max_nbytes):
+            events.append(("attention_output_cache", type(model).__name__))
+
     def record_fsdp(model, plan, *, mesh, cpu_offload, args):
         events.append(("fsdp", type(model).__name__))
         return model
@@ -363,6 +366,7 @@ def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unshar
     args.update_weight_target_modules = ["transformer"]
     args.fsdp_attention_backend = "flash"
     args.gradient_checkpointing = True
+    args.gradient_checkpointing_attention_output_cache_gib = 1.0
     args.lora_rank, args.lora_alpha, args.lora_target_modules = 1, 2, ["proj"]
     args.lora_init_weights = "kaiming-uniform"
     model_loader.load_fsdp_models(
@@ -373,8 +377,35 @@ def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unshar
         ("after_build", "TinyComponent"),
         ("attention_backend", "flash"),
         ("gradient_checkpointing", "TinyComponent"),
+        ("attention_output_cache", "TinyComponent"),
         ("fsdp", "PeftModel"),
     ]
+
+
+def test_the_attention_output_cache_budget_reaches_the_trainable_models_alone(unsharded_model_loader):
+    """A flag that parsed and never reached the backend would keep nothing without a word; a frozen model has no
+    backward to keep anything for."""
+    parallel, _ = unsharded_model_loader
+    cache_max_nbytes = []
+
+    class CachingBackend(TinyBackend):
+        def enable_gradient_checkpointing(self, model):
+            pass
+
+        def enable_attention_output_cache(self, model, *, max_nbytes):
+            cache_max_nbytes.append(max_nbytes)
+
+    args, backend, config = make_model_loader_args(), CachingBackend(), TinyPipelineConfig()
+    args.use_lora = False
+    args.gradient_checkpointing = True
+    args.gradient_checkpointing_attention_output_cache_gib = 1.5
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="actor", lora_adapter_paths=None, trainable=True
+    )
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="reference", lora_adapter_paths=None
+    )
+    assert cache_max_nbytes == [3 * 2**29] * len(args.update_weight_target_modules)
 
 
 def test_lora_base_forward_restores_adapters_and_actor_gradients(tmp_path, unsharded_model_loader):

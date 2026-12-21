@@ -15,7 +15,8 @@ Onboarding a model family:
   - ``loading.py`` — checkpoint resolution/materialization and ``load_component``
   - ``modeling.py`` — ``enable_gradient_checkpointing``,
     optional ``flash_attention_entrypoints`` /
-    ``required_flash_kernel_label`` for deterministic flash patching
+    ``required_flash_kernel_label`` for deterministic flash patching,
+    optional ``enable_attention_output_cache``
   - ``parallel_plan.py`` — ``FSDP_PARALLEL_PLAN``,
     ``sequence_parallel_plan``
   - ``attention.py`` — ``set_attention_backend``

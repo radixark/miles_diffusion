@@ -101,6 +101,12 @@ class BaseModelBackend(abc.ABC):
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         raise NotImplementedError
 
+    def enable_attention_output_cache(self, model: torch.nn.Module, *, max_nbytes: int) -> None:
+        """Under gradient checkpointing, let each training forward of ``model`` keep up to ``max_nbytes`` of its
+        blocks' attention outputs for their recomputation. Implemented by a family that declares
+        ``attention_output_cache_backends``."""
+        raise NotImplementedError(f"{type(self).__name__} has no attention output cache")
+
     @abc.abstractmethod
     def fsdp_parallel_plan(self, model: torch.nn.Module) -> FSDPParallelPlan:
         raise NotImplementedError
@@ -163,6 +169,9 @@ class MilesModelBackend(BaseModelBackend):
 
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         self._pkg.modeling.enable_gradient_checkpointing(model)
+
+    def enable_attention_output_cache(self, model: torch.nn.Module, *, max_nbytes: int) -> None:
+        self._pkg.modeling.enable_attention_output_cache(model, max_nbytes=max_nbytes)
 
     def fsdp_parallel_plan(self, model: torch.nn.Module) -> FSDPParallelPlan:
         return self._pkg.parallel_plan.FSDP_PARALLEL_PLAN

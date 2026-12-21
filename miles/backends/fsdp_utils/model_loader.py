@@ -56,6 +56,10 @@ def load_fsdp_models(
             model_backend.set_attention_backend(model, args.fsdp_attention_backend)
         if trainable and args.gradient_checkpointing:
             model_backend.enable_gradient_checkpointing(model)
+            if args.gradient_checkpointing_attention_output_cache_gib > 0:
+                model_backend.enable_attention_output_cache(
+                    model, max_nbytes=int(args.gradient_checkpointing_attention_output_cache_gib * 2**30)
+                )
         if lora_adapter_paths is not None:
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
