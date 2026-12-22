@@ -64,3 +64,9 @@ def test_rewards_match_official(scorer, reference, images):
     official = [sample["reward"] for sample in reference]
     assert [scorer([image], [spec])[0] for image, spec in zip(images, specs, strict=True)] == pytest.approx(official)
     assert scorer(images, specs) == pytest.approx(official)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
