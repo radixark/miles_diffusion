@@ -239,6 +239,7 @@ def _sft_pairs(ctx, pairs):
         {
             "latent": pair["x0"],
             "cond_kwargs": config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, ctx.device),
+            "sample_index": pair["sample_index"],
         }
         for pair in pairs
     ]
@@ -282,8 +283,9 @@ def test_last_step_draws_from_the_scoring_range():
 
 @pytest.mark.parametrize("optim_step_idx", [0, CRITIC_STEPS - 1])
 def test_a_sample_seeded_critic_draw_follows_the_sample(optim_step_idx):
-    """--dmd2-critic-draw-seed sample: a pair draws the same grid point and noise alone, on another rank and at another
-    micro-batch position, as --train-balance-microbatches-by-length may place it."""
+    """--dmd2-critic-draw-seed sample: delegates to sft_batch(..., seed_by_sample=True), so a pair draws the same grid
+    point and noise alone, on another rank and at another micro-batch position, as
+    --train-balance-microbatches-by-length may place it."""
     ctx = _two_stream_ctx(["visual", "audio"])
     ctx.args.dmd2_critic_draw_seed = "sample"
     pairs = _pairs(3, with_neg=False)
@@ -291,35 +293,30 @@ def test_a_sample_seeded_critic_draw_follows_the_sample(optim_step_idx):
         pair["x0"]["audio"] = torch.randn(AUDIO_SHAPE, generator=torch.Generator().manual_seed(50 + n))
 
     together = dmd2.prepare_critic_batch(ctx, pairs, microbatch_id=0, optim_step_idx=optim_step_idx).actor
+    expected = sft_batch(
+        ctx,
+        _sft_pairs(ctx, pairs),
+        microbatch_id=0,
+        optim_step_idx=optim_step_idx,
+        grid_index_range=(20, 980) if optim_step_idx == CRITIC_STEPS - 1 else None,
+        seed_by_sample=True,
+    )
+    for stream_name in ("visual", "audio"):
+        assert torch.equal(together.latents[stream_name], expected.latents[stream_name])
+        assert torch.equal(together.timesteps[stream_name], expected.timesteps[stream_name])
+        assert torch.equal(together.extras["target"][stream_name], expected.extras["target"][stream_name])
+        assert torch.equal(together.extras["sigmas"][stream_name], expected.extras["sigmas"][stream_name])
+
     for position, pair in enumerate(pairs):
         alone = dmd2.prepare_critic_batch(
             dataclasses.replace(ctx, dp_rank=3), [pair], microbatch_id=7, optim_step_idx=optim_step_idx
         ).actor
-        for draws in (
-            lambda batch: batch.latents,
-            lambda batch: batch.timesteps,
-            lambda batch: batch.extras["target"],
-        ):
-            for stream_name in ("visual", "audio"):
-                assert torch.equal(draws(alone)[stream_name][0], draws(together)[stream_name][position])
-
-    # sft_batch's corruption, one grid index shared by the streams, and the scoring range on the last step
-    sigmas = together.extras["sigmas"]
-    for stream_name in ("visual", "audio"):
-        x0 = torch.stack([pair["x0"][stream_name] for pair in pairs])
-        noise = together.extras["target"][stream_name] + x0
-        sigma = sigmas[stream_name].view(-1, *([1] * (x0.ndim - 1)))
-        torch.testing.assert_close(together.latents[stream_name], (1 - sigma) * x0 + sigma * noise)
-    torch.testing.assert_close(_unshifted(sigmas["visual"], FLOW_SHIFT), _unshifted(sigmas["audio"], AUDIO_FLOW_SHIFT))
-    if optim_step_idx == CRITIC_STEPS - 1:
-        grid = FlowNoiseSchedule.shifted(FLOW_SHIFT, 1000).sigmas
-        assert set(sigmas["visual"].tolist()) <= set(grid[20:981].tolist())
-    # neighbouring samples and other rollouts draw anew
-    assert not torch.equal(together.extras["target"]["visual"][0], together.extras["target"]["visual"][1])
-    other_rollout = dmd2.prepare_critic_batch(
-        dataclasses.replace(ctx, rollout_id=ctx.rollout_id + 1), pairs, microbatch_id=0, optim_step_idx=optim_step_idx
-    ).actor
-    assert not torch.equal(other_rollout.extras["target"]["visual"], together.extras["target"]["visual"])
+        for stream_name in ("visual", "audio"):
+            assert torch.equal(alone.latents[stream_name][0], together.latents[stream_name][position])
+            assert torch.equal(alone.timesteps[stream_name][0], together.timesteps[stream_name][position])
+            assert torch.equal(
+                alone.extras["target"][stream_name][0], together.extras["target"][stream_name][position]
+            )
 
 
 def test_score_sigma_range_bounds_the_unshifted_sigma():
