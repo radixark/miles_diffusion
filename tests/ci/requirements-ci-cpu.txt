@@ -23,6 +23,7 @@ interegular==0.3.3
 ipython==9.17.1
 jsonschema==4.26.0
 llguidance==1.8.0
+meteorjson==3.13.0
 mistral-common==1.11.7
 modelscope==1.39.1
 msgspec==0.21.1
