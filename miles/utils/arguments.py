@@ -263,6 +263,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--fsdp-frozen-params-in-forward-dtype",
+                action="store_true",
+                help=(
+                    "Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype "
+                    "the forward reads them in, cast once at load, instead of --fsdp-master-dtype: the same "
+                    "forward values from half the memory under an fp32 master and a bf16 forward. Trainable "
+                    "parameters and their optimizer state keep --fsdp-master-dtype."
+                ),
+            )
+            parser.add_argument(
                 "--fsdp-flow-shift",
                 type=parse_stream_flow_shifts,
                 default=None,
@@ -993,6 +1003,19 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--train-balance-microbatches-by-length",
+                action="store_true",
+                default=False,
+                help=(
+                    "--loss-type dmd2: within each optimizer step, deal the step's samples to the DP ranks and "
+                    "micro-batch positions in order of train sequence length, which the model family reports "
+                    "(H3), so the ranks run micro-batches of similar length in lockstep. Every step trains on the "
+                    "samples it trains on without this flag; only the rank and position each sample takes changes, "
+                    "and with it the order gradients are summed in. With --dmd2-critic-draw-seed sample every "
+                    "sample also keeps the critic's noise."
+                ),
+            )
+            parser.add_argument(
                 "--diffusion-train-iter-order",
                 type=str,
                 default="sample_major",
@@ -1231,6 +1254,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "forward, drawn in --dmd2-score-sigma-range, is the critic's score, so only the teacher's forward "
                 "is added. original: tianweiy/DMD2's order, a separate draw and critic forward on those samples "
                 "before the critic trains on them, which costs a critic forward per scored sample.",
+            )
+            parser.add_argument(
+                "--dmd2-critic-draw-seed",
+                type=str,
+                choices=["microbatch", "sample"],
+                default="microbatch",
+                help="What seeds the DMD2 critic's draws (grid point and noise). microbatch: the micro-batch number "
+                "and DP rank, as SFT seeds them. sample: the sample index, so a sample draws the same on any rank and "
+                "at any micro-batch position, which --train-balance-microbatches-by-length moves it between.",
             )
             parser.add_argument(
                 "--dmd2-pdmd",
@@ -2487,6 +2519,29 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
+def validate_frozen_params_in_forward_dtype_args(args) -> None:
+    if not args.fsdp_frozen_params_in_forward_dtype:
+        return
+    if not args.use_lora and args.ref_load is None and args.teacher_load is None:
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype has nothing to store: this run has no LoRA base and no frozen "
+            "teacher or reference model (no --use-lora, --teacher-load or --ref-load)"
+        )
+    # A narrower master rounds the checkpoint before the forward dtype does; a load straight into the forward dtype
+    # would skip that rounding.
+    if args.fsdp_master_dtype != "fp32":
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype casts frozen parameters down from an fp32 master, got "
+            f"--fsdp-master-dtype {args.fsdp_master_dtype}"
+        )
+    if args.use_lora and not args.train_only and not rollout_merges_lora(args):
+        raise ValueError(
+            "--fsdp-frozen-params-in-forward-dtype: this weight sync merges the adapters into the base weights in "
+            "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
+            "--lora-ipc-weight-sync, or drop the flag"
+        )
+
+
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
     """--fsdp-flow-shift's values, and under DMD2, whose critic noises every stream, a shift for each of them."""
     shifts = args.fsdp_flow_shift or {}
@@ -2505,6 +2560,8 @@ def validate_dmd2_args(args) -> None:
             raise ValueError("--critic-load and --critic-lr configure the critic group of --loss-type dmd2")
         if args.dmd2_pdmd:
             raise ValueError("--dmd2-pdmd projects the student update of --loss-type dmd2")
+        if args.dmd2_critic_draw_seed != "microbatch":
+            raise ValueError("--dmd2-critic-draw-seed seeds the critic of --loss-type dmd2")
         return
     if args.teacher_load is None:
         raise ValueError("--loss-type dmd2 requires --teacher-load to score the student's samples")
@@ -2544,6 +2601,35 @@ def validate_dmd2_args(args) -> None:
             f"--dmd2-critic-steps-per-rollout {critic_steps} must be >= 1 and split each of the {dp_size} DP "
             f"shards of the {args.global_batch_size} samples per rollout into whole --micro-batch-size "
             f"{args.micro_batch_size} micro-batches"
+        )
+
+
+def validate_train_balance_args(args, cfg_cls) -> None:
+    """--train-balance-microbatches-by-length re-deals DMD2's one train pair per sample, sorted by what ``cfg_cls``
+    reports as each sample's train sequence length."""
+    if not args.train_balance_microbatches_by_length:
+        return
+    from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
+
+    if args.loss_type != "dmd2":
+        raise ValueError(
+            "--train-balance-microbatches-by-length deals the one train pair per sample of --loss-type dmd2; it is "
+            f"untested with --loss-type {args.loss_type}"
+        )
+    if args.micro_batch_size_sample is not None:
+        raise ValueError(
+            "--train-balance-microbatches-by-length deals whole micro-batches of --micro-batch-size samples; drop "
+            "--micro-batch-size-sample / --micro-batch-size-tstep, whose tiles it would scatter"
+        )
+    if args.use_output_store:
+        raise ValueError(
+            "--train-balance-microbatches-by-length sorts by the rollout cond the rollout manager holds, which "
+            "--use-output-store leaves in the store until the trainer reads it; drop one of them"
+        )
+    if cfg_cls.train_sequence_length.__func__ is TrainPipelineConfig.train_sequence_length.__func__:
+        raise ValueError(
+            f"{cfg_cls.__name__} does not report a sample's train sequence length (train_sequence_length), which "
+            "--train-balance-microbatches-by-length sorts by"
         )
 
 
@@ -2916,6 +3002,7 @@ def miles_validate_args(args):
     validate_score_centering_args(args)
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
+    validate_train_balance_args(args, cfg_cls)
     if args.use_lora and args.lora_target_modules is None:
         args.lora_target_modules = list(cfg_cls.lora_target_modules)
 
@@ -3223,6 +3310,8 @@ def miles_validate_args(args):
 
     validate_dmd2_args(args)
     validate_teacher_from_lora_base_args(args)
+    # after --load-debug-rollout-data has set train_only: such a run syncs no weights
+    validate_frozen_params_in_forward_dtype_args(args)
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:

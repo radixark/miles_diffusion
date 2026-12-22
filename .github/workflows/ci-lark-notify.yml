@@ -40,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           sparse-checkout: .github/workflows/scripts
       - uses: actions/setup-python@v5
         with:

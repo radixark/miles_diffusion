@@ -39,6 +39,19 @@ def select_component(
     return component_name, model, torch.tensor(served, device=device)
 
 
+def _build_stream_generators(
+    stream_names: list[str], device: torch.device, seed_parts: tuple
+) -> dict[str, torch.Generator]:
+    # The visual stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
+    # name, so adding a stream never changes another stream's noise.
+    return {
+        stream_name: torch.Generator(device=device).manual_seed(
+            stable_hash(*seed_parts) if stream_name == "visual" else stable_hash(*seed_parts, stream_name)
+        )
+        for stream_name in stream_names
+    }
+
+
 def sft_batch(
     ctx: DiffusionLossContext,
     batch: list[dict],
@@ -48,21 +61,24 @@ def sft_batch(
     pad_to_len: int | None = None,
     grid_index_range: tuple[int, int] | None = None,
     draw: str = "sample",
+    seed_by_sample: bool = False,
 ) -> PreparedBatch:
     """Corrupt every latent stream at one shared grid index, each through its own shifted grid; CFG-free cached cond.
 
     The visual grid picks the DiT component and the index is drawn uniformly from the points it serves, within
     ``grid_index_range`` (inclusive) when given. Sharing the index pairs the streams' sigmas as inference steps them,
-    one step index read through each stream's shift. ``microbatch_id`` seeds the draws and ``draw`` names the draw:
-    a second draw on the same micro-batch (DMD2's scoring draw) passes its own name and gets its own noise.
-    ``optim_step_idx`` is part of every prepare hook's signature and unused here.
+    one step index read through each stream's shift. ``microbatch_id`` and ``ctx.dp_rank`` seed the draws by default;
+    ``seed_by_sample=True`` seeds each pair by its ``sample_index`` instead, so a sample draws the same on any rank
+    and at any micro-batch position. ``draw`` names the draw: a second draw on the same micro-batch (DMD2's scoring
+    draw) passes its own name and gets its own noise. ``optim_step_idx`` is part of every prepare hook's signature and
+    unused here.
     """
     device = ctx.device
     config = ctx.train_pipeline_config
     bsz = len(batch)
-    stream_names = set(batch[0]["latent"])
-    if any(set(pair["latent"]) != stream_names for pair in batch):
-        raise ValueError(f"Every sample in an SFT microbatch must have the latent streams {sorted(stream_names)}")
+    stream_names = sorted(batch[0]["latent"])
+    if any(sorted(pair["latent"]) != stream_names for pair in batch):
+        raise ValueError(f"Every sample in an SFT microbatch must have the latent streams {stream_names}")
 
     noise_schedules = {
         stream_name: FlowNoiseSchedule.shifted(ctx.args.fsdp_flow_shift[stream_name], config.num_train_timesteps)
@@ -74,25 +90,64 @@ def sft_batch(
     if grid_index_range is not None:
         visual_pool = visual_pool[(visual_pool >= grid_index_range[0]) & (visual_pool <= grid_index_range[1])]
 
-    # The visual stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
-    # name, so adding a stream never changes another stream's noise.
-    seed_parts = (draw, int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
-    generators = {
-        stream_name: torch.Generator(device=device).manual_seed(
-            stable_hash(*seed_parts) if stream_name == "visual" else stable_hash(*seed_parts, stream_name)
+    x0_by_stream = {
+        stream_name: torch.stack([pair["latent"][stream_name] for pair in batch]).to(
+            device=device, dtype=torch.float32
         )
         for stream_name in stream_names
     }
-    idx = visual_pool[torch.randint(len(visual_pool), (bsz,), device=device, generator=generators["visual"])]
+    if seed_by_sample:
+        generators_by_pair = [
+            _build_stream_generators(
+                stream_names, device, (draw, int(ctx.args.seed), ctx.rollout_id, "sample", pair["sample_index"])
+            )
+            for pair in batch
+        ]
+        idx = visual_pool[
+            torch.cat(
+                [
+                    torch.randint(len(visual_pool), (1,), device=device, generator=generators["visual"])
+                    for generators in generators_by_pair
+                ]
+            )
+        ]
+        noise_by_stream = {
+            stream_name: torch.stack(
+                [
+                    torch.randn(
+                        x0_by_stream[stream_name].shape[1:],
+                        device=device,
+                        dtype=torch.float32,
+                        generator=generators[stream_name],
+                    )
+                    for generators in generators_by_pair
+                ]
+            )
+            for stream_name in stream_names
+        }
+    else:
+        generators = _build_stream_generators(
+            stream_names, device, (draw, int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
+        )
+        idx = visual_pool[torch.randint(len(visual_pool), (bsz,), device=device, generator=generators["visual"])]
+        noise_by_stream = {
+            stream_name: torch.randn(
+                x0_by_stream[stream_name].shape,
+                device=device,
+                dtype=torch.float32,
+                generator=generators[stream_name],
+            )
+            for stream_name in stream_names
+        }
 
     latents, timesteps, sigmas, targets = {}, {}, {}, {}
-    for stream_name in sorted(stream_names):
-        x0 = torch.stack([pair["latent"][stream_name] for pair in batch]).to(device=device, dtype=torch.float32)
+    for stream_name in stream_names:
+        x0 = x0_by_stream[stream_name]
+        noise = noise_by_stream[stream_name]
         noise_schedule = noise_schedules[stream_name]
         timesteps[stream_name] = noise_schedule.timesteps.to(device=device, dtype=torch.float32)[idx]
         sigmas[stream_name] = noise_schedule.sigmas.to(device=device, dtype=torch.float32)[idx]
 
-        noise = torch.randn(x0.shape, device=device, dtype=torch.float32, generator=generators[stream_name])
         sigma_exp = sigmas[stream_name].view(bsz, *([1] * (x0.ndim - 1)))
         latents[stream_name] = (1.0 - sigma_exp) * x0 + sigma_exp * noise
         targets[stream_name] = noise - x0

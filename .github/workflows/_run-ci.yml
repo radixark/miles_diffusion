@@ -16,6 +16,11 @@ name: CI Job
 
 on:
   workflow_call:
+    secrets:
+      HF_TOKEN:
+        required: false
+      WANDB_API_KEY:
+        required: false
     inputs:
       execute_command:
         type: string
@@ -91,10 +96,6 @@ jobs:
     env:
       PYTHONPATH: ${{ github.workspace }}
       GITHUB_COMMIT_NAME: ${{ inputs.ref || github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}
-      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
-      # Gated models (e.g. stabilityai/stable-diffusion-3.5-medium for the SD3
-      # e2e) need an HF token with repo access; unset for public-model tests.
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       # Mooncake's whitelist of RDMA devices: only bond0's is reachable through ci-roce, and a transfer that
       # tries any of the other seven fails.
       MC_MS_FILTERS: mlx5_bond_0
@@ -102,6 +103,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # release CI: github.sha is the main tip the cut was dispatched on
           ref: ${{ inputs.ref || (github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha) }}
 
@@ -185,6 +187,10 @@ jobs:
           SGLANG_PR: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           SGLANG_REPO: ${{ steps.resolve-refs.outputs.sglang_repo }}
         run: |
+          # The GPU image predates SGLang's meteorjson import. Older release refs may lack the CPU pin.
+          if grep -q '^meteorjson==' tests/ci/requirements-ci-cpu.txt; then
+            pip install --no-deps --break-system-packages -c tests/ci/requirements-ci-cpu.txt meteorjson
+          fi
           # The image ships sglang editable at /sgl-workspace/sglang. Fetch by
           # explicit URL so
           # `ci-sglang-repo:` overrides work regardless of the checkout's
@@ -204,6 +210,10 @@ jobs:
 
       - name: Run tests
         shell: bash
+        # Only test execution needs gated model access and experiment logging.
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
         run: ${{ inputs.execute_command }}
 
       - name: Upload recorded standards
@@ -238,6 +248,7 @@ jobs:
       - name: Checkout miles-diffusion
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # release CI: github.sha is the main tip the cut was dispatched on
           ref: ${{ inputs.ref || (github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha) }}
 
@@ -299,6 +310,7 @@ jobs:
       - name: Checkout sglang
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: ${{ steps.resolve-refs.outputs.sglang_repo }}
           ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           path: sglang

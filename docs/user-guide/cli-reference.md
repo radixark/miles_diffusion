@@ -140,6 +140,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--train-backend` | enum | `fsdp` | Only value. |
 | `--fsdp-master-dtype` | enum | `fp32` | `fp32` / `bf16` / `fp16`. Load, shard, and optimizer-state precision. |
 | `--fsdp-reduce-dtype` | enum | `fp32` | `bf16` matches flow_grpo's all-bf16 policy but adds cross-rank add-noise. |
+| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
 | `--diffusion-forward-dtype` | enum | `bf16` | `bf16` / `fp16` / `fp32`. |
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
@@ -246,6 +247,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--micro-batch-size-tstep` | int | – | 2D: SDE timesteps per tile. Set with the above. |
 | `--diffusion-train-iter-order` | enum | `sample_major` | `sample_major` / `timestep_major`. Tile visit order; only meaningful with the 2D pair. |
 | `--train-dp-split-mode` | enum | `contiguous` | `contiguous` lets a micro-batch reproduce a rollout microgroup exactly; `stride` deals samples round-robin, which balances the ranks when samples of different prompts differ in cost. |
+| `--train-balance-microbatches-by-length` | flag | off | `dmd2` only, on a family that reports each sample's train sequence length (H3): after the DP split, deals each optimizer step's samples to the ranks and micro-batch positions longest first, so the micro-batches FSDP runs in lockstep hold samples of similar length. Each step keeps its samples. Not with `--micro-batch-size-sample` or `--use-output-store`. |
 | `--num-rollout` | int | – | Required unless `--num-epoch` is set. |
 | `--num-epoch` | int | – | |
 | `--start-rollout-id` | int | – | Resumed from `--load` when unset. |
@@ -303,6 +305,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through each stream's `--fsdp-flow-shift`. The default is the reference DMD2 range. |
 | `--dmd2-critic-loss-space` | str | `velocity` | `velocity` or `x0`: the space of the critic's flow-matching loss. `x0` regresses x0 = x_σ − σ·v, which weights the velocity MSE by σ². |
 | `--dmd2-critic-scoring` | str | `reuse-critic-step` | How the critic scores its last step's samples. `reuse-critic-step`: that step's training forward, drawn in `--dmd2-score-sigma-range`, is the score. `original`: the reference's separate draw and critic forward before the critic trains on them (one more critic forward per scored sample). |
+| `--dmd2-critic-draw-seed` | str | `microbatch` | What seeds the critic's grid point and noise. `microbatch`: the micro-batch number and DP rank, as SFT seeds them. `sample`: the sample index, so a sample draws the same wherever `--train-balance-microbatches-by-length` places it. |
 | `--dmd2-pdmd` | flag | off | PDMD (arXiv:2609.35768): per sample and distilled stream, the student update loses its component along the critic's x0 minus the student's sample, an estimate of the critic's own error. Logs the share of the update norm that is kept as `train/dmd2_grad_kept_norm_ratio` (also `_step{i}` and, with several distilled streams, `_<stream>`). |
 | `--critic-load` | str | `--teacher-load` | `dmd2` only: HF pipeline checkpoint the critic starts from. Its checkpoints go to the sibling `<--save>_critic` dir. |
 | `--critic-lr` | float | `--lr` | `dmd2` only: the critic's learning rate. |

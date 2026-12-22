@@ -43,9 +43,7 @@ def prepare_critic_batch(
             ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
         )
         return PreparedBatches(actor=scoring, teacher=_teacher_batch(ctx, batch, scoring, pad_to_len=pad_to_len))
-    sft = sft_batch(
-        ctx, _sft_pairs(ctx, batch), microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len
-    )
+    sft = _critic_draw(ctx, batch, microbatch_id=microbatch_id, optim_step_idx=optim_step_idx, pad_to_len=pad_to_len)
     if not _is_scored_before_training(ctx, optim_step_idx):
         return PreparedBatches(actor=sft)
     # Its own draw on this micro-batch, one no training forward shares.
@@ -67,14 +65,37 @@ def scoring_batch(
     draw: str = "sample",
 ) -> PreparedBatch:
     """The critic's SFT draw on the student's x0 at grid points in --dmd2-score-sigma-range."""
+    return _critic_draw(
+        ctx,
+        batch,
+        microbatch_id=microbatch_id,
+        optim_step_idx=optim_step_idx,
+        pad_to_len=pad_to_len,
+        grid_index_range=_score_grid_index_range(ctx),
+        draw=draw,
+    )
+
+
+def _critic_draw(
+    ctx: DiffusionLossContext,
+    batch: list[dict],
+    *,
+    microbatch_id: int,
+    optim_step_idx: int,
+    pad_to_len: int | None,
+    grid_index_range: tuple[int, int] | None = None,
+    draw: str = "sample",
+) -> PreparedBatch:
+    """sft_batch on the student's x0 of ``batch``, seeded as --dmd2-critic-draw-seed says."""
     return sft_batch(
         ctx,
         _sft_pairs(ctx, batch),
         microbatch_id=microbatch_id,
         optim_step_idx=optim_step_idx,
         pad_to_len=pad_to_len,
-        grid_index_range=_score_grid_index_range(ctx),
+        grid_index_range=grid_index_range,
         draw=draw,
+        seed_by_sample=ctx.args.dmd2_critic_draw_seed == "sample",
     )
 
 
@@ -84,6 +105,7 @@ def _sft_pairs(ctx: DiffusionLossContext, batch: list[dict]) -> list[dict]:
         {
             "latent": pair["x0"],
             "cond_kwargs": config.prepare_cond_kwargs(pair["denoising_env"].pos_cond_kwargs, ctx.device),
+            "sample_index": pair["sample_index"],
         }
         for pair in batch
     ]

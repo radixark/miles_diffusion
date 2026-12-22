@@ -26,7 +26,7 @@ What each test pins:
   TestSftLossFormula    exact-velocity zero loss, unit offset, sigma buckets partition the loss,
                         --log-loss-sigma-bucket 0 on single-stream pairs emits only the loss
   TestJointStreams      each stream on its own --fsdp-flow-shift grid at the shared index, noise independent
-                        across streams,
+                        across streams, seed_by_sample follows each pair across rank and microbatch position,
                         per-stream MSE normalization, per-stream metrics bucketed by their own sigma,
                         an unpredicted or unsupervised stream adds no loss,
                         rank-aligned expert choice, shape/stream-set rejection
@@ -346,6 +346,53 @@ class TestJointStreams:
         for name in ("visual", "audio"):
             assert torch.equal(first.extras["target"][name], second.extras["target"][name])
             assert torch.equal(first.timesteps[name], second.timesteps[name])
+
+    def test_seed_by_sample_follows_each_pair_across_rank_and_position(self):
+        """seed_by_sample=True draws the same grid index and noise for a pair on any rank and at any position."""
+        ctx = _ctx({"transformer": nn.Identity()}, config=_SingleConfig())
+        batch = [{**pair, "sample_index": 100 + n} for n, pair in enumerate(_joint_batch(3))]
+
+        together = sft_batch(
+            ctx, batch, microbatch_id=0, optim_step_idx=0, grid_index_range=(20, 980), seed_by_sample=True
+        )
+        for position, pair in enumerate(batch):
+            alone = sft_batch(
+                dataclasses.replace(ctx, dp_rank=3),
+                [pair],
+                microbatch_id=7,
+                optim_step_idx=0,
+                grid_index_range=(20, 980),
+                seed_by_sample=True,
+            )
+            for stream_name in ("visual", "audio"):
+                assert torch.equal(alone.latents[stream_name][0], together.latents[stream_name][position])
+                assert torch.equal(alone.timesteps[stream_name][0], together.timesteps[stream_name][position])
+                assert torch.equal(
+                    alone.extras["target"][stream_name][0], together.extras["target"][stream_name][position]
+                )
+
+        grid = FlowNoiseSchedule.shifted(FLOW_SHIFT, NUM_TRAIN_TIMESTEPS).sigmas
+        assert set(together.extras["sigmas"]["visual"].tolist()) <= set(grid[20:981].tolist())
+        assert not torch.equal(together.extras["target"]["visual"][0], together.extras["target"]["visual"][1])
+        other_draw = sft_batch(
+            ctx,
+            batch,
+            microbatch_id=0,
+            optim_step_idx=0,
+            grid_index_range=(20, 980),
+            draw="scoring",
+            seed_by_sample=True,
+        )
+        other_rollout = sft_batch(
+            dataclasses.replace(ctx, rollout_id=ctx.rollout_id + 1),
+            batch,
+            microbatch_id=0,
+            optim_step_idx=0,
+            grid_index_range=(20, 980),
+            seed_by_sample=True,
+        )
+        for other in (other_draw, other_rollout):
+            assert not torch.equal(other.extras["target"]["visual"], together.extras["target"]["visual"])
 
     def test_loss_averages_each_stream_over_its_own_size(self):
         # visual (96 elements) off by 1, audio (12 elements) off by 2: per pair 1 + 4, not a size-weighted mix.

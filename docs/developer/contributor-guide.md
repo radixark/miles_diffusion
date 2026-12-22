@@ -181,6 +181,11 @@ YAML / case-conflict / large-file / private-key checks and `requirements-txt-fix
   here exists because of a specific numeric mismatch, and the comment recording *which* mismatch
   is the most valuable line in the file.
 
+On an open PR from a branch in this repository, a maintainer with write access can post a new
+`/run-lint` or `/tag-run-lint` comment to run the hooks and push fixes. If the branch changed
+in the same second as the comment or later, review the new commit and comment again. The bot
+only pushes if the branch still points to the checked commit. On forks, run the hooks locally.
+
 ## Docker changes
 
 A PR touching `docker/Dockerfile`, `docker/build.py` or `requirements.txt` triggers an image build; every GPU suite

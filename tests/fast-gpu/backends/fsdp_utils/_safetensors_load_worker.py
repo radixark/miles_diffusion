@@ -1,6 +1,7 @@
 """Two ranks read their own halves of a safetensors checkpoint.
 
     files hold the state dict   --> both ranks on meta --> rows [0:2] on rank 0, rows [2:4] on rank 1, GPU or CPU offload
+                                    in fp32 shards, or in bf16 ones when frozen parameters take the forward dtype
                                     a buffer no file holds --> the value this rank's constructor computed
     another name in the files   --> ValueError on both ranks
     another name on rank 1 only --> the same error on both ranks: the ranks agree before either reads
@@ -36,16 +37,18 @@ class RankTaggedBackend(FileBackend):
         return model
 
 
-def load(mesh, path, cpu_offload):
+def load(mesh, path, cpu_offload, stored_dtype=torch.float32):
     parallel = SimpleNamespace(get_mesh=lambda name: mesh, get_optional_mesh=lambda name: None)
     args, backend = make_model_loader_args(), RankTaggedBackend()
     args.use_lora = False
+    if stored_dtype == torch.bfloat16:
+        args.diffusion_forward_dtype, args.fsdp_frozen_params_in_forward_dtype = "bf16", True
     models = load_fsdp_models(
         args, backend, TinyPipelineConfig(), parallel, checkpoint_path=str(path), cpu_offload=cpu_offload
     )
     for model in models.values():
         shard = model.block.proj.weight.to_local()
-        assert shard.shape == (2, 3) and shard.dtype == torch.float32
+        assert shard.shape == (2, 3) and shard.dtype == stored_dtype
         assert shard.device.type == ("cpu" if cpu_offload else "cuda")
         assert model.forward_count.device.type == "cuda" and model.forward_count.item() == 0
         assert model.built_on_rank.device.type == "cuda" and model.built_on_rank.item() == dist.get_rank()
@@ -71,6 +74,11 @@ def main():
             assert torch.equal(model.block.proj.weight.to_local().cpu(), expected[2 * rank : 2 * rank + 2])
             with torch.no_grad():
                 torch.testing.assert_close(model(inputs).cpu(), (inputs.cpu() @ expected.T).tanh())
+        # frozen parameters stored in the forward dtype: each rank reads its slice into bf16 shards
+        models, _ = load(mesh, root / "state", cpu_offload, stored_dtype=torch.bfloat16)
+        for component, model in models.items():
+            expected = saved_weight(component)[2 * rank : 2 * rank + 2]
+            assert torch.equal(model.block.proj.weight.to_local().cpu(), expected)
 
         for path in ("renamed", "renamed" if rank == 1 else "state"):
             # Both ranks raise, also when only rank 1's copy holds another name: rank 0 must not enter the read alone.
