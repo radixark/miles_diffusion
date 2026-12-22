@@ -377,6 +377,7 @@ def test_ref2va_dmd2_pair_feeds_the_student_and_the_critic_the_reference_rows():
             dmd2_score_sigma_range=[0.02, 0.98],
             dmd2_critic_loss_space="x0",
             dmd2_critic_scoring="reuse-critic-step",
+            dmd2_critic_draw_seed="microbatch",
         ),
         forward_dtype=torch.float32,
         device=torch.device("cpu"),
