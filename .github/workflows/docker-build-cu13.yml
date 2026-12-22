@@ -33,6 +33,9 @@ concurrency:
   group: docker-build-cu13
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     # A non-GPU builder: the arm64 half runs under QEMU for most of an hour, which must not hold a GPU runner.
@@ -46,6 +49,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
