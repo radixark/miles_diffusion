@@ -8,6 +8,9 @@
 
 Native CPU offload and GPU-resident references must produce the same outputs.
 LoRA-base evaluation must leave adapter execution and adapter gradients intact.
+A LoRA-base teacher must predict what the teacher loaded from the actor's checkpoint predicts, bit for bit.
+Frozen parameters stored in the forward dtype must give the outputs and adapter gradients of master-dtype ones, bit
+for bit.
 """
 
 import itertools
@@ -72,6 +75,7 @@ def check_roles(mesh, adapter_paths, reference_has_adapter, cpu_offload):
         lora_adapter_paths=adapter_paths,
         cpu_offload=cpu_offload,
     )
+    teacher_of_actor_checkpoint = load_fsdp_models(args, backend, config, parallel, checkpoint_path="actor")
     inputs = torch.arange(6, dtype=torch.float32, device="cuda").reshape(2, 3) / 10
     for component, adapter_path in zip(args.update_weight_target_modules, adapter_paths, strict=True):
         oracle = load_dense_model("actor", component, adapter_path, trainable=True)
@@ -147,6 +151,70 @@ def check_roles(mesh, adapter_paths, reference_has_adapter, cpu_offload):
         for actual, expected in zip(actor[component].parameters(), oracle.parameters(), strict=True):
             torch.testing.assert_close(actual.full_tensor(), expected, atol=2e-6, rtol=2e-6)
 
+        teacher_preds, adapter_grads = [], []
+        for teacher_source in ({"teacher_models": teacher_of_actor_checkpoint}, {"teacher_is_lora_base": True}):
+            actor[component].zero_grad(set_to_none=True)
+            harness, observed = make_actor_forward_harness(
+                actor, {}, component, inputs, "none", teacher_guidance_scale=1.0, **teacher_source
+            )
+            load_actor_forward_method()(
+                harness,
+                None,
+                [],
+                microbatch_id=0,
+                optim_step_idx=0,
+                train_output_inputs=[],
+                metrics=None,
+            ).backward()
+            teacher_preds.append(observed["teacher_pred"])
+            adapter_grads.append(
+                [
+                    parameter.grad.full_tensor()
+                    for parameter in actor[component].parameters()
+                    if parameter.requires_grad
+                ]
+            )
+        assert torch.equal(*teacher_preds)
+        assert not torch.equal(teacher_preds[0], observed["new_pred"])
+        assert actor[component].training
+        assert not actor[component].base_model.model.block.proj.disable_adapters
+        assert adapter_grads[0] and all(map(torch.equal, *adapter_grads))
+
+
+def check_frozen_params_in_forward_dtype(mesh, adapter_paths):
+    """fp32 master, bf16 forward: the LoRA actor's base and a frozen teacher stored in bf16, against both in fp32."""
+    parallel = SimpleNamespace(get_mesh=lambda name: mesh, get_optional_mesh=lambda name: None)
+    inputs = (torch.arange(6, dtype=torch.float32, device="cuda").reshape(2, 3) / 10).to(torch.bfloat16)
+    observed = []
+    for stored_in_forward_dtype in (False, True):
+        args, backend, config = make_model_loader_args(), TinyBackend(), TinyPipelineConfig()
+        args.diffusion_forward_dtype = "bf16"
+        args.fsdp_frozen_params_in_forward_dtype = stored_in_forward_dtype
+        actor = load_fsdp_models(
+            args, backend, config, parallel, checkpoint_path="actor", lora_adapter_paths=adapter_paths, trainable=True
+        )
+        teacher = load_fsdp_models(args, backend, config, parallel, checkpoint_path="teacher")
+        frozen_dtype = torch.bfloat16 if stored_in_forward_dtype else torch.float32
+        for component in args.update_weight_target_modules:
+            for parameter in actor[component].parameters():
+                assert parameter.dtype == (torch.float32 if parameter.requires_grad else frozen_dtype)
+            assert {parameter.dtype for parameter in teacher[component].parameters()} == {frozen_dtype}
+            output = actor[component](inputs)
+            output.float().square().mean().backward()
+            with torch.no_grad():
+                teacher_output = teacher[component](inputs)
+            adapter_grads = [
+                parameter.grad.full_tensor() for parameter in actor[component].parameters() if parameter.requires_grad
+            ]
+            assert adapter_grads and all(grad.dtype == torch.float32 and grad.any() for grad in adapter_grads)
+            observed.append((component, stored_in_forward_dtype, [output.detach(), teacher_output, *adapter_grads]))
+    num_components = len(observed) // 2
+    for (component, _, in_master_dtype), (same_component, _, stored) in zip(
+        observed[:num_components], observed[num_components:], strict=True
+    ):
+        assert component == same_component
+        assert all(map(torch.equal, in_master_dtype, stored)), component
+
 
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -158,6 +226,7 @@ def main():
     dist.barrier()
     for reference_has_adapter, cpu_offload in itertools.product((False, True), repeat=2):
         check_roles(mesh, component_adapter_paths(adapter_root), reference_has_adapter, cpu_offload)
+    check_frozen_params_in_forward_dtype(mesh, component_adapter_paths(adapter_root))
     dist.barrier()
     if dist.get_rank() == 0:
         print("OK")

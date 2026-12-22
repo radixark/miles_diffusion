@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from . import checkpoint
 from .device_move import move_model
-from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str
+from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
 from .sequence_parallel.plan import apply_sequence_parallel
 
 logger = logging.getLogger(__name__)
@@ -51,10 +51,15 @@ def load_fsdp_models(
                 master_dtype=master_dtype,
                 materialize_weights=materialize_weights,
             )
+        train_pipeline_config.postprocess_model_after_build(model)
         if args.fsdp_attention_backend is not None:
             model_backend.set_attention_backend(model, args.fsdp_attention_backend)
         if trainable and args.gradient_checkpointing:
             model_backend.enable_gradient_checkpointing(model)
+            if args.gradient_checkpointing_attention_output_cache_gib > 0:
+                model_backend.enable_attention_output_cache(
+                    model, max_nbytes=int(args.gradient_checkpointing_attention_output_cache_gib * 2**30)
+                )
         if lora_adapter_paths is not None:
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
@@ -72,11 +77,17 @@ def load_fsdp_models(
                     f"every rank reads {len(safetensors_files)} safetensors files of {safetensors_files[0].parent}"
                 )
             logger.info(f"FSDP: {component} weights of {checkpoint_path}: {source}")
+        parallel_plan = model_backend.fsdp_parallel_plan(model)
+        # A full-parameter trained model is left alone: its checkpoints and weight sync read every parameter.
+        if args.fsdp_frozen_params_in_forward_dtype and (use_lora or not trainable):
+            store_frozen_params_in_forward_dtype(
+                model, parallel_plan.param_dtype_patterns, parse_dtype_from_str(args.diffusion_forward_dtype)
+            )
         checkpoint.sync_model_dtypes(model)
         full_state = model.state_dict() if materialize_weights else {}
         model = apply_fsdp2(
             model,
-            model_backend.fsdp_parallel_plan(model),
+            parallel_plan,
             mesh=parallel_state.get_mesh("fsdp"),
             cpu_offload=cpu_offload,
             args=args,
@@ -86,7 +97,6 @@ def load_fsdp_models(
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
-        train_pipeline_config.postprocess_model_after_materialize(model)
         if parallel_state.get_optional_mesh("sp") is not None:
             apply_sequence_parallel(
                 model,
@@ -100,6 +110,19 @@ def load_fsdp_models(
             move_model(model, "cpu")
         models[module_name] = model
     return models
+
+
+@contextmanager
+def eval_mode_context(model: torch.nn.Module):
+    """Run a trained model in the mode ``load_fsdp_models`` gives a frozen one."""
+    training_by_module = {module: module.training for module in model.modules()}
+    model.eval()
+    try:
+        yield
+    finally:
+        # per module: a family may keep some of them in eval mode while it trains
+        for module, training in training_by_module.items():
+            module.training = training
 
 
 def finish_fsdp_lazy_init(model: torch.nn.Module) -> None:

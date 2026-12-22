@@ -5,12 +5,15 @@
                            +-> teacher (LoRA) -----------no_grad--/   runs first, when prepare asks for it
     two components         ---> select the matching role component
     LoRA base reference    ---> disable adapter ---> adapters and their gradients back on the actor
+    LoRA base teacher      ---> disable adapter, eval mode ---> the loaded teacher's prediction, bit for bit
     FSDP2 kept-gathered    ---> lora_base forward ---> next step still trains the adapters
     FSDP2 mixed precision  ---> lazy init at load ---> fp32 adapter gradients whatever runs first
+    frozen in forward dtype ---> LoRA base and frozen roles cast once at load; a full-parameter actor is left alone
     NFT                    ---> old_pred = actor with EMA weights (pi_old), ref_pred = --ref-mode (KL)
     loaded adapter r/alpha ---> IPC publication metadata (ignores CLI init defaults)
     FSDP boundary          ---> TinyBlock containing the complete LoRA projection
     checkpoint_path        ---> backend loads base; loader applies the role's LoRA
+    family hook            ---> the bare component, before attention backend, checkpointing, LoRA and FSDP
 
 The CPU tests exercise real PEFT checkpoint loading and the production actor forward,
 whose inputs and predictions are {"visual": tensor} stream dicts.
@@ -95,7 +98,7 @@ class TinyPipelineConfig:
     def __init__(self):
         self.noise_pred_calls = []
 
-    def postprocess_model_after_materialize(self, model):
+    def postprocess_model_after_build(self, model):
         pass
 
     def compute_noise_pred(self, *, model, latents_input, **kwargs):
@@ -115,6 +118,7 @@ def make_model_loader_args():
         fsdp_attention_backend=None,
         gradient_checkpointing=False,
         offload_train=False,
+        fsdp_frozen_params_in_forward_dtype=False,
     )
 
 
@@ -146,6 +150,7 @@ def load_actor_forward_method(reshard_model=reshard_model):
     namespace = dict(
         torch=torch,
         reshard_model=reshard_model,
+        eval_mode_context=model_loader.eval_mode_context,
         PreparedBatches=PreparedBatches,
         check_single_shape=check_single_shape,
         DiffusionLossContext=object,
@@ -173,6 +178,7 @@ def make_actor_forward_harness(
     loss_type="policy_loss",
     ema_optimizer=None,
     teacher_models=None,
+    teacher_is_lora_base=False,
     teacher_guidance_scale=None,
     true_cfg_scale=None,
 ):
@@ -226,6 +232,7 @@ def make_actor_forward_harness(
         model=torch.nn.ModuleDict(models),
         reference_models=reference_models,
         teacher_models={} if teacher_models is None else teacher_models,
+        teacher_is_lora_base=teacher_is_lora_base,
         train_pipeline_config=config,
         _forward_dtype=torch.float32,
         _input_dtypes=InputDtypes.resolve(config.input_dtype_policy, torch.float32),
@@ -346,6 +353,144 @@ def test_loaded_reference_and_teacher_are_independent_and_frozen(
                 torch.testing.assert_close(parameter, frozen_parameters_before_update[role, name])
 
 
+def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unsharded_model_loader, monkeypatch):
+    # A forward the family swaps in after LoRA would miss a PEFT-wrapped target, and one after the attention
+    # backend and checkpointing are set would drop them on the modules it replaces.
+    parallel, _ = unsharded_model_loader
+    events = []
+
+    class RecordingPipelineConfig(TinyPipelineConfig):
+        def postprocess_model_after_build(self, model):
+            events.append(("after_build", type(model).__name__))
+
+    class RecordingBackend(TinyBackend):
+        def set_attention_backend(self, model, backend):
+            events.append(("attention_backend", backend))
+
+        def enable_gradient_checkpointing(self, model):
+            events.append(("gradient_checkpointing", type(model).__name__))
+
+        def enable_attention_output_cache(self, model, *, max_nbytes):
+            events.append(("attention_output_cache", type(model).__name__))
+
+    def record_fsdp(model, plan, *, mesh, cpu_offload, args):
+        events.append(("fsdp", type(model).__name__))
+        return model
+
+    monkeypatch.setattr(model_loader, "apply_fsdp2", record_fsdp)
+    args = make_model_loader_args()
+    args.update_weight_target_modules = ["transformer"]
+    args.fsdp_attention_backend = "flash"
+    args.gradient_checkpointing = True
+    args.gradient_checkpointing_attention_output_cache_gib = 1.0
+    args.lora_rank, args.lora_alpha, args.lora_target_modules = 1, 2, ["proj"]
+    args.lora_init_weights = "kaiming-uniform"
+    model_loader.load_fsdp_models(
+        args, RecordingBackend(), RecordingPipelineConfig(), parallel, checkpoint_path="actor", trainable=True
+    )
+
+    assert events == [
+        ("after_build", "TinyComponent"),
+        ("attention_backend", "flash"),
+        ("gradient_checkpointing", "TinyComponent"),
+        ("attention_output_cache", "TinyComponent"),
+        ("fsdp", "PeftModel"),
+    ]
+
+
+def test_the_attention_output_cache_budget_reaches_the_trainable_models_alone(unsharded_model_loader):
+    """A flag that parsed and never reached the backend would keep nothing without a word; a frozen model has no
+    backward to keep anything for."""
+    parallel, _ = unsharded_model_loader
+    cache_max_nbytes = []
+
+    class CachingBackend(TinyBackend):
+        def enable_gradient_checkpointing(self, model):
+            pass
+
+        def enable_attention_output_cache(self, model, *, max_nbytes):
+            cache_max_nbytes.append(max_nbytes)
+
+    args, backend, config = make_model_loader_args(), CachingBackend(), TinyPipelineConfig()
+    args.use_lora = False
+    args.gradient_checkpointing = True
+    args.gradient_checkpointing_attention_output_cache_gib = 1.5
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="actor", lora_adapter_paths=None, trainable=True
+    )
+    model_loader.load_fsdp_models(
+        args, backend, config, parallel, checkpoint_path="reference", lora_adapter_paths=None
+    )
+    assert cache_max_nbytes == [3 * 2**29] * len(args.update_weight_target_modules)
+
+
+@pytest.mark.parametrize(
+    ("role", "stored_dtypes"),
+    [
+        pytest.param(
+            {"trainable": True},
+            {
+                "base_layer.weight": torch.bfloat16,
+                "lora_A.default.weight": torch.float32,
+                "lora_B.default.weight": torch.float32,
+            },
+            id="LoRA actor",
+        ),
+        pytest.param({"trainable": False}, {"weight": torch.bfloat16}, id="frozen role"),
+        # Its checkpoints and its weight sync send every parameter, a frozen one too, in the master dtype.
+        pytest.param({"trainable": True, "use_lora": False}, {"weight": torch.float32}, id="full-parameter actor"),
+    ],
+)
+def test_the_loader_stores_frozen_parameters_in_the_forward_dtype(unsharded_model_loader, role, stored_dtypes):
+    parallel, _ = unsharded_model_loader
+
+    class FrozenWeightBackend(TinyBackend):
+        """A parameter the model itself freezes, as a family's frozen tower is, and one its plan keeps in fp32."""
+
+        def load_component(self, component, **kwargs):
+            model = super().load_component(component, **kwargs)
+            model.block.proj.weight.requires_grad_(False)
+            model.block.pinned = torch.nn.Parameter(torch.full((2,), 0.1), requires_grad=False)
+            return model
+
+        def fsdp_parallel_plan(self, model):
+            return FSDPParallelPlan(no_split_modules=("TinyBlock",), param_dtype_patterns={"*block.pinned": "fp32"})
+
+    def load(**flags):
+        args = make_model_loader_args()
+        args.diffusion_forward_dtype = "bf16"
+        args.use_lora = role.get("use_lora", True)
+        args.lora_rank, args.lora_alpha, args.lora_target_modules = 1, 2, ["proj"]
+        args.lora_init_weights = "kaiming-uniform"
+        vars(args).update(flags)
+        torch.manual_seed(0)
+        models = model_loader.load_fsdp_models(
+            args,
+            FrozenWeightBackend(),
+            TinyPipelineConfig(),
+            parallel,
+            checkpoint_path="actor",
+            trainable=role["trainable"],
+        )
+        return {
+            name.removeprefix("base_model.model.").removeprefix("block."): param
+            for name, param in models["transformer"].named_parameters()
+        }
+
+    in_master_dtype = load()
+    stored = load(fsdp_frozen_params_in_forward_dtype=True)
+
+    assert {name: param.dtype for name, param in stored.items()} == {
+        "pinned": torch.float32,
+        **{f"proj.{name}": dtype for name, dtype in stored_dtypes.items()},
+    }
+    for name, param in stored.items():
+        assert in_master_dtype[name].dtype == torch.float32
+        assert param.requires_grad == in_master_dtype[name].requires_grad
+        # what FSDP's cast at each all-gather gives the forward
+        assert torch.equal(param, in_master_dtype[name].to(param.dtype)), name
+
+
 def test_lora_base_forward_restores_adapters_and_actor_gradients(tmp_path, unsharded_model_loader):
     parallel, _ = unsharded_model_loader
     adapter_paths = save_component_lora_adapters(tmp_path)
@@ -412,7 +557,14 @@ def test_first_forward_with_adapters_disabled_keeps_master_dtype_gradients():
         dist.destroy_process_group()
 
 
-def test_lora_base_reference_keeps_adapter_gradients_on_fsdp_shards():
+@pytest.mark.parametrize(
+    "lora_base_stage",
+    [
+        pytest.param({"ref_mode": "lora_base"}, id="reference"),
+        pytest.param({"ref_mode": "none", "teacher_is_lora_base": True, "teacher_guidance_scale": 1.0}, id="teacher"),
+    ],
+)
+def test_a_lora_base_forward_keeps_adapter_gradients_on_fsdp_shards(lora_base_stage):
     # FSDP2 with reshard_after_forward=False keeps the gathered parameters registered after forward:
     #   lora_base forward --PEFT re-enables adapter gradients on exit--> must land on the shards
     #   --> every following training step still produces adapter gradients
@@ -426,7 +578,7 @@ def test_lora_base_reference_keeps_adapter_gradients_on_fsdp_shards():
         forward = load_actor_forward_method()
         for step in range(2):
             harness, _ = make_actor_forward_harness(
-                {"transformer": model}, {}, "transformer", torch.ones(2, 3), "lora_base"
+                {"transformer": model}, {}, "transformer", torch.ones(2, 3), **lora_base_stage
             )
             forward(
                 harness,
@@ -665,3 +817,51 @@ def test_a_teacher_request_without_a_teacher_is_rejected():
     harness, _, _, _ = _teacher_harness(3.0, with_teacher=False)
     with pytest.raises(ValueError, match="--teacher-load"):
         _run_forward(harness)
+
+
+def test_a_lora_base_teacher_predicts_what_the_loaded_teacher_predicts(tmp_path, unsharded_model_loader):
+    """The trained model in train mode, or with its adapters left on, is another function than the loaded teacher."""
+    parallel, _ = unsharded_model_loader
+    args, inputs = make_model_loader_args(), torch.ones(2, 3)
+    # The teacher's stage names another component than the one this micro-batch trains.
+    trained_component, teacher_component = "transformer_2", "transformer"
+
+    def load(**role):
+        return model_loader.load_fsdp_models(args, TinyBackend(), TinyPipelineConfig(), parallel, **role)
+
+    def run(actor, **teacher):
+        harness, observed = make_actor_forward_harness(actor, {}, trained_component, inputs, "none", **teacher)
+        observed["extra_stages"]["teacher"] = dataclasses.replace(
+            harness.loss_hooks.prepare(None, []).actor, component_name=teacher_component
+        )
+        _run_forward(harness).backward()
+        return observed
+
+    actor_role = dict(
+        checkpoint_path="actor", lora_adapter_paths=save_component_lora_adapters(tmp_path), trainable=True
+    )
+    actor, actor_with_loaded_teacher = load(**actor_role), load(**actor_role)
+    model = actor[teacher_component]
+    # One module the family keeps in eval mode while it trains, and gets back so.
+    model.base_model.model.block.eval()
+    modes = []
+    model.register_forward_hook(
+        lambda *_: modes.append((model.training, model.base_model.model.block.proj.disable_adapters))
+    )
+
+    observed = run(actor, teacher_is_lora_base=True)
+    expected = run(actor_with_loaded_teacher, teacher_models=load(checkpoint_path="actor"))
+
+    assert torch.equal(observed["teacher_pred"], expected["teacher_pred"])
+    with torch.no_grad():
+        assert not torch.equal(observed["teacher_pred"], model(inputs))
+    # (training, adapters disabled) at the teacher's forward
+    assert modes[0] == (False, True)
+    assert model.training and not model.base_model.model.block.training
+    assert not model.base_model.model.block.proj.disable_adapters
+    for component in (trained_component, teacher_component):
+        for actual, loaded in zip(
+            actor[component].parameters(), actor_with_loaded_teacher[component].parameters(), strict=True
+        ):
+            assert actual.requires_grad == loaded.requires_grad
+            assert actual.grad is None if loaded.grad is None else torch.equal(actual.grad, loaded.grad)

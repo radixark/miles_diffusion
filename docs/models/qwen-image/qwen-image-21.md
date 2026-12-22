@@ -37,7 +37,7 @@ Registered in `miles/backends/fsdp_utils/configs/qwen_image21.py`:
 | CFG combine | `uncond + scale·(cond − uncond)`, **no** cond-norm rescale | Mirrors `pipeline_qwenimage21` |
 | Cond collation | Pad `encoder_hidden_states`, rebuild `img_mask` = text zeros + target slots, `img_shapes` from `--diffusion-height/width` | Rollout sends Qwen3-VL text; the train DiT wants the joint mask |
 | Noise pred | Slice `[:, -target_tokens:]` | Single-stream forward emits the joint sequence |
-| RoPE caches | Rebuilt on CUDA after materialize | Same CPU/CUDA `torch.pow` trap as 1.0 |
+| RoPE caches | Rebuilt on CUDA once the component is built | Same CPU/CUDA `torch.pow` trap as 1.0 |
 | LoRA targets | `to_q/k/v`, `to_out.0`, `img_mlp.{proj,out,gate_layer}` | Single-stream block; no text-branch add-proj |
 
 ## 4. Launch

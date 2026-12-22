@@ -11,6 +11,8 @@
                        selected kernel
     attention      ──► SDPA unless an installed flash kernel is selected: then every attention calls it, with
                        deterministic mode's flag (the real kernels: tests/fast-gpu/.../native/h3)
+    output cache   ──► under gradient checkpointing a block whose attention output is cached runs its kernel once
+                       instead of twice, to the same gradients (the real kernels: tests/fast-gpu/.../native/h3)
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -18,6 +20,7 @@ from tests.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 import fnmatch
+import math
 import sys
 from types import SimpleNamespace
 
@@ -28,6 +31,7 @@ from peft import LoraConfig, get_peft_model
 
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.model_loader import model_init_context
+from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
 from miles.backends.fsdp_utils.models.native.h3 import modeling, parallel_plan
 from miles.utils.misc import load_function
 
@@ -267,3 +271,87 @@ def test_a_selected_flash_kernel_runs_every_attention_with_the_deterministic_fla
     assert len(deterministic_flags) == num_attentions
     with pytest.raises(ValueError, match="not supported"):
         backend.set_attention_backend(native, "flash")
+
+
+class _FakeFlashAttnFunc(torch.autograd.Function):
+    """Softmax attention under flash-attn's autograd contract: it saves (q, k, v, out, lse), and its backward reads
+    the saved output and log-sum-exp where SDPA's would compute them again."""
+
+    @staticmethod
+    def forward(ctx, q, k, v):
+        scores = torch.einsum("bqhd,bkhd->bhqk", q, k) / math.sqrt(q.shape[-1])
+        lse = scores.logsumexp(dim=-1)
+        out = torch.einsum("bhqk,bkhd->bqhd", (scores - lse[..., None]).exp(), v)
+        ctx.save_for_backward(q, k, v, out, lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_lse):
+        q, k, v, out, lse = ctx.saved_tensors
+        scale = 1 / math.sqrt(q.shape[-1])
+        probs = (torch.einsum("bqhd,bkhd->bhqk", q, k) * scale - lse[..., None]).exp()
+        grad_probs = torch.einsum("bqhd,bkhd->bhqk", grad_out, v)
+        grad_scores = probs * (grad_probs - (grad_out * out).sum(-1).transpose(1, 2)[..., None])
+        return (
+            torch.einsum("bhqk,bkhd->bqhd", grad_scores, k) * scale,
+            torch.einsum("bhqk,bqhd->bkhd", grad_scores, q) * scale,
+            torch.einsum("bhqk,bqhd->bkhd", probs, grad_out),
+        )
+
+
+def _stub_installed_flash_attn(monkeypatch, attention_backend):
+    """Put ``_FakeFlashAttnFunc`` behind the package ``attention_backend`` names, with that package's way of
+    returning the log-sum-exp; the list returned grows by one at every kernel run."""
+    kernel_runs = []
+
+    def flash_3_attn_func(q, k, v, return_attn_probs=False):
+        kernel_runs.append(q.shape)
+        out, lse = _FakeFlashAttnFunc.apply(q, k, v)
+        return (out, lse) if return_attn_probs else out
+
+    def flash_4_attn_func(q, k, v, return_lse=False):
+        kernel_runs.append(q.shape)
+        return _FakeFlashAttnFunc.apply(q, k, v)
+
+    flash_attn_func = {"_flash_3": flash_3_attn_func, "_flash_4": flash_4_attn_func}[attention_backend]
+    module_name = INSTALLED_FLASH_ATTN[attention_backend][0]
+    monkeypatch.setitem(sys.modules, module_name, SimpleNamespace(flash_attn_func=flash_attn_func))
+    return kernel_runs
+
+
+@pytest.mark.parametrize("attention_backend", ["_flash_3", "_flash_4"])
+@pytest.mark.parametrize("num_cached_blocks", [0, 1, 2])
+def test_a_cached_attention_output_spares_the_recomputation_its_kernel(
+    attention_backend, num_cached_blocks, monkeypatch
+):
+    """Gradient checkpointing runs every attention kernel twice. A block whose output the budget has room for runs
+    it once, and the backward gets the cached output in the place of the recomputed one; a block whose output does
+    not fit recomputes it. A cache filled and not read back would hold its memory for nothing."""
+    kernel_runs = _stub_installed_flash_attn(monkeypatch, attention_backend)
+    backend = _build_backend_from_h3_config()
+    _, native = _tiny_pair()
+    backend.set_attention_backend(native, attention_backend)
+    backend.enable_gradient_checkpointing(native)
+
+    def outputs_gradients_and_kernel_runs():
+        kernel_runs.clear()
+        native.zero_grad()
+        outputs = native(**_inputs())
+        sum(output.float().square().sum() for output in outputs).backward()
+        return outputs, [parameter.grad.clone() for parameter in native.parameters()], len(kernel_runs)
+
+    expected_outputs, expected_gradients, recomputing_runs = outputs_gradients_and_kernel_runs()
+    # per block the output of 12 rows on 2 heads of 16 float32 channels, and its float32 log-sum-exp
+    block_cache_nbytes = 12 * 2 * (16 * 4 + 4)
+    # one byte short of one more block
+    backend.enable_attention_output_cache(native, max_nbytes=(num_cached_blocks + 1) * block_cache_nbytes - 1)
+    outputs, gradients, caching_runs = outputs_gradients_and_kernel_runs()
+
+    num_attentions = sum(isinstance(module, modeling.Attention) for module in native.modules())
+    assert recomputing_runs == 2 * num_attentions
+    assert recomputing_runs - caching_runs == num_cached_blocks
+    for name, want, have in zip(("video", "audio"), expected_outputs, outputs, strict=True):
+        assert torch.equal(have, want), name
+    for (name, _), want, have in zip(native.named_parameters(), expected_gradients, gradients, strict=True):
+        assert have.abs().sum() > 0, name
+        assert torch.equal(have, want), name
