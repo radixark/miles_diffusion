@@ -17,6 +17,16 @@ Diffusion RL is unusually sensitive to precision. The PPO ratio is
 | `--sglang-dit-precision`    | `bf16`  | The DiT forward compute in the sglang-d rollout engine.                                |
 
 
+`--fsdp-frozen-params-in-forward-dtype` changes where a frozen parameter is rounded, not what the forward
+computes: FSDP casts every master parameter to its forward dtype at each all-gather, and no optimizer step ever
+reads a frozen one in the master dtype, so the trainer casts it once at load and shards the result. This covers a
+LoRA model's base and the frozen teacher and reference models; trainable parameters, their gradients and their
+optimizer state stay in `--fsdp-master-dtype`, and a full-parameter actor is left as it is, since its
+checkpoints and its weight sync send every parameter. Parameters under a per-parameter override (section 3)
+take the override's dtype. The flag needs the default `fp32` master, and is rejected with the one LoRA weight sync that reads the base
+weights, `--colocate` without `--lora-ipc-weight-sync`, which adds the adapters' delta to them in their stored
+dtype.
+
 It is **strongly not recommended** to modify any of these dtype settings unless you have a
 thorough understanding of what the change does. The defaults are what keeps `log_prob_new`
 comparable to `log_prob_old`; in particular, `--diffusion-forward-dtype` must be set to the same

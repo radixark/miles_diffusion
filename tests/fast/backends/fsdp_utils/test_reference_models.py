@@ -8,6 +8,7 @@
     LoRA base teacher      ---> disable adapter, eval mode ---> the loaded teacher's prediction, bit for bit
     FSDP2 kept-gathered    ---> lora_base forward ---> next step still trains the adapters
     FSDP2 mixed precision  ---> lazy init at load ---> fp32 adapter gradients whatever runs first
+    frozen in forward dtype ---> LoRA base and frozen roles cast once at load; a full-parameter actor is left alone
     NFT                    ---> old_pred = actor with EMA weights (pi_old), ref_pred = --ref-mode (KL)
     loaded adapter r/alpha ---> IPC publication metadata (ignores CLI init defaults)
     FSDP boundary          ---> TinyBlock containing the complete LoRA projection
@@ -117,6 +118,7 @@ def make_model_loader_args():
         fsdp_attention_backend=None,
         gradient_checkpointing=False,
         offload_train=False,
+        fsdp_frozen_params_in_forward_dtype=False,
     )
 
 
@@ -410,6 +412,73 @@ def test_the_attention_output_cache_budget_reaches_the_trainable_models_alone(un
         args, backend, config, parallel, checkpoint_path="reference", lora_adapter_paths=None
     )
     assert cache_max_nbytes == [3 * 2**29] * len(args.update_weight_target_modules)
+
+
+@pytest.mark.parametrize(
+    ("role", "stored_dtypes"),
+    [
+        pytest.param(
+            {"trainable": True},
+            {
+                "base_layer.weight": torch.bfloat16,
+                "lora_A.default.weight": torch.float32,
+                "lora_B.default.weight": torch.float32,
+            },
+            id="LoRA actor",
+        ),
+        pytest.param({"trainable": False}, {"weight": torch.bfloat16}, id="frozen role"),
+        # Its checkpoints and its weight sync send every parameter, a frozen one too, in the master dtype.
+        pytest.param({"trainable": True, "use_lora": False}, {"weight": torch.float32}, id="full-parameter actor"),
+    ],
+)
+def test_the_loader_stores_frozen_parameters_in_the_forward_dtype(unsharded_model_loader, role, stored_dtypes):
+    parallel, _ = unsharded_model_loader
+
+    class FrozenWeightBackend(TinyBackend):
+        """A parameter the model itself freezes, as a family's frozen tower is, and one its plan keeps in fp32."""
+
+        def load_component(self, component, **kwargs):
+            model = super().load_component(component, **kwargs)
+            model.block.proj.weight.requires_grad_(False)
+            model.block.pinned = torch.nn.Parameter(torch.full((2,), 0.1), requires_grad=False)
+            return model
+
+        def fsdp_parallel_plan(self, model):
+            return FSDPParallelPlan(no_split_modules=("TinyBlock",), param_dtype_patterns={"*block.pinned": "fp32"})
+
+    def load(**flags):
+        args = make_model_loader_args()
+        args.diffusion_forward_dtype = "bf16"
+        args.use_lora = role.get("use_lora", True)
+        args.lora_rank, args.lora_alpha, args.lora_target_modules = 1, 2, ["proj"]
+        args.lora_init_weights = "kaiming-uniform"
+        vars(args).update(flags)
+        torch.manual_seed(0)
+        models = model_loader.load_fsdp_models(
+            args,
+            FrozenWeightBackend(),
+            TinyPipelineConfig(),
+            parallel,
+            checkpoint_path="actor",
+            trainable=role["trainable"],
+        )
+        return {
+            name.removeprefix("base_model.model.").removeprefix("block."): param
+            for name, param in models["transformer"].named_parameters()
+        }
+
+    in_master_dtype = load()
+    stored = load(fsdp_frozen_params_in_forward_dtype=True)
+
+    assert {name: param.dtype for name, param in stored.items()} == {
+        "pinned": torch.float32,
+        **{f"proj.{name}": dtype for name, dtype in stored_dtypes.items()},
+    }
+    for name, param in stored.items():
+        assert in_master_dtype[name].dtype == torch.float32
+        assert param.requires_grad == in_master_dtype[name].requires_grad
+        # what FSDP's cast at each all-gather gives the forward
+        assert torch.equal(param, in_master_dtype[name].to(param.dtype)), name
 
 
 def test_lora_base_forward_restores_adapters_and_actor_gradients(tmp_path, unsharded_model_loader):

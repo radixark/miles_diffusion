@@ -550,12 +550,26 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "requires --teacher-load",
             id="the LoRA-base teacher rules",
         ),
+        pytest.param(
+            "--diffusion-sde-type sde --fsdp-frozen-params-in-forward-dtype",
+            "has nothing to store",
+            id="the frozen-parameter dtype rules",
+        ),
     ],
 )
 def test_the_validators_run_on_a_parsed_command_line(parse, flags, match):
     """Each rule is tested on a hand-built namespace; a validator the parser no longer calls would reject nothing."""
     with pytest.raises(ValueError, match=match):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"].replace("--diffusion-sde-type sde", "") + " " + flags)
+
+
+def test_a_replayed_rollout_syncs_no_weights_so_its_lora_base_may_take_the_forward_dtype(parse):
+    """--load-debug-rollout-data turns the weight sync off late in validation; a rule read before that would see the
+    merged sync of --colocate and reject the run."""
+    argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --use-lora --colocate --fsdp-frozen-params-in-forward-dtype"
+    with pytest.raises(ValueError, match="merges the adapters into the base weights"):
+        parse(argv)
+    assert parse(argv + " --load-debug-rollout-data rollout_{rollout_id}.pt").train_only
 
 
 def test_dmd2_trainer_groups_get_their_hooks_by_role(parse):
