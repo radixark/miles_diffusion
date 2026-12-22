@@ -187,6 +187,10 @@ jobs:
           SGLANG_PR: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           SGLANG_REPO: ${{ steps.resolve-refs.outputs.sglang_repo }}
         run: |
+          # The GPU image predates SGLang's meteorjson import. Older release refs may lack the CPU pin.
+          if grep -q '^meteorjson==' tests/ci/requirements-ci-cpu.txt; then
+            pip install --no-deps --break-system-packages -c tests/ci/requirements-ci-cpu.txt meteorjson
+          fi
           # The image ships sglang editable at /sgl-workspace/sglang. Fetch by
           # explicit URL so
           # `ci-sglang-repo:` overrides work regardless of the checkout's
