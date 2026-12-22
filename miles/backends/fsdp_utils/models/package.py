@@ -8,7 +8,8 @@ Each native model family is a Python package under ``models/native/<family>/`` w
     ``safetensors_files(component, checkpoint_path=...)``: the files every
     rank reads its own shards from, as ``BaseModelBackend.safetensors_files``
   - ``modeling`` — ``enable_gradient_checkpointing``,
-    optional ``flash_attention_entrypoints`` / ``required_flash_kernel_label``
+    optional ``flash_attention_entrypoints`` / ``required_flash_kernel_label``,
+    optional ``enable_attention_output_cache``
   - ``parallel_plan`` — ``FSDP_PARALLEL_PLAN``, ``sequence_parallel_plan``
     (and optional ``install_sequence_parallel_attention``)
   - ``attention`` — ``set_attention_backend``

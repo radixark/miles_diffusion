@@ -20,6 +20,9 @@ matched parameter. Pass 2 walks the wraps in fully_shard call order, claiming
 parameters first-wrap-wins — the same visited-set rule FSDP2 itself applies —
 and re-keys each override to the FQN local to its owning wrap; parameters no
 wrap claims land in ``root_map`` under their root FQN.
+
+Pass 1 also tells ``store_frozen_params_in_forward_dtype`` which dtype a frozen
+parameter's forward reads, so that it can be stored in it.
 """
 
 from __future__ import annotations
@@ -54,18 +57,13 @@ class CompiledParamDtypeMaps:
     override_numel: int
 
 
-def compile_param_dtype_maps(
-    model: nn.Module,
-    wraps: Sequence[nn.Module | Sequence[nn.Module]],
-    root_fqn_patterns: Mapping[str, str],
-    default_dtype: torch.dtype,
-) -> CompiledParamDtypeMaps:
-    """Each entry of ``wraps`` is one child ``fully_shard`` call, in call order — a single module or,
-    like ``fully_shard`` itself, a list of modules grouped into one wrap.
+def resolve_param_dtype_overrides(
+    model: nn.Module, root_fqn_patterns: Mapping[str, str]
+) -> dict[nn.Parameter, torch.dtype]:
+    """The forward dtype of each parameter a pattern matches; the others run in the group default.
 
     Patterns apply in declaration order and a later pattern overrides an earlier one, so a narrow
-    rule can carve a parameter back out of a broad one. Within one wrap the runtime map is keyed by
-    wrap-local FQN, so two member modules may share a local FQN only when they agree on its dtype.
+    rule can carve a parameter back out of a broad one.
     """
     assigned_dtypes: dict[nn.Parameter, torch.dtype] = {}
     for pattern, dtype_name in root_fqn_patterns.items():
@@ -77,8 +75,42 @@ def compile_param_dtype_maps(
                 assigned_dtypes[param] = dtype
         if not matched:
             raise ValueError(f"FSDP parameter dtype pattern {pattern!r} did not match any parameter")
+    return assigned_dtypes
+
+
+def store_frozen_params_in_forward_dtype(
+    model: nn.Module, root_fqn_patterns: Mapping[str, str], default_dtype: torch.dtype
+) -> None:
+    """Cast each frozen parameter once to the dtype FSDP casts it to at every all-gather.
+
+    No optimizer step ever reads a frozen parameter in its master dtype, so the forward gets the same
+    values from half the memory (fp32 master, bf16 forward) and without the cast. Trainable parameters
+    keep the master dtype.
+    """
+    forward_dtype_by_param = resolve_param_dtype_overrides(model, root_fqn_patterns)
+    for param in model.parameters():
+        if not param.requires_grad:
+            param.data = param.data.to(forward_dtype_by_param.get(param, default_dtype))
+
+
+def compile_param_dtype_maps(
+    model: nn.Module,
+    wraps: Sequence[nn.Module | Sequence[nn.Module]],
+    root_fqn_patterns: Mapping[str, str],
+    default_dtype: torch.dtype,
+) -> CompiledParamDtypeMaps:
+    """Each entry of ``wraps`` is one child ``fully_shard`` call, in call order — a single module or,
+    like ``fully_shard`` itself, a list of modules grouped into one wrap.
+
+    Within one wrap the runtime map is keyed by wrap-local FQN, so two member modules may share a
+    local FQN only when they agree on its dtype.
+    """
     # An assignment equal to the group default compiles to nothing (this is also what a carve-out is).
-    assigned_dtypes = {param: dtype for param, dtype in assigned_dtypes.items() if dtype != default_dtype}
+    assigned_dtypes = {
+        param: dtype
+        for param, dtype in resolve_param_dtype_overrides(model, root_fqn_patterns).items()
+        if dtype != default_dtype
+    }
 
     claimed: set[nn.Parameter] = set()
     wrap_maps: list[dict[str, torch.dtype]] = []
@@ -113,4 +145,10 @@ def compile_param_dtype_maps(
     )
 
 
-__all__ = ["CompiledParamDtypeMaps", "compile_param_dtype_maps", "parse_dtype_from_str"]
+__all__ = [
+    "CompiledParamDtypeMaps",
+    "compile_param_dtype_maps",
+    "parse_dtype_from_str",
+    "resolve_param_dtype_overrides",
+    "store_frozen_params_in_forward_dtype",
+]

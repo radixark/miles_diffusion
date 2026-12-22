@@ -84,5 +84,52 @@ def test_each_bf16_modulation_tables_gradient_is_the_float32_models():
         assert distance < 0.1, f"{name}: {distance:.3f}"
 
 
+@pytest.fixture
+def deterministic_algorithms():
+    """CUDA's float32 index_add_ sums in no fixed order otherwise: two runs of one form could round a gradient apart."""
+    torch.use_deterministic_algorithms(True)
+    yield
+    torch.use_deterministic_algorithms(False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA: its bfloat16 index_add_ is what rounds")
+@pytest.mark.parametrize("tables_require_grad", [True, False], ids=["trained tables", "frozen tables"])
+def test_modulation_gives_the_bits_of_one_plus_scale_on_every_selected_row(
+    tables_require_grad, deterministic_algorithms
+):
+    """The form diffusers writes, with each table gathered through float32, is the oracle: 1 + scale taken on the
+    table, or a frozen table's rows selected without the float32 copy, must change no bit of the output or of a
+    gradient."""
+    generator = torch.Generator().manual_seed(3)
+    # wider than 32: up to there the deterministic bfloat16 index_add_ sums as the float32 one does
+    width = 64
+
+    def bf16(*shape):
+        return torch.randn(*shape, generator=generator).to(torch.bfloat16).cuda()
+
+    hidden_states = bf16(1, NUM_ROWS, width).requires_grad_()
+    scale, shift = (bf16(2 * modeling.MODALITY_NUM, width).requires_grad_(tables_require_grad) for _ in range(2))
+    indices = torch.randint(2 * modeling.MODALITY_NUM, (NUM_ROWS,), generator=generator).cuda()
+    grad_output = bf16(1, NUM_ROWS, width)
+
+    def select_rows_through_float32(table):
+        return table.float().index_select(0, indices).to(table.dtype)
+
+    def output_and_gradients(modulate):
+        leaves = [hidden_states, scale, shift] if tables_require_grad else [hidden_states]
+        output = modulate()
+        return [output.detach(), *torch.autograd.grad(output, leaves, grad_output)]
+
+    expected = output_and_gradients(
+        lambda: hidden_states * (1.0 + select_rows_through_float32(scale)) + select_rows_through_float32(shift)
+    )
+    got = output_and_gradients(lambda: modeling._modulate(hidden_states, scale, shift, indices))
+
+    names = ("output", "hidden states", "scale", "shift") if tables_require_grad else ("output", "hidden states")
+    for name, want, have in zip(names, expected, got, strict=True):
+        assert have.dtype == want.dtype == torch.bfloat16 and torch.equal(have, want), name
+        assert have.float().abs().sum() > 0, name
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

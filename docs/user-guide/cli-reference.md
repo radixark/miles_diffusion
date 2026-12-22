@@ -140,6 +140,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--train-backend` | enum | `fsdp` | Only value. |
 | `--fsdp-master-dtype` | enum | `fp32` | `fp32` / `bf16` / `fp16`. Load, shard, and optimizer-state precision. |
 | `--fsdp-reduce-dtype` | enum | `fp32` | `bf16` matches flow_grpo's all-bf16 policy but adds cross-rank add-noise. |
+| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
 | `--diffusion-forward-dtype` | enum | `bf16` | `bf16` / `fp16` / `fp32`. |
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
@@ -151,6 +152,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
 | `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
 | `--gradient-checkpointing` | flag | off | |
+| `--gradient-checkpointing-attention-output-cache-gib` | float | `0` | With `--gradient-checkpointing`: GiB per GPU of attention outputs a training forward keeps from its first pass until its backward, so that a checkpointed block is recomputed without its attention kernel, to the same gradients. A block whose output no longer fits recomputes it; the trainer logs how many blocks the first forward kept. MiniMax H3's native package only, on `_flash_3` / `_flash_4` and without sequence parallelism; it keeps all 50 blocks' in about 6.8 GiB per 10,000 rows of the packed sequence. |
 | `--deterministic-mode` | flag | off | See [Deterministic Training](../advanced/deterministic.md). |
 | `--train-env-vars` | JSON | `{}` | Extra env for the training processes. |
 
@@ -288,6 +290,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--teacher-load` | str | – | HF pipeline checkpoint of a frozen teacher model; the actor runs it without grad on the micro-batches whose prepare hook returns a `PreparedBatches.teacher` stage, and `--loss-type dmd2` scores the student's samples with it. |
 | `--teacher-lora-adapter-path` | str+ | – | PEFT adapter directories applied to `--teacher-load`, one per `--update-weight-target-module` entry, in order. |
 | `--teacher-cpu-offload` | flag | off | Keep the teacher shards in pinned CPU memory between forwards. |
+| `--teacher-from-lora-base` | flag | off | Run the teacher's forwards on the model that trains LoRA over `--teacher-load` (under `dmd2`, the critic), with its adapters disabled, instead of loading that checkpoint a second time. Needs `--use-lora` with a `gaussian` or `kaiming-uniform` init and no teacher adapters. |
 | `--custom-prepare-train-batch-path` | str | – | `custom_loss` only: builds DiT inputs. |
 | `--custom-loss-function-path` | str | – | `custom_loss` only: loss **formula** only — the DiT forward stays in the actor. |
 | `--custom-train-input-postprocess-path` | str | – | `custom_loss` only: preprocesses a rank's train pairs (the converted rollout output) before they are split into micro-batches, and returns the pairs to train on. `ctx.external_data` holds earlier trainer groups' outputs. |

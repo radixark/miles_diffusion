@@ -2,13 +2,16 @@
 
 One packed attention sequence of video, audio and text rows; no cross-attention. Parameter names, their order and
 shapes are those of diffusers' ``MiniMaxH3Transformer3DModel``, whose checkpoint it loads; the forward takes the same
-tensors and computes the same values in the same order. One operation differs: the modulation tables are gathered
-through float32 (``_select_rows``), which changes their bfloat16 gradients on CUDA.
+tensors and computes the same values. One operation differs in its result: a trained modulation table is gathered
+through float32 (``_select_rows``), which changes its bfloat16 gradient on CUDA. The rotary embedding and the
+modulation are written differently to the same bits, for fewer passes over the sequence: the first per half of its
+channels, the second with 1 + scale taken on the table before its rows are selected.
 """
 
 from __future__ import annotations
 
 import importlib
+import logging
 import math
 from types import ModuleType
 
@@ -19,6 +22,8 @@ from torch.utils.checkpoint import checkpoint
 
 from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
+
+logger = logging.getLogger(__name__)
 
 # A row's modality tag: 0 video, 1 text, 2 audio. Each (timestep, modality) pair owns one row of an AdaLN table.
 MODALITY_NUM = 3
@@ -39,15 +44,53 @@ def enable_gradient_checkpointing(model: nn.Module) -> None:
             module.gradient_checkpointing = True
 
 
+def enable_attention_output_cache(model: H3Transformer, *, max_nbytes: int) -> None:
+    model.attention_output_cache_max_nbytes = max_nbytes
+
+
+class AttentionOutputCacheBudget:
+    """The memory one training forward may still spend on its blocks' attention output caches."""
+
+    def __init__(self, nbytes: int):
+        self.remaining_nbytes = nbytes
+        self.num_cached_outputs = 0
+
+
+class AttentionOutputCache:
+    """A checkpointed block's attention output and log-sum-exp, kept from the block's first pass for its
+    recomputation, which then runs no attention kernel. An output the forward's budget has no room for is not kept."""
+
+    def __init__(self, budget: AttentionOutputCacheBudget):
+        self._budget = budget
+        self._out_and_lse = None
+
+    def offer(self, out: torch.Tensor, lse: torch.Tensor) -> None:
+        nbytes = out.nbytes + lse.nbytes
+        if nbytes <= self._budget.remaining_nbytes:
+            self._budget.remaining_nbytes -= nbytes
+            self._budget.num_cached_outputs += 1
+            self._out_and_lse = (out, lse)
+
+    def take(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        out_and_lse, self._out_and_lse = self._out_and_lse, None
+        return out_and_lse
+
+
 def _apply_rotary_emb(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Rotate the leading ``cos.shape[-1]`` channels of every head; ``hidden_states`` is [B, S, heads, head_dim]."""
-    rotary_dim = cos.shape[-1]
-    rotary, passed = hidden_states[..., :rotary_dim], hidden_states[..., rotary_dim:]
+    """Rotate the leading ``cos.shape[-1]`` channels of every head; ``hidden_states`` is [B, S, heads, head_dim].
+
+    diffusers computes ``rotary * cos + cat(-x2, x1) * sin`` over the halves (x1, x2) of the rotated channels, then
+    concatenates the result with the other channels. The two halves are written out here, x1 * cos - x2 * sin and
+    x2 * cos + x1 * sin: the same bits, since negating an operand only negates a product, without the negation and
+    with one concatenation instead of two.
+    """
+    half = cos.shape[-1] // 2
+    x1, x2, passed = hidden_states[..., :half], hidden_states[..., half : 2 * half], hidden_states[..., 2 * half :]
     cos = cos.to(hidden_states.dtype)[None, :, None, :]
     sin = sin.to(hidden_states.dtype)[None, :, None, :]
-    x1, x2 = rotary.chunk(2, dim=-1)
-    rotary = rotary * cos + torch.cat((-x2, x1), dim=-1) * sin
-    return torch.cat((rotary, passed), dim=-1).contiguous()
+    return torch.cat(
+        (x1 * cos[..., :half] - x2 * sin[..., :half], x2 * cos[..., half:] + x1 * sin[..., half:], passed), dim=-1
+    )
 
 
 class RotaryPosEmbed(nn.Module):
@@ -85,6 +128,8 @@ class Attention(nn.Module):
         self.sequence_parallel_groups = None
         # the kernel, [B, S, heads, head_dim] in and out; attention.set_attention_backend swaps it
         self.attend = attend_with_sdpa
+        # the kernel on a checkpointed block's AttentionOutputCache; None on a backend that has no such form
+        self.attend_with_output_cache = None
         self.to_q = nn.Linear(hidden_size, heads * dim_head, bias=False)
         self.to_k = nn.Linear(hidden_size, heads * dim_head, bias=False)
         self.to_v = nn.Linear(hidden_size, heads * dim_head, bias=False)
@@ -93,7 +138,10 @@ class Attention(nn.Module):
         self.to_out = nn.ModuleList([nn.Linear(heads * dim_head, hidden_size, bias=False)])
 
     def forward(
-        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
+        self,
+        hidden_states: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        output_cache: AttentionOutputCache | None = None,
     ) -> torch.Tensor:
         query = self.norm_q(self.to_q(hidden_states).unflatten(-1, (-1, self.head_dim)))
         key = self.norm_k(self.to_k(hidden_states).unflatten(-1, (-1, self.head_dim)))
@@ -102,7 +150,10 @@ class Attention(nn.Module):
             query = _apply_rotary_emb(query, *rotary_emb)
             key = _apply_rotary_emb(key, *rotary_emb)
         if self.sequence_parallel_groups is None:
-            out = self.attend(query, key, value)
+            if output_cache is None:
+                out = self.attend(query, key, value)
+            else:
+                out = self.attend_with_output_cache(query, key, value, output_cache)
         else:
             # Keys and values are gathered rather than rotated: the packed length is rarely a multiple of the
             # group, and one kernel call over the whole sequence is the attention itself.
@@ -139,8 +190,23 @@ class FeedForward(nn.Module):
 
 def _select_rows(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """``table.index_select(0, indices)`` with the gradient summed in float32: every sequence row of one timestep and
-    modality selects the same table row, and CUDA's bfloat16 ``index_add_`` rounds that sum after each of them."""
+    modality selects the same table row, and CUDA's bfloat16 ``index_add_`` rounds that sum after each of them.
+
+    A table no gradient reaches (a frozen AdaLN under LoRA, a no-grad forward) has no such sum: its rows are selected
+    as they are, without a float32 copy of every sequence row."""
+    if not table.requires_grad:
+        return table.index_select(0, indices)
     return table.float().index_select(0, indices).to(table.dtype)
+
+
+def _modulate(
+    hidden_states: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, indices: torch.Tensor
+) -> torch.Tensor:
+    """``hidden_states * (1 + scale[indices]) + shift[indices]``, each row of the sequence by its row of the tables.
+
+    1 + scale is taken on the table's few rows before they are selected: every selected row gets the value it would
+    get after, and the tables' gradients the same sums, without that pass over the sequence."""
+    return hidden_states * _select_rows(1.0 + scale, indices) + _select_rows(shift, indices)
 
 
 class AdaLayerNormModulation(nn.Module):
@@ -167,8 +233,7 @@ class AdaLayerNormOut(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, timestep_indices: torch.Tensor) -> torch.Tensor:
         shift, scale = self.linear(F.silu(temb).to(self.linear.weight.dtype)).chunk(2, dim=-1)
-        hidden_states = self.norm(hidden_states)
-        return hidden_states * (1.0 + _select_rows(scale, timestep_indices)) + _select_rows(shift, timestep_indices)
+        return _modulate(self.norm(hidden_states), scale, shift, timestep_indices)
 
 
 class TokenRefinerBlock(nn.Module):
@@ -228,21 +293,18 @@ class TransformerBlock(nn.Module):
         temb: torch.Tensor,
         adaln_indices: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        attention_output_cache: AttentionOutputCache | None = None,
     ) -> torch.Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(temb)
 
         residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = hidden_states * (1.0 + _select_rows(scale_msa, adaln_indices)) + _select_rows(
-            shift_msa, adaln_indices
+        hidden_states = _modulate(self.norm1(hidden_states), scale_msa, shift_msa, adaln_indices)
+        hidden_states = residual + _select_rows(gate_msa, adaln_indices) * self.attn(
+            hidden_states, rotary_emb, attention_output_cache
         )
-        hidden_states = residual + _select_rows(gate_msa, adaln_indices) * self.attn(hidden_states, rotary_emb)
 
         residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = hidden_states * (1.0 + _select_rows(scale_mlp, adaln_indices)) + _select_rows(
-            shift_mlp, adaln_indices
-        )
+        hidden_states = _modulate(self.norm2(hidden_states), scale_mlp, shift_mlp, adaln_indices)
         return residual + _select_rows(gate_mlp, adaln_indices) * self.ff(hidden_states)
 
 
@@ -307,6 +369,9 @@ class H3Transformer(nn.Module):
         self.proj_out = nn.Linear(hidden_size, video_patch_dim, bias=True)
         self.audio_proj_out = nn.Linear(hidden_size, audio_in_channels, bias=True)
         self.gradient_checkpointing = False
+        # what a training forward under gradient checkpointing may keep of its blocks' attention outputs; 0: none
+        self.attention_output_cache_max_nbytes = 0
+        self._logged_attention_output_cache = False
 
     def forward(
         self,
@@ -343,11 +408,32 @@ class H3Transformer(nn.Module):
 
         temb = self.time_embedder(timestep)
         adaln_indices = timestep_indices * MODALITY_NUM + token_tags
+        checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
+        cache_budget = (
+            AttentionOutputCacheBudget(self.attention_output_cache_max_nbytes)
+            if checkpointing and self.attention_output_cache_max_nbytes > 0
+            else None
+        )
         for block in self.transformer_blocks:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                hidden_states = checkpoint(block, hidden_states, temb, adaln_indices, rotary_emb, use_reentrant=False)
+            if checkpointing:
+                attention_output_cache = None if cache_budget is None else AttentionOutputCache(cache_budget)
+                hidden_states = checkpoint(
+                    block, hidden_states, temb, adaln_indices, rotary_emb, attention_output_cache, use_reentrant=False
+                )
             else:
                 hidden_states = block(hidden_states, temb, adaln_indices, rotary_emb)
+        if cache_budget is not None and not self._logged_attention_output_cache:
+            # a budget below one block's output keeps nothing, and the run would not show it
+            self._logged_attention_output_cache = True
+            logger.info(
+                "Attention output cache: the first training forward (%d rows) kept %d of %d blocks' outputs "
+                "in %.2f of %.2f GiB",
+                hidden_states.shape[0] * hidden_states.shape[1],
+                cache_budget.num_cached_outputs,
+                len(self.transformer_blocks),
+                (self.attention_output_cache_max_nbytes - cache_budget.remaining_nbytes) / 2**30,
+                self.attention_output_cache_max_nbytes / 2**30,
+            )
 
         hidden_states = self.norm_out(hidden_states, temb, timestep_indices).to(self.proj_out.weight.dtype)
         return (

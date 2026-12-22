@@ -71,6 +71,11 @@ trainable, so the gradient dtype does not depend on which forward runs first. FS
 resharded before the adapters are re-enabled, so PEFT restores adapter gradients on
 the shards rather than on gathered copies.
 
+`--teacher-from-lora-base` does the same for the teacher: the group that runs it (under
+`--loss-type dmd2`, the critic) must train LoRA over `--teacher-load` itself, and runs the
+teacher's forwards on its own model with the adapters disabled and in eval mode, so that
+checkpoint is loaded once. The predictions are those of the loaded teacher.
+
 ## EMA and checkpointing
 
 `--use-ema` creates the EMA optimizer. Under `--loss-type nft` it is π_old: the rollout
