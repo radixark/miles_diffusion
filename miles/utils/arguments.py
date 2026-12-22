@@ -1712,7 +1712,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / geneval / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1888,6 +1888,37 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Optional local HPSv3.safetensors; otherwise download it from MizzenAI/HPSv3.",
+            )
+            parser.add_argument(
+                "--geneval-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray GenEval actors used when --rm-type geneval.",
+            )
+            parser.add_argument(
+                "--geneval-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per GenEval actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--geneval-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat GenEval actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--geneval-batch-size",
+                type=int,
+                default=8,
+                help="Batch size per GenEval actor call.",
+            )
+            parser.add_argument(
+                "--geneval-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local copy of GenEval's mmdet Mask2Former checkpoint (.pth); otherwise download it "
+                "from download.openmmlab.com.",
             )
             parser.add_argument(
                 "--clap-num-workers",
@@ -3147,6 +3178,12 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-batch-size must be positive, got {args.hpsv3_batch_size}")
     if args.hpsv3_num_gpus_per_worker < 0:
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
+    if args.geneval_num_workers <= 0:
+        raise ValueError(f"--geneval-num-workers must be positive, got {args.geneval_num_workers}")
+    if args.geneval_batch_size <= 0:
+        raise ValueError(f"--geneval-batch-size must be positive, got {args.geneval_batch_size}")
+    if args.geneval_num_gpus_per_worker < 0:
+        raise ValueError(f"--geneval-num-gpus-per-worker must be non-negative, got {args.geneval_num_gpus_per_worker}")
     if args.clap_num_workers <= 0:
         raise ValueError(f"--clap-num-workers must be positive, got {args.clap_num_workers}")
     if args.clap_batch_size <= 0:
@@ -3174,6 +3211,7 @@ def miles_validate_args(args):
             ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
+            ("geneval", args.geneval_reward_colocate, args.geneval_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
             ("dover", args.dover_reward_colocate, args.dover_num_workers),
             ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
