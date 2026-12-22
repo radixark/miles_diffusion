@@ -104,6 +104,8 @@ class TrainPipelineConfig(abc.ABC):
     supports_mixed_num_frames: bool = False
     # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
     attention_output_cache_backends: tuple[str, ...] = ()
+    # Opt-in: load_vae and decode_latents are implemented, so a loss can train through the decoded image.
+    supports_latent_decoding: bool = False
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
     cfg_batching: bool = False
     # Model-boundary input dtypes (see input_dtype_policy); families opt into casts explicitly.
@@ -205,6 +207,14 @@ class TrainPipelineConfig(abc.ABC):
         ``process_timestep_as_input`` rather than pre-multiplying into it: for a family that
         divides there, the composition is a multiply and a divide that do not cancel in fp32."""
         return sigmas * float(self.num_train_timesteps)
+
+    def load_vae(self, checkpoint_path: str, dtype: torch.dtype) -> torch.nn.Module:
+        """The pipeline checkpoint's VAE, for ``decode_latents``."""
+        raise NotImplementedError(f"{type(self).__name__} does not decode latents")
+
+    def decode_latents(self, vae: torch.nn.Module, latents: torch.Tensor) -> torch.Tensor:
+        """The primary stream's clean latents as fp32 images ``[B, 3, H, W]`` in [0, 1], differentiable in them."""
+        raise NotImplementedError(f"{type(self).__name__} does not decode latents")
 
     def compute_noise_pred(
         self,

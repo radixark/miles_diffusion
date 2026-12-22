@@ -1,6 +1,6 @@
 ---
 title: Stable Diffusion 3 / 3.5
-description: SD3 family config, LoRA targets, and launch recipes for Flow-GRPO and DiffusionNFT.
+description: SD3 family config, LoRA targets, and launch recipes for Flow-GRPO, DiffusionNFT and DRaFT-LV.
 ---
 ## 1. Model introduction
 
@@ -13,7 +13,7 @@ DiT transformer with two text-conditioning inputs (`encoder_hidden_states` +
 
 - Single DiT component — weight sync targets `--update-weight-target-module transformer` (default).
 - LoRA on the joint-attention `attn` projections of both streams (image `to_*`, text `add_*_proj` / `to_add_out`).
-- Supports **Flow-GRPO** (OCR, HPS, or 0.8 OCR + 0.2 PickScore) and **DiffusionNFT** (PickScore) objectives.
+- Supports **Flow-GRPO** (OCR, HPS, or 0.8 OCR + 0.2 PickScore), **DiffusionNFT** (PickScore) and **DRaFT-LV** (PickScore or HPS) objectives.
 - Gated Hugging Face model — requires `HF_TOKEN`.
 
 ## 2. Supported variants
@@ -51,7 +51,7 @@ Prompt datasets live under
 |---|---|---|
 | GRPO + OCR | `flowgrpo_ocr` | `.../flowgrpo_ocr/train.jsonl` |
 | GRPO + HPS | `hpdv2` | `.../hpdv2/train.jsonl` |
-| NFT + PickScore | `flowgrpo_pickscore` | `.../flowgrpo_pickscore/train.jsonl` |
+| NFT + PickScore, DRaFT-LV + PickScore | `flowgrpo_pickscore` | `.../flowgrpo_pickscore/train.jsonl` |
 
 Launch scripts download the matching subset automatically via
 `command_utils.hf_download_dataset`. Override the download root with
@@ -106,6 +106,7 @@ All recipes are Python modules under `scripts/`. Each exposes a Typer CLI
 | `run_diffusion_grpo_sd3_hpsv3_sglang.py` | HPSv3 | 2 colocate | Flow-GRPO |
 | `run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` | 0.8 OCR + 0.2 PickScore | 2 colocate | Flow-GRPO |
 | `run_diffusion_nft_sd3_pickscore.py` | PickScore | 3 (2+1) | DiffusionNFT |
+| `run_diffusion_draft_sd3_pickscore.py` | PickScore | 1 colocate | DRaFT-LV |
 
 ### 5.2 Flow-GRPO + OCR (2 GPU colocate)
 
@@ -185,16 +186,45 @@ Smoke test (1 rollout, OCR dataset, 2 GPUs):
 MILES_SCRIPT_SMOKE=1 python3 scripts/run_diffusion_nft_sd3_pickscore.py
 ```
 
+### 5.6 DRaFT-LV + PickScore (1 GPU colocate)
+
+Script: `scripts/run_diffusion_draft_sd3_pickscore.py`
+
+**Status:** [○ NV — Not verified](../../user-guide/recipe-verification.md#nv)
+
+```bash
+export HF_TOKEN=...
+python3 scripts/run_diffusion_draft_sd3_pickscore.py \
+  --cuda-visible-devices 0
+```
+
+DRaFT-LV ([Directly Fine-Tuning Diffusion Models on Differentiable Rewards](https://arxiv.org/abs/2309.17400)) uses the
+reward model's own gradient instead of an advantage. The rollout runs without a gradient; each final image is then
+noised `--diffusion-draft-num-noises` times at `--diffusion-draft-sigma`, denoised in one step, decoded by the VAE and
+scored, and the gradient of the score runs back to the LoRA. `train/draft_reward` is that score,
+`rollout/reward/raw_mean` the score of the sampled images.
+
+- **Reward:** the loss needs a reward model with a gradient, `--diffusion-draft-reward pickscore` or `hps`; OCR has
+  none.
+- **Reward hacking:** the loss follows the reward model wherever it leads. The training reward can keep rising while the
+  images get worse; the paper's runs on an aesthetic reward end in near-identical images. Score checkpoints with a
+  reward the run does not train on, and look at samples. The paper found scaling the trained LoRA down more effective
+  against it than stopping early or a KL term.
+- **Memory:** the VAE decoder and the reward model keep their activations for the backward, about 3.2 GiB per
+  512 × 512 image on top of the DiT's; `--micro-batch-size` counts these images.
+- **Determinism:** `--deterministic-mode` is rejected, because the backward of the reward model's bicubic resize has no
+  deterministic CUDA kernel.
+
 ### Recipe comparison
 
-| | GRPO + OCR | GRPO + HPS | GRPO + OCR & PickScore | NFT + PickScore |
-|---|---|---|---|---|
-| Script | `run_diffusion_grpo_sd3_ocr_sglang.py` | `run_diffusion_grpo_sd3_hps_sglang.py` | `run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` | `run_diffusion_nft_sd3_pickscore.py` |
-| `--loss-type` | `policy_loss` (default) | `policy_loss` (default) | `policy_loss` (default) | `nft` |
-| SDE | Full window, noise=0.7, CFG=4.5 | Full window, noise=0.7, CFG=4.5 | Full window, noise=0.7, CFG=4.5 | ODE, noise=0 |
-| Reference | LoRA base KL (β 0.04) | LoRA base KL (β 0.01) | LoRA base KL (β 0.04) | None; `π_old` is the EMA (`--use-ema`) |
-| Reward placement | CPU OCR | Colocated HPS actor | CPU OCR + colocated PickScore actor | Dedicated PickScore GPU |
-| Verification | FG | V | V | FG |
+| | GRPO + OCR | GRPO + HPS | GRPO + OCR & PickScore | NFT + PickScore | DRaFT-LV + PickScore |
+|---|---|---|---|---|---|
+| Script | `run_diffusion_grpo_sd3_ocr_sglang.py` | `run_diffusion_grpo_sd3_hps_sglang.py` | `run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` | `run_diffusion_nft_sd3_pickscore.py` | `run_diffusion_draft_sd3_pickscore.py` |
+| `--loss-type` | `policy_loss` (default) | `policy_loss` (default) | `policy_loss` (default) | `nft` | `draft` |
+| SDE | Full window, noise=0.7, CFG=4.5 | Full window, noise=0.7, CFG=4.5 | Full window, noise=0.7, CFG=4.5 | ODE, noise=0 | ODE, noise=0, CFG=3.5 |
+| Reference | LoRA base KL (β 0.04) | LoRA base KL (β 0.01) | LoRA base KL (β 0.04) | None; `π_old` is the EMA (`--use-ema`) | None |
+| Reward placement | CPU OCR | Colocated HPS actor | CPU OCR + colocated PickScore actor | Dedicated PickScore GPU | Colocated PickScore actor, and one in the train actor |
+| Verification | FG | V | V | FG | NV |
 
 ## 6. Recipe configuration
 
@@ -207,6 +237,9 @@ actor shares the rollout GPUs.
 
 **GRPO + OCR & PickScore:** 2 GPUs colocated (`--colocate --pickscore-reward-colocate`);
 OCR on CPU Ray actors, one PickScore actor shares the rollout GPUs.
+
+**DRaFT-LV + PickScore:** 1 GPU colocated (`--colocate --pickscore-reward-colocate`); the train actor also holds the
+VAE and a second PickScore, which sleep with it.
 
 **NFT + PickScore:**
 
@@ -257,6 +290,18 @@ with these settings of its own:
 | LoRA | rank 32, alpha 64, IPC sync |
 | Precision | `--diffusion-forward-dtype fp16` |
 
+**DRaFT-LV + PickScore:**
+
+| Setting | Value |
+|---|---|
+| Algorithm | `--loss-type draft` |
+| Trained step | `--diffusion-draft-sigma 0.12 --diffusion-draft-num-noises 2` |
+| Reward | `--diffusion-draft-reward pickscore`; `--rm-type pickscore` logs the rollout's |
+| Sampling | 25 ODE steps, CFG 3.5; the negative branch carries no gradient |
+| Batch | 16 prompts × 1 sample, one optimizer step |
+| LoRA | rank 32, alpha 64, IPC sync, `--sglang-lora-merge-mode dynamic` |
+| Precision | `--diffusion-forward-dtype bf16`; VAE bf16, reward model fp32 |
+
 ## 7. LoRA and weight sync
 
 All SD3 recipes use LoRA with IPC weight sync:
@@ -275,7 +320,7 @@ and the IPC merge internals.
 
 ## 8. Precision notes
 
-All SD3 launch scripts use fp16 DiT forward:
+The Flow-GRPO and DiffusionNFT launch scripts use fp16 DiT forward (DRaFT-LV trains in bf16):
 
 ```bash
 --diffusion-forward-dtype fp16 \

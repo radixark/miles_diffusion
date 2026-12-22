@@ -156,6 +156,12 @@ class FSDPTrainRayActor(TrainRayActor):
                 lora_adapter_paths=args.teacher_lora_adapter_paths,
                 cpu_offload=args.teacher_cpu_offload,
             )
+        self.loss_hooks = get_loss_hooks(args, role)
+        self.loss_models = {}
+        if self.loss_hooks.load_models is not None:
+            self.loss_models = self.loss_hooks.load_models(args, self.train_pipeline_config)
+            for model in self.loss_models.values():
+                model.requires_grad_(False).eval().to(torch.device("cuda", torch.cuda.current_device()))
         # A natively CPU-offloaded model never sleeps: its parameters stay on the host and its buffers on the GPU.
         self.actor_models_to_sleep = [] if args.fsdp_cpu_offload else list(self.models.values())
         self.frozen_models_to_sleep = [
@@ -163,11 +169,12 @@ class FSDPTrainRayActor(TrainRayActor):
             for models, cpu_offload in (
                 (self.reference_models, args.ref_cpu_offload),
                 (self.teacher_models, args.teacher_cpu_offload),
+                (self.loss_models, False),
             )
             if not cpu_offload
             for model in models.values()
         ]
-        # Reference and teacher weights never change, so each sleep points them back at the host copies kept at wake.
+        # Frozen weights never change, so each sleep points them back at the host copies kept at wake.
         self.frozen_parameter_host_copies_by_model = {model: {} for model in self.frozen_models_to_sleep}
 
         # Force a sync to ensure sharding is complete and old memory is freed.
@@ -182,7 +189,6 @@ class FSDPTrainRayActor(TrainRayActor):
         self.sde_backends = {
             stream_name: load_function(path)() for stream_name, path in args.sde_step_backend_path.items()
         }
-        self.loss_hooks = get_loss_hooks(args, role)
 
         if args.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
@@ -380,6 +386,7 @@ class FSDPTrainRayActor(TrainRayActor):
             rollout_id=rollout_id,
             dp_rank=self.parallel_state.dp_rank,
             external_data=external_data,
+            loss_models=self.loss_models,
         )
         if self.loss_hooks.train_input is not None:
             train_pairs = self.loss_hooks.train_input(loss_ctx, train_pairs)

@@ -29,7 +29,10 @@ class _HPSImageTransform:
         self.std = list(std)
 
     def __call__(self, image: Image.Image) -> torch.Tensor:
-        tensor = vision_functional.to_tensor(image)
+        return self.transform(vision_functional.to_tensor(image))
+
+    def transform(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``[..., 3, H, W]`` in [0, 1] to the model's input; differentiable."""
         height, width = tensor.shape[-2:]
         scale = self.image_size / float(max(height, width))
         new_height, new_width = (round(height * scale), round(width * scale))
@@ -96,11 +99,24 @@ class HPSScorer(torch.nn.Module):
     @torch.no_grad()
     def forward(self, prompts: Sequence[str], images: Sequence[Image.Image]) -> list[float]:
         image_batch = torch.stack([self.preprocess(image) for image in images]).to(self.device, non_blocking=True)
-        text_batch = self.tokenizer(list(prompts)).to(self.device, non_blocking=True)
         with torch.amp.autocast(self.device.type, enabled=self.device.type == "cuda"):
-            outputs = self.model(image_batch, text_batch)
-            scores = torch.diagonal(outputs["image_features"] @ outputs["text_features"].T)
+            scores = self._score(prompts, image_batch)
         return [float(score) for score in scores.detach().float().cpu()]
+
+    def _score(self, prompts: Sequence[str], image_batch: torch.Tensor) -> torch.Tensor:
+        text_batch = self.tokenizer(list(prompts)).to(self.device, non_blocking=True)
+        outputs = self.model(image_batch, text_batch)
+        return torch.diagonal(outputs["image_features"] @ outputs["text_features"].T)
+
+
+class DifferentiableHPS(HPSScorer):
+    """The same score for ``[B, 3, H, W]`` images in [0, 1], as a ``[B]`` tensor with a gradient into the images.
+
+    Runs in fp32: the scorer's fp16 autocast keeps the score and distorts its gradient.
+    """
+
+    def forward(self, prompts: Sequence[str], images: torch.Tensor) -> torch.Tensor:
+        return self._score(prompts, self.preprocess.transform(images))
 
 
 class HPSRewardActor:

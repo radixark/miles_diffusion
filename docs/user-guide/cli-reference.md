@@ -104,7 +104,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Default | What |
 |---|---|---|
-| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `sft_loss`, `custom_loss`, `dmd2`; selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
+| `--loss-type` | `policy_loss` | `policy_loss` (Flow-GRPO), `nft`, `draft`, `sft_loss`, `custom_loss`, `dmd2`; selects each trainer group's hooks from the loss hub, only `custom_loss` reads the four `--custom-*-path` hook flags. |
 | `--advantage-estimator` | `grpo` | Only `grpo` today. |
 | `--diffusion-clip-range` | `1e-4` | PPO ratio clip. |
 | `--diffusion-adv-clip-max` | `5.0` | Advantage clamp. |
@@ -273,7 +273,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`. |
+| `--loss-type` | enum | `policy_loss` | `policy_loss` / `nft` / `draft` / `sft_loss` / `custom_loss` / `dmd2`. |
 | `--advantage-estimator` | enum | `grpo` | |
 | `--disable-grpo-std-normalization` | flag | off | Subtract the group mean only; skip dividing by the group std. Std normalization is also skipped when `n_samples_per_prompt == 1`, since a one-sample group has no std. With `--globalize-reward-mean` the batch mean is subtracted instead, and the batch-wide std from `--globalize-reward-std` is skipped too. |
 | `--globalize-reward-mean` | flag | off | Leave **off** for flow_grpo parity. |
@@ -300,6 +300,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-nft-timestep-strategy-path` | str | `…nft.drop_random_steps` | `(args, num_steps, generator) -> list[int]` returning the denoising steps each sample trains on, in training order; `generator` is seeded per sample. Built in: `drop_random_steps` (random order), `drop_final_steps` (schedule order, noisiest first). The final clean output (σ = 0) is never a training step. |
 | `--diffusion-nft-num-dropped-timesteps` | int | `0` | Steps the built-in strategies drop: random ones per sample for `drop_random_steps`, the final (lowest-noise) ones for `drop_final_steps`. |
 | `--no-diffusion-nft-adaptive-weight` | flag | off | |
+| `--diffusion-draft-reward` | enum | `pickscore` | `draft` only: the reward model the loss differentiates, `pickscore` or `hps`. Every train actor loads it from the `--pickscore-*` / `--hps-*` paths of the rollout reward; `--rm-type` still scores the rollout, for logging. |
+| `--diffusion-draft-sigma` | float | `0.12` | `draft` only: noise level of the one denoising step the gradient runs through. The paper takes its sampler's last step. SD3.5's is at 0.009, where the step hardly changes the image and its gradient is small; 0.12 is about the last of 50 SD1.4 steps spaced 20, 40, …, 1000, as a flow sigma. |
+| `--diffusion-draft-num-noises` | int | `2` | `draft` only: noisy copies of each rollout image to train on, DRaFT-LV's `n`. |
 | `--dmd2-critic-steps-per-rollout` | int | `5` | Critic optimizer steps per rollout under `dmd2`, before the actor's single step. Each DP shard must split into this many steps. The last step's samples are scored by the critic before that step's update, and the actor trains on them only. |
 | `--dmd2-teacher-guidance-scale` | float | – | Required by `dmd2`: the teacher's CFG scale when scoring the student's samples; `1` runs it unguided. |
 | `--dmd2-score-sigma-range` | float float | `0.02 0.98` | `MIN MAX` of the unshifted sigma at which `dmd2` scores the student's samples: the last critic step draws grid points in this range and reads them through each stream's `--fsdp-flow-shift`. The default is the reference DMD2 range. |
@@ -314,7 +317,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward: `dmd2`, or `draft`, which scores its own images; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -467,7 +470,7 @@ not meant for manual runs.
 | `--diffusion-sde-type` | Backend | Dynamics |
 |---|---|---|
 | `sde` | `FlowSdeStepBackend` | Flow-matching SDE over the rollout's recorded sigmas. |
-| `ode` | none | Deterministic rollout (NFT, DMD2); Flow-GRPO does not score an `ode` stream. |
+| `ode` | none | Deterministic rollout (NFT, DRaFT, DMD2); Flow-GRPO does not score an `ode` stream. |
 | `cps` | `CpsSdeStepBackend` | CPS kernel over the rollout's recorded sigmas, log-prob without constants. |
 
 `--sde-step-backend-path` overrides the mapping with your own `SdeStepBackend` subclass.

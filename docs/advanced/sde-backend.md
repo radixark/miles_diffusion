@@ -7,8 +7,9 @@ Flow-matching RL algorithms fall into two paradigms:
 - **Coupled (Flow-GRPO)** — training re-scores the same `(x_t → x_{t+1})`
   transitions that rollout produced, so it needs tractable log-probs via
   `SdeStepBackend`.
-- **Decoupled (DiffusionNFT, …)** — training re-noises the final image at the
-  rollout's sampling sigmas; rollout dynamics are irrelevant, so this backend is unused.
+- **Decoupled (DiffusionNFT, DRaFT, …)** — training re-noises the final image at the
+  rollout's sampling sigmas (DRaFT: at one low sigma of its own); rollout dynamics are irrelevant, so this backend is
+  unused.
 
 ## 1. When it applies
 
@@ -21,6 +22,7 @@ rollout-side values.
 |---|---|---|---|
 | Flow-GRPO | `--loss-type policy_loss` | **Yes** | [Flow-GRPO](https://arxiv.org/abs/2505.05470) |
 | DiffusionNFT | `--loss-type nft` | **No** | [DiffusionNFT](https://arxiv.org/abs/2509.16117) |
+| DRaFT-LV | `--loss-type draft` | **No** | [DRaFT](https://arxiv.org/abs/2309.17400) |
 
 Canonical Flow-GRPO recipe: `scripts/run_diffusion_grpo_sd3_ocr_sglang.py`.
 
@@ -33,7 +35,7 @@ Implementation: `miles/backends/fsdp_utils/sde_step_backend.py`. Override with
 |---|---|---|---|
 | Flow-SDE | `sde` (default) | `FlowSdeStepBackend` | Transition noise std η·√(σ/(1−σ))·√(−dt) with the rollout's recorded σ (the grid's second σ replaces the denominator's σ at σ = 1); [Flow-GRPO](https://arxiv.org/abs/2505.05470) |
 | CPS | `cps` | `CpsSdeStepBackend` | Transition noise std σ_next·sin(η·π/2); log-prob is −(x−μ)², without the Gaussian constants or the 1/(2σ²) scale (forces `--diffusion-log-prob-no-const`); [FlowCPS](https://arxiv.org/abs/2509.05952) |
-| ODE | `ode` | none | Deterministic; NFT, DMD2 or a custom loss formula only, or a stream that Flow-GRPO does not score (see below) — a Flow-GRPO run with every stream `ode` is rejected at parse time |
+| ODE | `ode` | none | Deterministic; NFT, DRaFT, DMD2 or a custom loss formula only, or a stream that Flow-GRPO does not score (see below) — a Flow-GRPO run with every stream `ode` is rejected at parse time |
 
 `--diffusion-noise-level` (η) sets the SDE noise scale. DanceGRPO-style constant-η
 schedules use the same `sde` backend with a tuned η

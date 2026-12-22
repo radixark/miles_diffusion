@@ -1,8 +1,9 @@
 """--loss-type and the trainer role select a group's hooks from the loss hub; only custom_loss reads --custom-*-path.
 
-    (loss_type, role) ──► LossHooks(prepare, formula, train_input, train_output)
+    (loss_type, role) ──► LossHooks(prepare, formula, train_input, train_output, load_models)
       policy_loss / actor   Flow-GRPO prepare + formula, no input / output hook
       nft / actor           NFT prepare + formula
+      draft / actor         DRaFT prepare + formula, load_models = load_draft_models
       sft_loss / actor      SFT prepare + formula
       dmd2 / actor          generator prepare + DMD2 formula, train_input = select_scored_pairs
       dmd2 / critic         critic prepare + critic formula, train_output = score_last_step_samples
@@ -33,6 +34,11 @@ HOOK_PATHS_BY_LOSS_TYPE_AND_ROLE = {
     ("nft", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.nft.prepare_nft_batch",
         formula="miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula",
+    ),
+    ("draft", "actor"): dict(
+        prepare="miles.backends.fsdp_utils.loss_hub.draft.prepare_draft_batch",
+        formula="miles.backends.fsdp_utils.loss_hub.draft.draft_loss_formula",
+        load_models="miles.backends.fsdp_utils.loss_hub.draft.load_draft_models",
     ),
     ("sft_loss", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.sft.prepare_sft_batch",
@@ -72,6 +78,7 @@ def test_builtin_hooks_are_the_functions_the_paths_named(loss_type, role):
         formula=load_function(paths["formula"]),
         train_input=load_function(paths.get("train_input")),
         train_output=load_function(paths.get("train_output")),
+        load_models=load_function(paths.get("load_models")),
     )
 
 

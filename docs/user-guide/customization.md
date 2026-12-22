@@ -33,7 +33,7 @@ signatures they expect, and the defaults they replace — in the same spirit as
 | **Model family** | `--train-pipeline-config-path` | Family `TrainPipelineConfig` |
 | | `--model-backend-path` | Model load / FSDP backend |
 
-`--loss-type` (`policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`) selects the train-side
+`--loss-type` (`policy_loss` / `nft` / `draft` / `sft_loss` / `custom_loss` / `dmd2`) selects the train-side
 hooks of each trainer group from the loss hub, and picks the default expand path; see § Training.
 
 ***
@@ -121,7 +121,7 @@ steps for debugging / A-B runs.
 |---|---|
 | `sde_window` | Random contiguous window (`--diffusion-num-sde-steps`, `--diffusion-sde-window-range`); returns all latents its steps touch |
 | `epoch_global_random_choice` | Subset of `--diffusion-sde-candidate-steps`, shared by each block of `--rollout-batch-size` consecutive prompt groups (one rollout, unless a dynamic-sampling filter drops groups); returns all latents its steps touch |
-| `ode_and_return_last` | No step filter (every step uses `--diffusion-sde-type`, which the DiffusionNFT recipes set to `ode`); return only the final clean `x0` |
+| `ode_and_return_last` | No step filter (every step uses `--diffusion-sde-type`, which the DiffusionNFT and DRaFT recipes set to `ode`); return only the final clean `x0` |
 | `stop_at_random_step` | DMD2 backward simulation: no step filter; stop at a random step `i` and return `x_i` plus its `x0` prediction |
 
 DiffusionNFT picks the timesteps it trains on with a separate hook,
@@ -344,6 +344,7 @@ and optionally a train-input and a train-output hook:
 |---|---|---|---|---|
 | `policy_loss` (default) | Flow-GRPO built-in | `prepare_flow_grpo_batch` | `flow_grpo_loss_formula` | – |
 | `nft` | `data_conversion_hub.nft.expand_samples_to_train_pairs` | `loss_hub.nft.prepare_nft_batch` | `nft_loss_formula` | – |
+| `draft` | `data_conversion_hub.draft.expand_samples_to_train_pairs` | `loss_hub.draft.prepare_draft_batch` | `draft_loss_formula` | – |
 | `sft_loss` | none; convert `sft_rollout.convert_samples_to_train_data` | `loss_hub.sft.prepare_sft_batch` | `sft_loss_formula` | – |
 | `custom_loss` | your expand (or convert) | your prepare | your formula | yours |
 | `dmd2`, actor | `data_conversion_hub.dmd2.expand_samples_to_train_pairs` | `loss_hub.dmd2.prepare_generator_batch` | `dmd2_loss_formula` | `select_scored_pairs` / – |
@@ -354,7 +355,10 @@ that runs no engines (e.g. `miles.rollout.sft_rollout.generate_rollout`; see
 `scripts/run_diffusion_sft_wan22.py`). `custom_loss` is the only loss type that reads the four hook
 flags (`--custom-prepare-train-batch-path`, `--custom-loss-function-path`,
 `--custom-train-input-postprocess-path`, `--custom-train-output-function-path`): any hook left unset
-falls back to the Flow-GRPO built-in. `dmd2` also trains
+falls back to the Flow-GRPO built-in. `draft` also has a `load_models` hook: it loads the frozen VAE and reward model
+that the formula differentiates through as `ctx.loss_models`, and they sleep and wake with the actor. The VAE comes
+from `TrainPipelineConfig.load_vae` and is applied by `decode_latents`; a model family supports `draft` once its config
+implements both and sets `supports_latent_decoding`, which SD3 does today. `dmd2` also trains
 a `critic` group before the actor on each rollout: it starts from `--critic-load` (default
 `--teacher-load`), learns the student's samples with the SFT loss at `--critic-lr` (default `--lr`).
 On its last step its prepare hook also asks for the teacher at the same noisy inputs, and its loss

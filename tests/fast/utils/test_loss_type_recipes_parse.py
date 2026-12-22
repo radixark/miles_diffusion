@@ -2,6 +2,7 @@
 
     policy_loss   Flow-GRPO SDE rollout
     nft           ODE rollout with --use-ema --rollout-weights ema
+    draft         ODE rollout; a model family that decodes latents and the reward model's paths
     sft_loss      --train-only with an external producer; the SFT prepare / loss hooks need no path
     dmd2          --teacher-load, ODE rollout stopped at a random step; the critic group's and the actor's hooks
                   come from the loss hub by role, so the trainer args carry no hook path
@@ -18,7 +19,7 @@ Flow-GRPO trains exactly the streams rolled out with sde or cps, so a stream tha
 out as ode.
 
 A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
-sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it names.
+sends no rollout request. NFT and DRaFT still train the primary stream alone; DMD2 distills the streams it names.
 MiniMax H3 is such a model: its Flow-GRPO recipe trains the video and writes the audio stream out as ode; its DMD2
 recipe distills both streams.
 
@@ -59,13 +60,15 @@ COMMON_ARGV = (
 # The last --diffusion-model-family wins: this picks the fake family whose forward reads the stream "echo".
 ECHO_MODEL = " --diffusion-model-family echo_model"
 # With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
-SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
+SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "draft": "ode", "dmd2": "ode"}
 # DMD2's critic noises every stream the forward reads, each through its own shift.
 ECHO_FLOW_SHIFT = " --fsdp-flow-shift main=3.0,echo=1.5"
 ARGV_BY_LOSS_TYPE = {
     "policy_loss": COMMON_ARGV + "--loss-type policy_loss --diffusion-sde-type sde",
     "nft": COMMON_ARGV
     + "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema",
+    "draft": COMMON_ARGV + "--loss-type draft --diffusion-sde-type ode --diffusion-noise-level 0.0 "
+    "--pickscore-processor-path processor --pickscore-model-path model",
     "sft_loss": (
         "test --hf-checkpoint checkpoint --diffusion-model-family wan2_2 --diffusion-task t2v --train-only "
         "--loss-type sft_loss --prompt-data dataset.yaml --rollout-function-path external.generate "
@@ -90,6 +93,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         primary_stream = "main"
         forward_extra_streams = ()
         supports_cfg_training = True
+        supports_latent_decoding = True
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
 
@@ -266,7 +270,7 @@ def test_a_checkpoint_component_for_a_module_the_run_does_not_train_is_rejected(
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --hf-checkpoint-component transfomer=transformer_ref")
 
 
-@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "draft", "dmd2"])
 def test_a_rollout_run_over_one_stream_trains_that_stream(parse, loss_type):
     assert parse(ARGV_BY_LOSS_TYPE[loss_type]).fsdp_supervised_streams == ["main"]
 
@@ -454,12 +458,43 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
 
 
-def test_nft_trains_the_primary_stream_alone(parse):
-    """Its converter and forward read the primary stream; a second supervised stream would be named, not trained."""
-    with pytest.raises(ValueError, match="trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+@pytest.mark.parametrize("loss_type", ["nft", "draft"])
+def test_nft_and_draft_train_the_primary_stream_alone(parse, loss_type):
+    """Their converter and forward read the primary stream; a second supervised stream would be named, not trained."""
+    with pytest.raises(ValueError, match=f"{loss_type} trains the primary stream alone"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
     with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL)
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
+
+
+@pytest.mark.parametrize(
+    ("flags", "match"),
+    [
+        pytest.param("--diffusion-draft-sigma 0", r"must be in \(0, 1\)", id="no noise, no gradient"),
+        pytest.param("--diffusion-draft-sigma 1", r"must be in \(0, 1\)", id="pure noise"),
+        pytest.param("--diffusion-draft-num-noises 0", "must be positive", id="no train pairs"),
+        pytest.param("--pickscore-model-path ''", "requires --pickscore-model-path", id="no reward model"),
+        pytest.param("--deterministic-mode", "no deterministic CUDA kernel", id="the bicubic backward"),
+        pytest.param("--use-lora --ref-mode lora_base", "uses no reference model", id="a reference forward"),
+        pytest.param("--use-lora --diffusion-kl-beta 0.1", "uses no reference model", id="a KL nothing computes"),
+        pytest.param("--diffusion-recompute-old-log-prob", "only supported for policy_loss", id="log-probs"),
+    ],
+)
+def test_draft_rejects_settings_it_cannot_run(parse, flags, match):
+    with pytest.raises(ValueError, match=match):
+        parse(ARGV_BY_LOSS_TYPE["draft"] + " " + flags)
+
+
+def test_draft_needs_a_family_that_decodes_latents(parse, monkeypatch):
+    """Unchecked, the run would fail on the launch node, as the train actor loads the VAE."""
+    monkeypatch.setattr(parse.config, "supports_latent_decoding", False)
+    with pytest.raises(ValueError, match="does not implement load_vae and decode_latents"):
+        parse(ARGV_BY_LOSS_TYPE["draft"])
+
+
+def test_draft_with_hps_needs_no_pickscore_paths(parse):
+    argv = ARGV_BY_LOSS_TYPE["draft"].split(" --pickscore")[0].replace("--rm-type pickscore", "--rm-type hps")
+    assert parse(argv + " --diffusion-draft-reward hps").diffusion_draft_reward == "hps"
 
 
 @pytest.mark.parametrize("supervised", ["main", "main,echo"])
