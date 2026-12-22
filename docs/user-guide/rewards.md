@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2, DRaFT), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides global `--rm-type` |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -51,6 +51,9 @@ batching. For video outputs, frames are uniformly sampled
 | `--pickscore-model-path` | — | Required for pickscore |
 | `--pickscore-num-frames` | None | Evenly spaced video frames scored per sample (None = every frame) |
 | `--pickscore-reward-colocate` | False | Seat the `--pickscore-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
+`--loss-type draft` trains on this score's gradient with `DifferentiablePickScore`, which runs the processor's resize,
+crop and normalization on the decoded image tensor and shares the rest with the rollout scorer.
 
 Example from `scripts/run_diffusion_nft_sd3_pickscore.py`:
 
@@ -93,6 +96,9 @@ Use a custom RM when defining video frame aggregation semantics.
 | `--hps-version` | `v2.1` | `v2.0` or `v2.1` checkpoint |
 | `--hps-checkpoint-path` | None | Local checkpoint; unset downloads from `xswu/HPSv2` |
 | `--hps-reward-colocate` | False | Seat the `--hps-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
+`--loss-type draft --diffusion-draft-reward hps` trains on this score's gradient with `DifferentiableHPS`, which scores
+the decoded image tensor in fp32.
 
 Example from `scripts/run_diffusion_grpo_sd3_hps_sglang.py`:
 
@@ -433,7 +439,7 @@ Dataset repo: [`rockdu/miles-diffusion-datasets`](https://huggingface.co/dataset
 | Subset | Used by |
 |---|---|
 | `hpdv2/` | SD3 HPS Flow-GRPO |
-| `flowgrpo_pickscore/` | PickScore recipes (SD3 NFT, Qwen-Image, Wan2.2, LTX, Cosmos3, Krea-2, MiniMax H3) |
+| `flowgrpo_pickscore/` | PickScore recipes (SD3 NFT and DRaFT, Qwen-Image, Wan2.2, LTX, Cosmos3, Krea-2, MiniMax H3) |
 | `flowgrpo_ocr/` | SD3 OCR and OCR & PickScore Flow-GRPO, Krea-2 OCR NFT, NFT smoke test |
 
 ### Per-sample rm_type override

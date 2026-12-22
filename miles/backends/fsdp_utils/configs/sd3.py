@@ -16,6 +16,7 @@ class SD3TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2i",)
     hf_ckpt_name_patterns = ("stable-diffusion-3", "sd3")
     cfg_batching = False
+    supports_latent_decoding = True
 
     lora_target_modules = [
         "attn.to_q",
@@ -71,3 +72,13 @@ class SD3TrainPipelineConfig(TrainPipelineConfig):
     ) -> torch.Tensor:
         scale = true_cfg_scale if true_cfg_scale is not None else guidance_scale
         return noise_pred_neg + scale * (noise_pred_pos - noise_pred_neg)
+
+    def load_vae(self, checkpoint_path: str, dtype: torch.dtype) -> torch.nn.Module:
+        from diffusers import AutoencoderKL
+
+        return AutoencoderKL.from_pretrained(checkpoint_path, subfolder="vae", torch_dtype=dtype)
+
+    def decode_latents(self, vae: torch.nn.Module, latents: torch.Tensor) -> torch.Tensor:
+        latents = latents / vae.config.scaling_factor + vae.config.shift_factor
+        images = vae.decode(latents.to(vae.dtype), return_dict=False)[0]
+        return (images.float() / 2 + 0.5).clamp(0, 1)

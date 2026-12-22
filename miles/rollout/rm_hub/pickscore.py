@@ -6,6 +6,8 @@ from dataclasses import replace
 import ray
 import torch
 from PIL import Image
+from torchvision.transforms import InterpolationMode
+from torchvision.transforms import functional as vision_functional
 
 from miles.utils.misc import SingletonMeta
 from miles.utils.output_store import StoredTensor
@@ -47,7 +49,9 @@ class PickScoreScorer(torch.nn.Module):
         image_inputs = {k: v.to(device=self.device) for k, v in image_inputs.items()}
         if "pixel_values" in image_inputs:
             image_inputs["pixel_values"] = image_inputs["pixel_values"].float()
+        return [float(score) for score in self._score(prompts, image_inputs).detach().cpu()]
 
+    def _score(self, prompts: Sequence[str], image_inputs: dict[str, torch.Tensor]) -> torch.Tensor:
         text_inputs = self.processor(
             text=list(prompts),
             return_tensors="pt",
@@ -65,8 +69,26 @@ class PickScoreScorer(torch.nn.Module):
 
         scores = self.model.logit_scale.exp() * (text_embs * image_embs).sum(dim=-1)
         # Flow-Factory convention: scale raw PickScore logits (~0-26) to ~0-1.
-        scores = scores.float() / 26.0
-        return [float(score) for score in scores.detach().cpu()]
+        return scores.float() / 26.0
+
+
+class DifferentiablePickScore(PickScoreScorer):
+    """The same score for ``[B, 3, H, W]`` images in [0, 1], as a ``[B]`` tensor with a gradient into the images.
+
+    The CLIP processor's image steps run on the float images: resize the shortest edge, centre crop, normalize.
+    """
+
+    def forward(self, prompts: Sequence[str], images: torch.Tensor) -> torch.Tensor:
+        config = self.processor.image_processor
+        pixel_values = vision_functional.resize(
+            images, [config.size["shortest_edge"]], interpolation=InterpolationMode.BICUBIC, antialias=True
+        )
+        # torchvision's center_crop rounds an odd margin's half up, one pixel off the processor.
+        height, width = config.crop_size["height"], config.crop_size["width"]
+        top, left = (pixel_values.shape[-2] - height) // 2, (pixel_values.shape[-1] - width) // 2
+        pixel_values = vision_functional.crop(pixel_values, top, left, height, width)
+        pixel_values = vision_functional.normalize(pixel_values, mean=config.image_mean, std=config.image_std)
+        return self._score(prompts, {"pixel_values": pixel_values})
 
 
 class PickScoreRewardActor:

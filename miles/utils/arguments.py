@@ -114,10 +114,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    if args.loss_type == "nft" and supervised is None and len(streams) > 1:
+    if args.loss_type in ("nft", "draft") and supervised is None and len(streams) > 1:
         raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type nft trains the primary one "
-            f"alone: pass --fsdp-supervised-streams {args.primary_stream}"
+            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
+            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
         )
     if supervised is None:
         if len(streams) > 1:
@@ -132,10 +132,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
         )
-    if args.loss_type == "nft" and supervised != [args.primary_stream]:
+    if args.loss_type in ("nft", "draft") and supervised != [args.primary_stream]:
         raise ValueError(
-            f"--loss-type nft trains the primary stream alone: --fsdp-supervised-streams {args.primary_stream}, "
-            f"got {supervised}"
+            f"--loss-type {args.loss_type} trains the primary stream alone: "
+            f"--fsdp-supervised-streams {args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -1107,13 +1107,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--loss-type",
                 type=str,
-                choices=["policy_loss", "sft_loss", "custom_loss", "nft", "dmd2"],
+                choices=["policy_loss", "sft_loss", "custom_loss", "nft", "dmd2", "draft"],
                 default="policy_loss",
                 help=(
                     "Train objective. Each loss type selects its prepare / loss-formula / train-input / train-output "
-                    "hooks from the loss hub by (loss_type, trainer role): policy_loss is Flow-GRPO; nft and dmd2 "
-                    "also pick their default --custom-expand-samples-to-train-pairs-path, and dmd2 trains a critic "
-                    "group before the actor. Only custom_loss reads the --custom-*-path hook flags. "
+                    "hooks from the loss hub by (loss_type, trainer role): policy_loss is Flow-GRPO; nft, dmd2 and "
+                    "draft also pick their default --custom-expand-samples-to-train-pairs-path, dmd2 trains a critic "
+                    "group before the actor, and draft follows a differentiable reward's gradient. "
+                    "Only custom_loss reads the --custom-*-path hook flags. "
                     "DiT forward always stays in the FSDP actor."
                 ),
             )
@@ -1189,6 +1190,28 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=0,
                 help="Sampling steps the built-in NFT timestep strategies drop: random ones per sample for "
                 "drop_random_steps, the final (lowest-noise) ones for drop_final_steps.",
+            )
+            parser.add_argument(
+                "--diffusion-draft-reward",
+                type=str,
+                choices=["pickscore", "hps"],
+                default="pickscore",
+                help="Reward model --loss-type draft differentiates, loaded in every train actor from the same "
+                "--pickscore-* / --hps-* paths as the rollout reward. --rm-type still scores the rollout, for logging.",
+            )
+            parser.add_argument(
+                "--diffusion-draft-sigma",
+                type=float,
+                default=0.12,
+                help="Noise level of the one denoising step DRaFT trains. The paper takes its sampler's last step. "
+                "SD3.5's is at 0.009, where the step hardly changes the image and its gradient is small; 0.12 is about "
+                "the last of 50 SD1.4 steps spaced 20, 40, ..., 1000, as a flow sigma.",
+            )
+            parser.add_argument(
+                "--diffusion-draft-num-noises",
+                type=int,
+                default=2,
+                help="Noisy copies of each rollout image DRaFT-LV trains on (the paper's n).",
             )
             parser.add_argument(
                 "--dmd2-critic-steps-per-rollout",
@@ -2137,6 +2160,12 @@ def set_default_diffusion_args(args) -> None:
                 "miles.ray.data_conversion_hub.nft.expand_samples_to_train_pairs"
             )
 
+    if args.loss_type == "draft":
+        if args.custom_expand_samples_to_train_pairs_path is None:
+            args.custom_expand_samples_to_train_pairs_path = (
+                "miles.ray.data_conversion_hub.draft.expand_samples_to_train_pairs"
+            )
+
     if args.loss_type == "dmd2":
         if args.custom_expand_samples_to_train_pairs_path is None:
             args.custom_expand_samples_to_train_pairs_path = (
@@ -2353,7 +2382,7 @@ def validate_train_sde_backend(args) -> None:
         )
     if not scored and _uses_flow_grpo_formula(args):
         raise ValueError(
-            "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DMD2 or a custom loss formula; "
+            "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DRaFT, DMD2 or a custom loss formula; "
             "the Flow-GRPO loss needs an sde or cps rollout of at least one stream"
         )
     supervised = args.fsdp_supervised_streams
@@ -2466,6 +2495,33 @@ def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
             f"--loss-type dmd2 noises every stream on the critic's sigma grid: --fsdp-flow-shift takes a shift for "
             f"each of {list(streams)}, got {args.fsdp_flow_shift}"
         )
+
+
+def validate_draft_args(args, cfg_cls) -> None:
+    if not cfg_cls.supports_latent_decoding:
+        raise ValueError(
+            f"--loss-type draft trains through the decoded image, and {cfg_cls.__name__} does not implement "
+            "load_vae and decode_latents"
+        )
+    if not 0 < args.diffusion_draft_sigma < 1:
+        raise ValueError(f"--diffusion-draft-sigma must be in (0, 1), got {args.diffusion_draft_sigma}")
+    if args.diffusion_draft_num_noises <= 0:
+        raise ValueError(f"--diffusion-draft-num-noises must be positive, got {args.diffusion_draft_num_noises}")
+    if args.diffusion_draft_reward == "pickscore" and not (
+        args.pickscore_model_path and args.pickscore_processor_path
+    ):
+        raise ValueError(
+            "--diffusion-draft-reward pickscore requires --pickscore-model-path and --pickscore-processor-path"
+        )
+    if args.deterministic_mode:
+        raise ValueError(
+            "--loss-type draft does not support --deterministic-mode: the backward of the reward model's bicubic "
+            "resize has no deterministic CUDA kernel"
+        )
+    if args.ref_mode != "none" or any(beta > 0 for beta in args.diffusion_kl_beta.values()):
+        raise ValueError("--loss-type draft uses no reference model; drop --ref-mode and --diffusion-kl-beta")
+    if args.diffusion_recompute_old_log_prob:
+        raise ValueError("--diffusion-recompute-old-log-prob is only supported for policy_loss / Flow-GRPO, not draft")
 
 
 def validate_dmd2_args(args) -> None:
@@ -2983,6 +3039,9 @@ def miles_validate_args(args):
             raise ValueError(
                 "--diffusion-recompute-old-log-prob is only supported for policy_loss / Flow-GRPO, not NFT"
             )
+
+    if args.loss_type == "draft":
+        validate_draft_args(args, cfg_cls)
 
     if is_nft and not (args.use_ema and args.rollout_weights == "ema"):
         raise ValueError("--loss-type nft samples and trains against pi_old; set --use-ema --rollout-weights ema")

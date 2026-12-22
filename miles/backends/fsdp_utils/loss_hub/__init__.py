@@ -17,6 +17,7 @@ from miles.backends.fsdp_utils.loss_hub.dmd2 import (
     score_last_step_samples,
     select_scored_pairs,
 )
+from miles.backends.fsdp_utils.loss_hub.draft import draft_loss_formula, load_draft_models, prepare_draft_batch
 from miles.backends.fsdp_utils.loss_hub.flow_grpo import flow_grpo_loss_formula, prepare_flow_grpo_batch
 from miles.backends.fsdp_utils.loss_hub.nft import nft_loss_formula, prepare_nft_batch
 from miles.backends.fsdp_utils.loss_hub.sft import prepare_sft_batch, sft_loss_formula
@@ -38,18 +39,21 @@ class LossHooks:
     its batch (None for a stage the prepare hook did not ask for). ``train_input`` preprocesses the rank's train pairs
     before micro-batching, and ``train_output(ctx, train_pairs, train_output_inputs)`` runs after the train steps and
     hands its return value to the groups that train later; ``train_output_inputs`` is the list the formulas filled
-    during this train call.
+    during this train call. ``load_models(args, train_pipeline_config)`` returns the frozen models the formula
+    differentiates through, by name; they reach the hooks as ``ctx.loss_models``.
     """
 
     prepare: Callable[..., PreparedBatches]
     formula: Callable[..., torch.Tensor | None]
     train_input: Callable[[DiffusionLossContext, list], list] | None = None
     train_output: Callable[[DiffusionLossContext, list, list], Any] | None = None
+    load_models: Callable[[Namespace, Any], dict[str, torch.nn.Module]] | None = None
 
 
 LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("policy_loss", "actor"): LossHooks(prepare_flow_grpo_batch, flow_grpo_loss_formula),
     ("nft", "actor"): LossHooks(prepare_nft_batch, nft_loss_formula),
+    ("draft", "actor"): LossHooks(prepare_draft_batch, draft_loss_formula, load_models=load_draft_models),
     ("sft_loss", "actor"): LossHooks(prepare_sft_batch, sft_loss_formula),
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),

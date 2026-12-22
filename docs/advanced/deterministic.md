@@ -51,6 +51,8 @@ classified explicitly:
 
 Any other backend is **rejected**. The check runs **driver-side, before any actor launches**
 (`validate_attention_args`), so a misconfiguration fails in seconds instead of after a multi-node startup.
+`--loss-type draft` is rejected there too: the backward of its reward model's bicubic resize has no deterministic CUDA
+kernel.
 
 `_flash_3` / `_flash_4` are also rejected when the installed package's `flash_attn_func` has no `deterministic`
 parameter (driver-side, same check). Native model packages (LTX, MiniMax H3) additionally check their own kernel at actor init

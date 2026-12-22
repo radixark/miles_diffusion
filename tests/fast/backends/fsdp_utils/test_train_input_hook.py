@@ -4,6 +4,7 @@
         --train-input hook (filter / reorder / rewrite)--> preprocessed pairs
     preprocessed pairs --> micro-batch schedule --> training forwards, in order
     preprocessed pairs --> train-output hook (the same ctx, the list the forwards filled)
+    ctx.loss_models    = the models the loss type's load_models hook returned
     no hook            --> the converted train pairs, as before
     the metric buffer of the training forwards is created with the run's rollout streams
 
@@ -63,6 +64,7 @@ def _actor(train_input, train_output, forwarded, **args):
         lists=lists,
         models={},
         reference_models={},
+        loss_models={"reward": torch.nn.Identity()},
         train_pipeline_config=None,
         sde_backends={},
         args=Namespace(
@@ -126,6 +128,7 @@ def test_later_stages_see_the_preprocessed_pairs():
     assert input_pairs == pairs
     for stage_ctx in (input_ctx, ctx):
         assert (stage_ctx.rollout_id, stage_ctx.external_data) == (3, {"critic": scores})
+        assert stage_ctx.loss_models is actor.loss_models
     # Two optimizer steps of two micro-batches each: the id counts on, the step index follows the window.
     assert forwarded == [
         (0, 0, False, [preprocessed[0]]),

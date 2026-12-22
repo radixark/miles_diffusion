@@ -31,7 +31,7 @@ def nft_batch(
     """Corrupt clean x0 at each pair's sigma; CFG-free cond. ``microbatch_id`` seeds the noise; ``optim_step_idx`` is
     part of every prepare hook's signature and unused here."""
     if len(ctx.models) != 1:
-        raise ValueError("DiffusionNFT currently supports a single DiT component")
+        raise ValueError(f"--loss-type {ctx.args.loss_type} currently supports a single DiT component")
     device = ctx.device
     config = ctx.train_pipeline_config
     bsz = len(batch)
