@@ -9,7 +9,10 @@ steps, LoRA, --deterministic-mode, so every metric is compared bit for bit.
 
 The student steps on groups 1 and 3 of each rollout, which at --rollout-seed 42 draw (768x1344, 96) and
 (768x768, 144) in both rollouts: their per-bucket replay metrics are checked, and each equals its paired twin bit for
-bit. 1344x768 is rendered and trains the critic, but reaches no student step, so it has no per-bucket metric here."""
+bit. 1344x768 is rendered and trains the critic, but reaches no student step, so it has no per-bucket metric here.
+
+The critic's frozen LoRA base is the teacher here (--teacher-from-lora-base), where that proxy loads one: the standard
+was recorded with a loaded teacher, so the two give the same metrics bit for bit."""
 
 from tests.ci.e2e_metrics_registry import register_e2e_ci
 
@@ -43,7 +46,7 @@ register_e2e_ci(
         "--balanced-buckets",
         "--lora",
         "--extra-args",
-        "--deterministic-mode",
+        "--deterministic-mode --teacher-from-lora-base",
     ],
     metrics=[
         "train/critic-loss",

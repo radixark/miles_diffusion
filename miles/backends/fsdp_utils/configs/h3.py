@@ -9,6 +9,7 @@ from argparse import Namespace
 
 import torch
 
+from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD
 from miles.utils.types import CondKwargs
 
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
@@ -132,6 +133,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     resolution_granularity = H3_CANVAS_MULTIPLE
     # The packed layout carries each sample's video and audio length too.
     supports_mixed_num_frames = True
+    attention_output_cache_backends = tuple(FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD)
 
     lora_target_modules = [
         "attn.to_q",

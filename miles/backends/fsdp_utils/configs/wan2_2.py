@@ -20,8 +20,9 @@ class Wan2_2TrainPipelineConfig(TrainPipelineConfig):
     # ("transformer_2") the rest.
     boundary_ratio = 0.875
 
-    def postprocess_model_after_materialize(self, model: torch.nn.Module) -> None:
-        """Patchify with a GEMM so the trainer matches the engine's fp32-accumulating F.linear."""
+    def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
+        """Patchify with a GEMM so the trainer matches the engine's fp32-accumulating F.linear. Before LoRA, so that
+        a LoRA on patch_embedding wraps the patched Conv3d as its base layer."""
         for name, module in model.named_modules():
             if name.endswith("patch_embedding") and isinstance(module, torch.nn.Conv3d):
                 module.forward = types.MethodType(_gemm_patchify_forward, module)

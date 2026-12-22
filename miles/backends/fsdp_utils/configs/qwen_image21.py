@@ -208,5 +208,5 @@ class QwenImage21TrainPipelineConfig(TrainPipelineConfig):
         scale = true_cfg_scale if true_cfg_scale is not None else guidance_scale
         return noise_pred_neg + scale * (noise_pred_pos - noise_pred_neg)
 
-    def postprocess_model_after_materialize(self, model: torch.nn.Module) -> None:
+    def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
         _rebuild_qwen21_rope_on_cuda(model)
