@@ -1,6 +1,6 @@
 ---
 title: Stable Diffusion 3 / 3.5
-description: SD3 family config, LoRA targets, and launch recipes for Flow-GRPO and DiffusionNFT.
+description: SD3 family config, LoRA targets, and launch recipes for Flow-GRPO, DiffusionNFT and RAM.
 ---
 ## 1. Model introduction
 
@@ -13,7 +13,7 @@ DiT transformer with two text-conditioning inputs (`encoder_hidden_states` +
 
 - Single DiT component — weight sync targets `--update-weight-target-module transformer` (default).
 - LoRA on the joint-attention `attn` projections of both streams (image `to_*`, text `add_*_proj` / `to_add_out`).
-- Supports **Flow-GRPO** (OCR, HPS, or 0.8 OCR + 0.2 PickScore) and **DiffusionNFT** (PickScore) objectives.
+- Supports **Flow-GRPO** (OCR, HPS, or 0.8 OCR + 0.2 PickScore), **DiffusionNFT** (PickScore) and **RAM** (PickScore) objectives.
 - Gated Hugging Face model — requires `HF_TOKEN`.
 
 ## 2. Supported variants
@@ -51,7 +51,7 @@ Prompt datasets live under
 |---|---|---|
 | GRPO + OCR | `flowgrpo_ocr` | `.../flowgrpo_ocr/train.jsonl` |
 | GRPO + HPS | `hpdv2` | `.../hpdv2/train.jsonl` |
-| NFT + PickScore | `flowgrpo_pickscore` | `.../flowgrpo_pickscore/train.jsonl` |
+| NFT + PickScore, RAM + PickScore | `flowgrpo_pickscore` | `.../flowgrpo_pickscore/train.jsonl` |
 
 Launch scripts download the matching subset automatically via
 `command_utils.hf_download_dataset`. Override the download root with
@@ -106,6 +106,7 @@ All recipes are Python modules under `scripts/`. Each exposes a Typer CLI
 | `run_diffusion_grpo_sd3_hpsv3_sglang.py` | HPSv3 | 2 colocate | Flow-GRPO |
 | `run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` | 0.8 OCR + 0.2 PickScore | 2 colocate | Flow-GRPO |
 | `run_diffusion_nft_sd3_pickscore.py` | PickScore | 3 (2+1) | DiffusionNFT |
+| `run_diffusion_ram_sd3_pickscore.py` | PickScore | 2 colocate | RAM |
 
 ### 5.2 Flow-GRPO + OCR (2 GPU colocate)
 
@@ -184,6 +185,24 @@ Smoke test (1 rollout, OCR dataset, 2 GPUs):
 ```bash
 MILES_SCRIPT_SMOKE=1 python3 scripts/run_diffusion_nft_sd3_pickscore.py
 ```
+
+### 5.6 RAM + PickScore (2 GPU colocate)
+
+Script: `scripts/run_diffusion_ram_sd3_pickscore.py`
+
+**Status:** [○ NV — Not verified](../../user-guide/recipe-verification.md#nv)
+
+```bash
+export HF_TOKEN=...
+python3 scripts/run_diffusion_ram_sd3_pickscore.py \
+  --cuda-visible-devices 6,7
+```
+
+RAM ([Reinforce Adjoint Matching](https://arxiv.org/abs/2605.10759),
+[reference code](https://github.com/AndreasBergmeister/ram)) samples under `π_old` like DiffusionNFT, noises each final
+image again at 8 noise levels, and regresses the velocity onto the LoRA-free base model's, moved by the advantage:
+`v_ref + c·A·((ε − x0) − v_old)`. The multiplier `c` depends on the reward: too large a value trades image quality for
+reward, so check samples as well as the curve.
 
 ### Recipe comparison
 

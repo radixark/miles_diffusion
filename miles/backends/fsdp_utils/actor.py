@@ -406,7 +406,7 @@ class FSDPTrainRayActor(TrainRayActor):
             microbatch_schedule=microbatch_schedule,
             parallel_state=self.parallel_state,
         )
-        if self.args.loss_type == "nft":
+        if self.args.loss_type in ("nft", "ram"):
             validate_sample_aligned_windows(
                 train_pairs=train_pairs,
                 microbatch_schedule=microbatch_schedule,
@@ -598,7 +598,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
         # pi_old: the latest EMA, also when an async batch was sampled with the EMA before it.
         old_pred = None
-        if self.args.loss_type == "nft":
+        if self.args.loss_type in ("nft", "ram"):
             with torch.no_grad(), self.ema_optimizer.use_weights(prepared.model):
                 old_pred = _compute_noise_pred(prepared.model, prepared)
 

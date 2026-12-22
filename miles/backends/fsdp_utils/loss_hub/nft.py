@@ -31,7 +31,7 @@ def nft_batch(
     """Corrupt clean x0 at each pair's sigma; CFG-free cond. ``microbatch_id`` seeds the noise; ``optim_step_idx`` is
     part of every prepare hook's signature and unused here."""
     if len(ctx.models) != 1:
-        raise ValueError("DiffusionNFT currently supports a single DiT component")
+        raise ValueError(f"--loss-type {ctx.args.loss_type} currently supports a single DiT component")
     device = ctx.device
     config = ctx.train_pipeline_config
     bsz = len(batch)
@@ -46,7 +46,8 @@ def nft_batch(
     noise_generator = torch.Generator(device=device).manual_seed(
         stable_hash("nft_corrupt", int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
     )
-    xt = corrupt(x0, t, sample_noise(x0, generator=noise_generator))
+    noise = sample_noise(x0, generator=noise_generator)
+    xt = corrupt(x0, t, noise)
     # NFT trains the visual stream alone, so the pair carries no other stream.
     return PreparedBatch(
         latents={"visual": xt},
@@ -62,7 +63,7 @@ def nft_batch(
         neg_cond=None,
         joint_cond=None,
         advantage=advantage,
-        extras={"x0": x0},
+        extras={"x0": x0, "noise": noise},
     )
 
 

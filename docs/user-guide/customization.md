@@ -33,7 +33,7 @@ signatures they expect, and the defaults they replace — in the same spirit as
 | **Model family** | `--train-pipeline-config-path` | Family `TrainPipelineConfig` |
 | | `--model-backend-path` | Model load / FSDP backend |
 
-`--loss-type` (`policy_loss` / `nft` / `sft_loss` / `custom_loss` / `dmd2`) selects the train-side
+`--loss-type` (`policy_loss` / `nft` / `ram` / `sft_loss` / `custom_loss` / `dmd2`) selects the train-side
 hooks of each trainer group from the loss hub, and picks the default expand path; see § Training.
 
 ***
@@ -121,7 +121,7 @@ steps for debugging / A-B runs.
 |---|---|
 | `sde_window` | Random contiguous window (`--diffusion-num-sde-steps`, `--diffusion-sde-window-range`); returns all latents its steps touch |
 | `epoch_global_random_choice` | Subset of `--diffusion-sde-candidate-steps`, shared by each block of `--rollout-batch-size` consecutive prompt groups (one rollout, unless a dynamic-sampling filter drops groups); returns all latents its steps touch |
-| `ode_and_return_last` | No step filter (every step uses `--diffusion-sde-type`, which the DiffusionNFT recipes set to `ode`); return only the final clean `x0` |
+| `ode_and_return_last` | No step filter (every step uses `--diffusion-sde-type`, which the DiffusionNFT and RAM recipes set to `ode`); return only the final clean `x0` |
 | `stop_at_random_step` | DMD2 backward simulation: no step filter; stop at a random step `i` and return `x_i` plus its `x0` prediction |
 
 DiffusionNFT picks the timesteps it trains on with a separate hook,
@@ -344,6 +344,7 @@ and optionally a train-input and a train-output hook:
 |---|---|---|---|---|
 | `policy_loss` (default) | Flow-GRPO built-in | `prepare_flow_grpo_batch` | `flow_grpo_loss_formula` | – |
 | `nft` | `data_conversion_hub.nft.expand_samples_to_train_pairs` | `loss_hub.nft.prepare_nft_batch` | `nft_loss_formula` | – |
+| `ram` | `data_conversion_hub.ram.expand_samples_to_train_pairs` | `loss_hub.nft.prepare_nft_batch` | `ram_loss_formula` | – |
 | `sft_loss` | none; convert `sft_rollout.convert_samples_to_train_data` | `loss_hub.sft.prepare_sft_batch` | `sft_loss_formula` | – |
 | `custom_loss` | your expand (or convert) | your prepare | your formula | yours |
 | `dmd2`, actor | `data_conversion_hub.dmd2.expand_samples_to_train_pairs` | `loss_hub.dmd2.prepare_generator_batch` | `dmd2_loss_formula` | `select_scored_pairs` / – |
@@ -427,7 +428,7 @@ Read only under `--loss-type custom_loss`. `optim_step_idx` is the micro-batch's
 `train_output_inputs` is the list the formula may fill for the train-output hook, empty at the start of each train
 call. `new_pred`, `old_pred` and `ref_pred` are keyed by the same stream
 names as `prepared.latents`. `old_pred` (the EMA forward) is `None` for a custom formula, since the trunk runs it
-only under `--loss-type nft`; `ref_pred` is `None` with `--ref-mode none`. `teacher_pred` is the frozen teacher's
+only under `--loss-type nft` and `ram`; `ref_pred` is `None` with `--ref-mode none`. `teacher_pred` is the frozen teacher's
 no-grad prediction on `teacher_batch`, the stage the prepare hook returned as `PreparedBatches.teacher`, run before
 the training forward; `actor_forward_pred` is the actor's no-grad prediction on `actor_forward_batch`
 (`PreparedBatches.actor_forward`). A stage the hook did not return arrives as `None` for both its pred and its batch.

@@ -586,7 +586,8 @@ def test_a_lora_base_forward_keeps_adapter_gradients_on_fsdp_shards(lora_base_st
         dist.destroy_process_group()
 
 
-def test_nft_gets_ema_as_old_and_lora_base_as_kl_reference(tmp_path, unsharded_model_loader):
+@pytest.mark.parametrize("loss_type", ["nft", "ram"])
+def test_nft_and_ram_get_ema_as_old_and_lora_base_as_reference(tmp_path, unsharded_model_loader, loss_type):
     # actor adapters moved away from their EMA copy:
     #   old_pred = actor with EMA weights (pi_old), ref_pred = actor with adapters disabled, all three differ
     parallel, _ = unsharded_model_loader
@@ -613,7 +614,7 @@ def test_nft_gets_ema_as_old_and_lora_base_as_kl_reference(tmp_path, unsharded_m
         with model.disable_adapter():
             expected_ref = model(inputs)
     harness, observed = make_actor_forward_harness(
-        actor, {}, component, inputs, "lora_base", loss_type="nft", ema_optimizer=ema_optimizer
+        actor, {}, component, inputs, "lora_base", loss_type=loss_type, ema_optimizer=ema_optimizer
     )
     load_actor_forward_method()(
         harness,

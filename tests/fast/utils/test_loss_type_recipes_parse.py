@@ -2,6 +2,7 @@
 
     policy_loss   Flow-GRPO SDE rollout
     nft           ODE rollout with --use-ema --rollout-weights ema
+    ram           NFT's command plus --fsdp-flow-shift; the lora_base reference turns on by itself
     sft_loss      --train-only with an external producer; the SFT prepare / loss hooks need no path
     dmd2          --teacher-load, ODE rollout stopped at a random step; the critic group's and the actor's hooks
                   come from the loss hub by role, so the trainer args carry no hook path
@@ -59,13 +60,16 @@ COMMON_ARGV = (
 # The last --diffusion-model-family wins: this picks the fake family whose forward reads the stream "echo".
 ECHO_MODEL = " --diffusion-model-family echo_model"
 # With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
-SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
+SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "ram": "ode", "dmd2": "ode"}
 # DMD2's critic noises every stream the forward reads, each through its own shift.
 ECHO_FLOW_SHIFT = " --fsdp-flow-shift main=3.0,echo=1.5"
 ARGV_BY_LOSS_TYPE = {
     "policy_loss": COMMON_ARGV + "--loss-type policy_loss --diffusion-sde-type sde",
     "nft": COMMON_ARGV
     + "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema",
+    "ram": COMMON_ARGV
+    + "--loss-type ram --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema "
+    "--use-lora --fsdp-flow-shift main=3.0",
     "sft_loss": (
         "test --hf-checkpoint checkpoint --diffusion-model-family wan2_2 --diffusion-task t2v --train-only "
         "--loss-type sft_loss --prompt-data dataset.yaml --rollout-function-path external.generate "
@@ -266,7 +270,7 @@ def test_a_checkpoint_component_for_a_module_the_run_does_not_train_is_rejected(
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --hf-checkpoint-component transfomer=transformer_ref")
 
 
-@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "ram", "dmd2"])
 def test_a_rollout_run_over_one_stream_trains_that_stream(parse, loss_type):
     assert parse(ARGV_BY_LOSS_TYPE[loss_type]).fsdp_supervised_streams == ["main"]
 
@@ -454,12 +458,43 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
 
 
-def test_nft_trains_the_primary_stream_alone(parse):
-    """Its converter and forward read the primary stream; a second supervised stream would be named, not trained."""
+@pytest.mark.parametrize("loss_type", ["nft", "ram"])
+def test_nft_and_ram_train_the_primary_stream_alone(parse, loss_type):
+    """Their converter and forward read the primary stream; a second supervised stream would be named, not trained."""
+    argv = ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL
     with pytest.raises(ValueError, match="trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+        parse(argv + " --fsdp-supervised-streams main,echo")
     with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL)
+        parse(argv)
+
+
+def test_ram_takes_its_conversion_and_reference_by_default(parse):
+    args = parse(ARGV_BY_LOSS_TYPE["ram"])
+    assert args.custom_expand_samples_to_train_pairs_path == (
+        "miles.ray.data_conversion_hub.ram.expand_samples_to_train_pairs"
+    )
+    assert args.ref_mode == "lora_base"
+
+
+@pytest.mark.parametrize(
+    "removed, added, message",
+    [
+        pytest.param("--use-ema --rollout-weights ema", "", "samples and trains against pi_old", id="no EMA"),
+        pytest.param("--fsdp-flow-shift main=3.0", "", "draws its noise levels with the main", id="no shift"),
+        pytest.param("--use-lora", "", "--ref-mode lora_base requires --use-lora", id="no LoRA, no --ref-load"),
+        pytest.param("", "--ref-mode none", "regresses onto the reference velocity", id="no reference"),
+        pytest.param("", "--diffusion-kl-beta 0.1", "already pulls toward the reference", id="KL on top"),
+        pytest.param("", "--diffusion-ram-num-targets 0", "num-targets must be positive", id="no target"),
+        pytest.param("", "--diffusion-ram-reward-multiplier 0", "multiplier must be positive", id="no reward"),
+        pytest.param("", "--diffusion-recompute-old-log-prob", "not RAM", id="log-prob recompute"),
+        pytest.param("--diffusion-sde-type ode", "", "requires --diffusion-sde-type ode", id="sde without noise"),
+    ],
+)
+def test_ram_rejects_a_command_it_cannot_train(parse, removed, added, message):
+    argv = ARGV_BY_LOSS_TYPE["ram"]
+    assert removed in argv
+    with pytest.raises(ValueError, match=message):
+        parse(f"{argv.replace(removed, '')} {added}")
 
 
 @pytest.mark.parametrize("supervised", ["main", "main,echo"])

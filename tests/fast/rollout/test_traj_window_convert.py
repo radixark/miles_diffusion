@@ -106,16 +106,16 @@ def test_non_contiguous_kept_set_pairs_by_provenance():
 
 def test_nft_x0_comes_from_the_final_step():
     """NFT requests the final step alone; a tail from any other step is not x0."""
-    from miles.ray.data_conversion_hub.nft import _clean_x0_from_sample
+    from miles.ray.data_conversion_hub.nft import clean_x0_from_sample
 
     full = _full_traj()
     sample = _sample()
     sample.dit_trajectory = full
-    assert torch.equal(_clean_x0_from_sample(sample), full.latents[-1].float())
+    assert torch.equal(clean_x0_from_sample(sample), full.latents[-1].float())
 
     sample.dit_trajectory = _windowed(full, [2, 3, 4])
     with pytest.raises(ValueError, match="needs x0"):
-        _clean_x0_from_sample(sample)
+        clean_x0_from_sample(sample)
 
 
 def test_debug_rows_are_picked_by_step_and_own_their_storage():
@@ -151,8 +151,8 @@ def test_stored_latents_become_per_step_stored_tensors_of_the_pairs():
 
 
 def test_stored_x0_is_the_final_step_stored_tensor():
-    from miles.ray.data_conversion_hub.nft import _clean_x0_from_sample
+    from miles.ray.data_conversion_hub.nft import clean_x0_from_sample
 
     sample = _sample()
     sample.dit_trajectory = _stored_traj(_full_traj(), [T])
-    assert _clean_x0_from_sample(sample).field == f"dit_trajectory.latents.1.{T}"
+    assert clean_x0_from_sample(sample).field == f"dit_trajectory.latents.1.{T}"
