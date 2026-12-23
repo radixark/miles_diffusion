@@ -30,8 +30,17 @@ def expand_samples_to_train_pairs(
             raw_reward=raw_r,
             denoising_env=sample.denoising_env,
         )
+        use_noise_replay = bool(getattr(args, "diffusion_sde_noise_replay", False))
+        scored_streams = getattr(args, "sde_step_backend_path", None)
         stream_steps = {
-            stream_name: _build_stream_steps(sample, stream_rollout)
+            stream_name: _build_stream_steps(
+                sample,
+                stream_rollout,
+                stream_name=stream_name,
+                require_sde_rng_states=use_noise_replay
+                and (scored_streams is None or stream_name in scored_streams),
+                keep_log_prob_rollout=use_noise_replay,
+            )
             for stream_name, stream_rollout in stream_rollouts(args, sample).items()
         }
         # The engine rolls every stream out over the same SDE steps, so the streams' step lists line up.
@@ -52,7 +61,14 @@ def _to_cpu(value):
     return value.detach().cpu() if isinstance(value, torch.Tensor) else value
 
 
-def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> list[dict[str, Any]]:
+def _build_stream_steps(
+    sample: Sample,
+    stream_rollout: RolloutStreamData,
+    *,
+    stream_name: str = "visual",
+    require_sde_rng_states: bool = False,
+    keep_log_prob_rollout: bool = False,
+) -> list[dict[str, Any]]:
     """One stream's per-step pair fields, one dict per selected SDE step."""
     traj = stream_rollout.dit_trajectory
     rollout_log_probs = stream_rollout.rollout_log_probs
@@ -62,8 +78,26 @@ def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> li
         sample,
         traj=traj,
         rollout_log_probs=rollout_log_probs,
+        keep_log_prob_rollout=keep_log_prob_rollout,
     )
     steps = [{key: _to_cpu(tensor[t]) for key, tensor in per_timestep_features.items()} for t in range(len(idx))]
+    if stream_rollout.rollout_sde_rng_states is not None:
+        rng = stream_rollout.rollout_sde_rng_states
+        rng_pos = {int(step): pos for pos, step in enumerate(rng.step_indices.tolist())}
+        missing_steps = [int(s) for s in idx.tolist() if int(s) not in rng_pos]
+        if missing_steps:
+            raise ValueError(
+                f"rollout_sde_rng_states for stream {stream_name!r} lacks steps {missing_steps} "
+                f"(have {sorted(rng_pos)}, sample_index={sample.index})"
+            )
+        for per_step, step_idx in zip(steps, idx.tolist(), strict=True):
+            per_step["sde_rng_state"] = own_row(rng.states[rng_pos[int(step_idx)]])
+            per_step["sde_rng_device"] = rng.generator_device
+    elif require_sde_rng_states:
+        raise ValueError(
+            f"--diffusion-sde-noise-replay requires rollout_sde_rng_states for scored stream {stream_name!r} "
+            f"(sample_index={sample.index}); ensure the rollout engine supports rollout_return_sde_rng_states"
+        )
     pair_debug_steps = None
     if stream_rollout.rollout_debug_tensors is not None:
         pair_debug_steps = _slice_rollout_debug_for_train_pairs(stream_rollout.rollout_debug_tensors, sde_idx=idx)
@@ -102,6 +136,7 @@ def _build_per_timestep_features(
     *,
     traj,
     rollout_log_probs: torch.Tensor,
+    keep_log_prob_rollout: bool = False,
 ) -> tuple[dict[str, Any], torch.Tensor]:
     """Fields with one row per selected denoising step.
 
@@ -142,7 +177,7 @@ def _build_per_timestep_features(
         "sigma_max": sigmas[1].expand(len(idx)),
         "log_prob_old": rollout_log_probs[idx],
     }
-    if rollout_shape_labels(sample):
+    if rollout_shape_labels(sample) or keep_log_prob_rollout:
         # Recompute reassigns log_prob_old, so this alias keeps the original rollout value.
         features["log_prob_rollout"] = features["log_prob_old"]
     return features, idx

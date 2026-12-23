@@ -155,7 +155,37 @@ applied per sample, which is what makes the correction exact for the clipped obj
 
 DiffusionNFT has no SDE log-prob, so score centering does not apply to it.
 
-## 6. Pairs well with
+## 6. SDE noise replay
+
+Even with `--diffusion-recompute-old-log-prob` (which forces the PPO ratio to `1.0` on the first optimizer window),
+scoring the engine's recorded `x_{t+1} = μ_q + s · ε` still leaves the residual `(μ_q − μ_θ) + s · ε`, so the
+score-function gradient carries a single-step drift term `(μ_q − μ_θ) / s²` whenever the engine and trainer
+disagree numerically.
+
+`--diffusion-sde-noise-replay` eliminates that single-step mismatch directly by replaying `ε` from snapshotted RNG
+states:
+
+1. Rollout requests set `rollout_return_sde_rng_states=True`. The engine snapshots `generator.get_state()` right
+   before each SDE/CPS variance-noise draw (16 B per step for CUDA Philox, ~5 KB for CPU MT19937; returned inline
+   even with `--use-output-store`).
+2. The trainer restores each step's generator state to reconstruct the exact `ε` and re-anchors the transition at
+   the trainer's pre-update mean `μ_{θ_0}`: residual `(μ_{θ_0}.detach() − μ_θ) + s · ε`.
+3. Window 0 (`optim_step_idx == 0`) reuses its training forward's `prev_mean.detach()` with zero extra forward
+   passes; when `--num-steps-per-rollout > 1`, the `--diffusion-recompute-old-log-prob` pre-pass records `μ_{θ_0}`
+   for subsequent windows so PPO ratios and clipping still reflect true policy movement `θ − θ_0`.
+
+```bash
+--diffusion-recompute-old-log-prob --diffusion-sde-noise-replay
+```
+
+- Requires `--loss-type policy_loss` and `--diffusion-recompute-old-log-prob`; mutually exclusive with
+  `--diffusion-score-centering`. Works with both `sde` and `cps` and with multi-stream runs (including mixed `ode`
+  streams).
+- `train/sde_noise_replay_log_prob_abs_diff` checks each step-0 replayed log-prob against the engine's recorded
+  `rollout_log_probs` and raises if they disagree beyond `1e-4` (relative or absolute). With `--diffusion-debug-mode`,
+  `train/sde_noise_replay_noise_max_abs_diff` also verifies bit-level agreement against `rollout_variance_noises`.
+
+## 7. Pairs well with
 
 - [Customization](../user-guide/customization.md) — `--diffusion-step-strategy-path` and `--sde-step-backend-path`.
 - [SD3 model guide](../models/sd3/sd3.md) — Flow-GRPO vs NFT recipe flags.

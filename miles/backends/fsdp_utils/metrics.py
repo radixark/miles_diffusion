@@ -27,6 +27,8 @@ SCHEMA = {
     "prev_mean_diff_over_noise_std": MetricReduce.MEAN,
     "score_center_expected_clipped_ratio": MetricReduce.MEAN,
     "score_center_density_abs_diff": MetricReduce.MEAN,
+    "sde_noise_replay_log_prob_abs_diff": MetricReduce.MEAN,
+    "sde_noise_replay_noise_max_abs_diff": MetricReduce.MAX,
     "grad_norm": MetricReduce.REPLICATED,
     "nft_loss": MetricReduce.MEAN,
     "nft_loss_per_pair": MetricReduce.MEAN,

@@ -17,6 +17,7 @@ from miles.utils.types import (
     DenoisingEnv,
     DiTTrajectory,
     RolloutDebugTensors,
+    RolloutSdeRngStates,
     RolloutStreamData,
     Sample,
     decode_tensor,
@@ -249,6 +250,29 @@ def _parse_rollout_debug_tensors(
     )
 
 
+def _parse_rollout_sde_rng_states(
+    data: dict[str, Any] | None,
+    *,
+    deserialize_func: Callable[[Any], torch.Tensor | None],
+) -> RolloutSdeRngStates | None:
+    if not data:
+        return None
+    states = deserialize_func(data.get("states"))
+    step_indices = deserialize_func(data.get("step_indices"))
+    generator_device = data.get("generator_device")
+    if states is None or step_indices is None or not isinstance(generator_device, str):
+        raise ValueError(
+            "Malformed rollout_sde_rng_states payload: expected states, step_indices, and generator_device"
+        )
+    if generator_device not in ("cpu", "cuda"):
+        raise ValueError(f"Unsupported rollout_sde_rng_states generator_device: {generator_device!r}")
+    return RolloutSdeRngStates(
+        states=states,
+        step_indices=step_indices,
+        generator_device=generator_device,
+    )
+
+
 def check_generated_resolution(sample: Sample) -> None:
     """Fail if the rendered output shape disagrees with a strategy-drawn ``sample.height`` / ``width``."""
     if sample.height is None or sample.width is None:
@@ -279,6 +303,10 @@ def _parse_extra_streams(
                 deserialize_func=deserialize_func,
             ),
             dit_trajectory=_parse_dit_trajectory(stream["dit_trajectory"], deserialize_func=deserialize_func),
+            rollout_sde_rng_states=_parse_rollout_sde_rng_states(
+                stream.get("rollout_sde_rng_states"),
+                deserialize_func=deserialize_func,
+            ),
             rollout_sde_kernel=stream.get("rollout_sde_kernel"),
         )
         for stream_name, stream in (data or {}).items()
@@ -324,6 +352,10 @@ def apply_rollout_image_response(
     )
     sample.denoising_env = _parse_denoising_env(body.get("denoising_env"), deserialize_func=deserialize_func)
     sample.dit_trajectory = _parse_dit_trajectory(body.get("dit_trajectory"), deserialize_func=deserialize_func)
+    sample.rollout_sde_rng_states = _parse_rollout_sde_rng_states(
+        body.get("rollout_sde_rng_states"),
+        deserialize_func=deserialize_func,
+    )
     sample.extra_streams = _parse_extra_streams(body.get("extra_streams"), deserialize_func=deserialize_func)
 
     if "inference_time_s" in body and body["inference_time_s"] is not None:

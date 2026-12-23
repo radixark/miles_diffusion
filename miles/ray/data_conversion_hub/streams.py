@@ -31,6 +31,7 @@ def stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
             rollout_log_probs=sample.rollout_log_probs,
             rollout_debug_tensors=sample.rollout_debug_tensors,
             dit_trajectory=sample.dit_trajectory,
+            rollout_sde_rng_states=sample.rollout_sde_rng_states,
         ),
         **{stream_name: sample.extra_streams[stream_name] for stream_name in args.forward_extra_streams},
     }

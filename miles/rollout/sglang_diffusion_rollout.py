@@ -79,6 +79,8 @@ def build_rollout_sampling_params(
             sampling_params["rollout_extra_streams"] = args.forward_extra_streams
         if args.rollout_extra_stream_sde_args:
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
+        if getattr(args, "diffusion_sde_noise_replay", False):
+            sampling_params["rollout_return_sde_rng_states"] = True
         if args.use_output_store:
             sampling_params["rollout_return_outputs_via_store"] = True
         if args.rm_type == "none" and args.custom_rm_path is None:
