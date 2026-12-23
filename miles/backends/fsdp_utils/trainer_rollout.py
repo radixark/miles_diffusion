@@ -93,9 +93,7 @@ def truncate_rollout_schedule(
         step_timesteps = uncut_timesteps_f
     else:
         if not 0 <= stop_step_index < num_full_steps:
-            raise ValueError(
-                f"stop_step_index must be in [0, {num_full_steps}), got {stop_step_index}"
-            )
+            raise ValueError(f"stop_step_index must be in [0, {num_full_steps}), got {stop_step_index}")
         end = stop_step_index + 1
         sigmas = torch.cat([uncut_sigmas_f[:end], uncut_sigmas_f[-1:]])
         step_timesteps = uncut_timesteps_f[:end]
@@ -209,10 +207,7 @@ def _group_tasks_for_microbatching(
 
     buckets: dict[tuple, list[TrainerRolloutTask]] = {}
     for task in tasks:
-        shapes = tuple(
-            (name, tuple(tensor.shape))
-            for name, tensor in sorted(task.initial_latents.items())
-        )
+        shapes = tuple((name, tuple(tensor.shape)) for name, tensor in sorted(task.initial_latents.items()))
         routing = (
             _task_step_routing(
                 task,
@@ -346,8 +341,7 @@ class _GroupDenoiseState:
         )
         # Per-task kept step indices (tasks in the same micro-batch may request different return sets).
         self.return_step_sets: list[set[int] | None] = [
-            None if task.return_step_indices is None else set(task.return_step_indices)
-            for task in tasks
+            None if task.return_step_indices is None else set(task.return_step_indices) for task in tasks
         ]
 
         # Resolve CFG policy.
@@ -503,9 +497,8 @@ class _GroupDenoiseState:
             sigma_max = self.sigma_max[stream_name].to(device=self.device, dtype=torch.float32)
 
             stream_sde_type = "ode" if self.evaluation else self.args.diffusion_sde_type[stream_name]
-            is_ode_step = (
-                stream_sde_type == "ode"
-                or (self.sde_step_set is not None and step_idx not in self.sde_step_set)
+            is_ode_step = stream_sde_type == "ode" or (
+                self.sde_step_set is not None and step_idx not in self.sde_step_set
             )
             if is_ode_step:
                 prev_sample = self.ode_backend.step(

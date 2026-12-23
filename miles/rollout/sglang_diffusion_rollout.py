@@ -731,9 +731,7 @@ def generate_rollout(
     """
     assert args.rollout_global_dataset
     if uses_trainer_rollout(args):
-        from miles.rollout.trainer_diffusion_rollout import (
-            generate_rollout as generate_trainer_rollout,
-        )
+        from miles.rollout.trainer_diffusion_rollout import generate_rollout as generate_trainer_rollout
 
         return generate_trainer_rollout(args, rollout_id, data_source, evaluation=evaluation)
     if evaluation:
