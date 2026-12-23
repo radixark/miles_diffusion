@@ -6,7 +6,6 @@ from typing import Any
 import ray
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 from miles.ray.train_actor import TrainRayActor
 from miles.utils import tracking_utils, train_metric_utils
@@ -36,6 +35,7 @@ from .diffusion_update_weight_utils import (
     DiffusionUpdateWeightLoRADistributed,
 )
 from .ema import EMAOptimizer, reshard_model
+from .gradients import clip_grad_norm
 from .input_dtype_policy import InputDtypes
 from .loss_hub import DiffusionLossContext, PreparedBatches, get_loss_hooks
 from .lr_scheduler import get_lr_scheduler
@@ -505,11 +505,7 @@ class FSDPTrainRayActor(TrainRayActor):
     def _apply_step(self) -> torch.Tensor:
         """Clip the accumulated gradients and take one optimizer step; returns the gradient norm before clipping."""
         self.scaler.unscale_(self.optimizer)
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.clip_grad)
-        if isinstance(grad_norm, DTensor):
-            # clip returns a lazily-reduced partial norm; materialize it,
-            # otherwise the logged metric leaks the local shard's value.
-            grad_norm = grad_norm.full_tensor()
+        grad_norm = clip_grad_norm(self.model.parameters(), self.args.clip_grad)
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self.lr_scheduler.step()
