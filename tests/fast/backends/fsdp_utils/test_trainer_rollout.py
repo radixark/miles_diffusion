@@ -22,6 +22,7 @@ from miles.backends.fsdp_utils.sde_step_backend import (
     FlowSdeStepBackend,
 )
 from miles.backends.fsdp_utils.trainer_rollout import (
+    TrainerRolloutResult,
     TrainerRolloutTask,
     run_trainer_rollout_denoise,
     shard_trainer_rollout_tasks,
