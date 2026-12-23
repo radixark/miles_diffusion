@@ -7,9 +7,11 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import Shard
 
 from . import checkpoint
 from .device_move import move_model
+from .expert_parallel import StackedExperts, split_experts
 from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
 from .sequence_parallel.plan import apply_sequence_parallel
 
@@ -89,6 +91,7 @@ def load_fsdp_models(
             model,
             parallel_plan,
             mesh=parallel_state.get_mesh("fsdp"),
+            expert_mesh=parallel_state.get_optional_mesh("experts"),
             cpu_offload=cpu_offload,
             args=args,
         )
@@ -190,6 +193,7 @@ def apply_fsdp2(
     model,
     parallel_plan,
     mesh=None,
+    expert_mesh=None,
     cpu_offload=False,
     args=None,
 ):
@@ -198,6 +202,8 @@ def apply_fsdp2(
     ``parallel_plan.param_dtype_patterns`` is matched against FQNs from ``model``. Each child
     ``fully_shard`` call receives exact FQNs relative to that child module, while
     parameters managed by the root call retain their root-relative FQNs.
+
+    ``expert_mesh`` (expert_fsdp, ep) splits every StackedExperts over ``ep`` and shards it over ``expert_fsdp``.
     """
     from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 
@@ -208,13 +214,21 @@ def apply_fsdp2(
 
     modules = [module for name, module in model.named_modules() if module.__class__.__name__ in layer_cls_to_wrap]
 
+    experts = []
+    if expert_mesh is not None:
+        experts = [module for module in model.modules() if isinstance(module, StackedExperts)]
+        if not experts:
+            raise ValueError(f"--expert-parallel-size > 1, but {model.__class__.__name__} has no StackedExperts")
+    # Innermost first: fully_shard leaves out the modules an earlier call wrapped.
+    wraps = experts + modules
+
     param_dtype = parse_dtype_from_str(args.diffusion_forward_dtype)
     reduce_dtype = parse_dtype_from_str(args.fsdp_reduce_dtype)
     # A wrap entry may also be a module LIST — fully_shard can group several modules into one wrap
-    # (one shared all-gather); today every wrap holds a single block.
+    # (one shared all-gather); today every wrap holds a single module.
     param_dtype_maps = compile_param_dtype_maps(
         model,
-        modules,
+        wraps,
         parallel_plan.param_dtype_patterns,
         param_dtype,
     )
@@ -226,7 +240,7 @@ def apply_fsdp2(
         apply_param_dtype_map_patch()
         param_dtype_policy_cls = ParamDtypeMixedPrecisionPolicy
     logger.info(
-        f"FSDP: wrapping {len(modules)} modules of type {layer_cls_to_wrap}, "
+        f"FSDP: wrapping {len(modules)} modules of type {layer_cls_to_wrap} and {len(experts)} split experts modules, "
         f"param_dtype={param_dtype}, reduce_dtype={reduce_dtype}, "
         f"param_dtype_overrides={param_dtype_maps.override_count} "
         f"({param_dtype_maps.override_numel:,} parameters)"
@@ -253,12 +267,17 @@ def apply_fsdp2(
             cast_forward_inputs=False,
         )
 
-    for module, wrap_map in zip(modules, param_dtype_maps.wrap_maps, strict=True):
-        fully_shard(
-            module,
-            mp_policy=make_mp_policy(wrap_map),
-            **fsdp_kwargs,
-        )
+    for module, wrap_map in zip(wraps, param_dtype_maps.wrap_maps, strict=True):
+        wrap_kwargs = fsdp_kwargs
+        if module in experts:
+            # Split right before the wrap: rank 0 may hold real weights, and a split puts its share on the GPU.
+            split_experts(module, expert_mesh["ep"])
+            # ep has split dim 0, so FSDP shards dim 1, whose size world / ep must divide.
+            wrap_kwargs = fsdp_kwargs | {
+                "mesh": expert_mesh["expert_fsdp"],
+                "shard_placement_fn": lambda parameter: Shard(1),
+            }
+        fully_shard(module, mp_policy=make_mp_policy(wrap_map), **wrap_kwargs)
 
     fully_shard(
         model,

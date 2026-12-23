@@ -35,7 +35,7 @@ from .diffusion_update_weight_utils import (
     DiffusionUpdateWeightLoRADistributed,
 )
 from .ema import EMAOptimizer, reshard_model
-from .gradients import clip_grad_norm
+from .gradients import average_expert_grads, clip_grad_norm
 from .input_dtype_policy import InputDtypes
 from .loss_hub import DiffusionLossContext, PreparedBatches, get_loss_hooks
 from .lr_scheduler import get_lr_scheduler
@@ -505,6 +505,7 @@ class FSDPTrainRayActor(TrainRayActor):
     def _apply_step(self) -> torch.Tensor:
         """Clip the accumulated gradients and take one optimizer step; returns the gradient norm before clipping."""
         self.scaler.unscale_(self.optimizer)
+        average_expert_grads(self.model)
         grad_norm = clip_grad_norm(self.model.parameters(), self.args.clip_grad)
         self.scaler.step(self.optimizer)
         self.scaler.update()

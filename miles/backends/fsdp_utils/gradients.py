@@ -7,6 +7,20 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
+from .expert_parallel import StackedExperts
+
+
+def average_expert_grads(model: torch.nn.Module) -> None:
+    """Make split experts' gradients the mean over all ranks, as FSDP makes every other gradient.
+
+    FSDP divides by the ranks it shards over, which for an expert leaves out those of the EP group.
+    """
+    for module in model.modules():
+        if isinstance(module, StackedExperts) and module.ep_group is not None:
+            for parameter in module.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.div_(dist.get_world_size(module.ep_group))
+
 
 def clip_grad_norm(parameters: Iterable[torch.nn.Parameter], max_norm: float) -> torch.Tensor:
     """``torch.nn.utils.clip_grad_norm_`` for parameters sharded on more than one device mesh, which it rejects.

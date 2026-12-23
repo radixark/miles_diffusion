@@ -23,7 +23,7 @@ def mesh_group_ranks(mesh):
 
 def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree):
     sp_size = ring_degree * ulysses_degree
-    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate, sp_size)
+    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate, sp_size, ep_size=1)
     sp_mesh = meshes.get("sp")
     ulysses_group, ring_group = build_sp_groups(sp_mesh, ring_degree, ulysses_degree)
     dp_mesh = meshes["dp"]
@@ -72,12 +72,20 @@ def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree)
         assert fsdp.size() == dp_shard * sp_size
 
 
+def check_expert_view(rank, world_size):
+    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate=1, sp_size=1, ep_size=2)
+    ep_start = rank // 2 * 2
+    assert mesh_group_ranks(meshes["experts"]["ep"]) == [ep_start, ep_start + 1]
+    assert mesh_group_ranks(meshes["experts"]["expert_fsdp"]) == [rank % 2, rank % 2 + 2]
+
+
 def main():
     dist.init_process_group("gloo")
     rank, world_size = dist.get_rank(), dist.get_world_size()
     for config in CONFIGS:
         assert config[0] * config[1] * config[2] * config[3] == world_size, config
         check(rank, world_size, *config)
+    check_expert_view(rank, world_size)
     dist.destroy_process_group()
     if rank == 0:
         print("OK", flush=True)

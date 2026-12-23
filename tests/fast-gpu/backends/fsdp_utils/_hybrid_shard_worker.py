@@ -133,6 +133,7 @@ def main():
     parser.add_argument("--sequence-parallel-size", type=int, default=1)
     parser.add_argument("--ulysses-degree", type=int, default=0)
     parser.add_argument("--ring-algorithm", default="rotate")
+    parser.add_argument("--expert-parallel-size", type=int, default=1)
     args = parser.parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])
