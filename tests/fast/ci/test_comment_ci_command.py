@@ -1,0 +1,535 @@
+"""Unit tests for PR comment CI commands, single-file rerun resolver, and merge cancellation."""
+
+from tests.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="stage-a-cpu", labels=[])
+
+import datetime
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import urllib.error
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.ci import file_run
+
+ROOT = Path(__file__).resolve().parents[3]
+WORKFLOWS = ROOT / ".github/workflows"
+POLICY_PATH = WORKFLOWS / "policies/comment-command-access.json"
+SCRIPT_PATH = WORKFLOWS / "scripts/comment_ci_command.py"
+CANCEL_SCRIPT_PATH = WORKFLOWS / "scripts/cancel_merged_file_ci.py"
+
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+FORK_REPO_ID = 987654321
+CHECKOUT_SHA = "11bd71901bbe5b1630ceea73d27597364c9af683"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+cmd = _load_module("comment_ci_command", SCRIPT_PATH)
+cancel_mod = _load_module("cancel_merged_file_ci", CANCEL_SCRIPT_PATH)
+
+
+def _event(
+    body: str,
+    *,
+    pull_number: int = 501,
+    actor_id: int = 42,
+    actor_login: str = "dev",
+    user_type: str = "User",
+    author_association: str = "CONTRIBUTOR",
+    action: str = "created",
+    comment_id: int = 777,
+    repo_id: int = cmd.REPOSITORY_ID,
+    repo_name: str = cmd.REPOSITORY,
+    sender_id: int | None = None,
+):
+    return {
+        "action": action,
+        "repository": {"id": repo_id, "full_name": repo_name},
+        "issue": {"number": pull_number, "pull_request": {"url": "https://api.github.com/pulls/501"}},
+        "comment": {
+            "id": comment_id,
+            "body": body,
+            "author_association": author_association,
+            "user": {"id": actor_id, "login": actor_login, "type": user_type},
+        },
+        "sender": {"id": actor_id if sender_id is None else sender_id},
+    }
+
+
+def _pull(
+    *,
+    pull_number: int = 501,
+    state: str = "open",
+    head_sha: str = SHA,
+    head_repo_id: int = cmd.REPOSITORY_ID,
+    head_owner: str = "radixark",
+    head_ref: str = "feat/demo",
+    body: str = "",
+    labels: list[str] | None = None,
+):
+    return {
+        "number": pull_number,
+        "state": state,
+        "body": body,
+        "labels": [{"name": label} for label in (labels or [])],
+        "base": {"repo": {"id": cmd.REPOSITORY_ID, "full_name": cmd.REPOSITORY}},
+        "head": {
+            "sha": head_sha,
+            "ref": head_ref,
+            "repo": {"id": head_repo_id, "owner": {"login": head_owner}},
+        },
+    }
+
+
+def _run(
+    run_id: int,
+    run_number: int,
+    workflow_path: str,
+    *,
+    status: str = "completed",
+    conclusion: str = "failure",
+    head_sha: str = SHA,
+    head_repo_id: int = cmd.REPOSITORY_ID,
+    head_ref: str = "feat/demo",
+    pull_numbers: list[int] | None = None,
+):
+    return {
+        "id": run_id,
+        "run_number": run_number,
+        "path": workflow_path,
+        "event": "pull_request",
+        "status": status,
+        "conclusion": conclusion,
+        "head_sha": head_sha,
+        "head_branch": head_ref,
+        "head_repository": {"id": head_repo_id},
+        "pull_requests": [{"number": n} for n in (pull_numbers if pull_numbers is not None else [501])],
+    }
+
+
+class FakeAPI:
+    def __init__(
+        self,
+        *,
+        pull=None,
+        pulls_sequence=None,
+        permission: str = "read",
+        permission_user_id: int = 42,
+        runs_by_workflow=None,
+        head_pulls=None,
+        started_at: str = "2026-12-23T10:00:00Z",
+    ):
+        self.pull = pull or _pull()
+        self.pulls_sequence = list(pulls_sequence) if pulls_sequence is not None else None
+        self.permission = permission
+        self.permission_user_id = permission_user_id
+        self.runs_by_workflow = runs_by_workflow or {}
+        self.head_pulls = head_pulls
+        self.started_at = started_at
+        self.reran_run_ids: list[int] = []
+        self.dispatches: list[tuple[str, str, dict]] = []
+        self.reactions: list[tuple[int, str]] = []
+        self.created_comments: list[tuple[int, str]] = []
+        self.updated_comments: list[tuple[int, str]] = []
+        self.permission_calls: int = 0
+
+    def get_pull(self, pull_number):
+        if self.pulls_sequence is not None:
+            return self.pulls_sequence.pop(0)
+        return self.pull
+
+    def get_permission(self, actor_login):
+        self.permission_calls += 1
+        return {"permission": self.permission, "user": {"id": self.permission_user_id}}
+
+    def list_workflow_runs(self, workflow_file, head_sha):
+        return list(self.runs_by_workflow.get(workflow_file, []))
+
+    def list_pulls_for_head(self, owner_login, head_ref):
+        if self.head_pulls is not None:
+            return list(self.head_pulls)
+        return [self.pull]
+
+    def rerun_failed_jobs(self, run_id):
+        self.reran_run_ids.append(run_id)
+
+    def create_workflow_dispatch(self, workflow_file, ref, inputs):
+        self.dispatches.append((workflow_file, ref, dict(inputs)))
+        return f"https://github.com/{cmd.REPOSITORY}/actions/runs/9001"
+
+    def add_comment_reaction(self, comment_id, content):
+        self.reactions.append((comment_id, content))
+
+    def create_issue_comment(self, pull_number, body):
+        self.created_comments.append((pull_number, body))
+        return 8888
+
+    def update_issue_comment(self, comment_id, body):
+        self.updated_comments.append((comment_id, body))
+
+    def get_workflow_run(self, run_id):
+        return {"id": run_id, "run_started_at": self.started_at}
+
+
+def test_parse_command_accepts_valid_commands_and_ignores_prose():
+    assert cmd.parse_command("  /rerun-failed-ci \n") == cmd.RerunFailedCI()
+    assert cmd.parse_command("/rerun-test tests/fast/ci/test_ci_register.py") == cmd.RunTestFile(
+        "tests/fast/ci/test_ci_register.py"
+    )
+    assert cmd.parse_command("looks good to me!") is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "/rerun-failed-ci extra",
+        "/rerun-test",
+        "/rerun-test tests/fast/ci/test_ci_register.py extra",
+        "/rerun-test ../secret/test_x.py",
+        "/rerun-test tests/fast/ci/not_a_test.py",
+        "/rerun-test tests/unknown/test_x.py",
+        "please /rerun-failed-ci",
+    ],
+)
+def test_parse_command_rejects_malformed_markers(body: str):
+    with pytest.raises(cmd.CommentCommandError):
+        cmd.parse_command(body)
+
+
+def test_load_repo_policy_and_authorization_tiers():
+    policy = cmd.load_policy(POLICY_PATH)
+    # Prior contributor passes without live collaborator lookup.
+    api = FakeAPI(permission="read")
+    pull_num, actor_id, request, spec = cmd.authorize_policy(
+        _event("/rerun-failed-ci", author_association="CONTRIBUTOR"), policy, api
+    )
+    assert (pull_num, actor_id, request, spec.capability) == (501, 42, cmd.RerunFailedCI(), "actions")
+    assert api.permission_calls == 0
+
+    # First-time contributor without write permission is rejected.
+    api_denied = FakeAPI(permission="read")
+    with pytest.raises(cmd.CommentCommandError, match="not authorized"):
+        cmd.authorize_policy(
+            _event("/rerun-failed-ci", author_association="FIRST_TIME_CONTRIBUTOR"), policy, api_denied
+        )
+    assert api_denied.permission_calls == 1
+
+    # Write permission author passes even if author_association is NONE.
+    api_write = FakeAPI(permission="write")
+    cmd.authorize_policy(_event("/rerun-failed-ci", author_association="NONE"), policy, api_write)
+    assert api_write.permission_calls == 1
+
+
+def test_parse_event_rejects_bots_wrong_repo_and_sender_mismatch():
+    with pytest.raises(cmd.CommentCommandError, match="human"):
+        cmd.parse_event(_event("/rerun-failed-ci", user_type="Bot"))
+    with pytest.raises(cmd.CommentCommandError, match="repository"):
+        cmd.parse_event(_event("/rerun-failed-ci", repo_id=1))
+    with pytest.raises(cmd.CommentCommandError, match="sender"):
+        cmd.parse_event(_event("/rerun-failed-ci", sender_id=999))
+
+
+def test_rerun_failed_ci_reruns_only_latest_failed_allowlisted_runs():
+    policy = cmd.load_policy(POLICY_PATH)
+    api = FakeAPI(
+        runs_by_workflow={
+            "pre-commit.yml": [
+                _run(10, 1, ".github/workflows/pre-commit.yml", conclusion="failure"),
+                _run(11, 2, ".github/workflows/pre-commit.yml", conclusion="success"),
+            ],
+            "pr-test.yml": [
+                _run(20, 1, ".github/workflows/pr-test.yml", conclusion="cancelled"),
+                _run(21, 2, ".github/workflows/pr-test.yml", conclusion="failure"),
+            ],
+        }
+    )
+    result = cmd.process_event(_event("/rerun-failed-ci"), policy, api)
+    assert result["decision"] == "ALLOW_RERUN_REQUESTED"
+    assert result["workflow_run_ids"] == [21]
+    assert api.reran_run_ids == [21]
+
+
+def test_rerun_failed_ci_fork_accepts_empty_pull_requests_and_rejects_ambiguous_head():
+    policy = cmd.load_policy(POLICY_PATH)
+    fork_pull = _pull(head_repo_id=FORK_REPO_ID, head_owner="ext")
+    api = FakeAPI(
+        pull=fork_pull,
+        runs_by_workflow={
+            "pr-test.yml": [
+                _run(
+                    30,
+                    1,
+                    ".github/workflows/pr-test.yml",
+                    head_repo_id=FORK_REPO_ID,
+                    pull_numbers=[],
+                )
+            ]
+        },
+    )
+    result = cmd.process_event(_event("/rerun-failed-ci"), policy, api)
+    assert result["workflow_run_ids"] == [30]
+    assert api.reran_run_ids == [30]
+
+    # Ambiguous fork head (two PRs sharing owner:ref) fails closed.
+    api_ambig = FakeAPI(pull=fork_pull, head_pulls=[fork_pull, _pull(pull_number=502, head_repo_id=FORK_REPO_ID)])
+    with pytest.raises(cmd.CommentCommandError, match="exactly one pull request"):
+        cmd.process_event(_event("/rerun-failed-ci"), policy, api_ambig)
+
+
+def test_rerun_failed_ci_aborts_if_head_changes_before_rerun():
+    policy = cmd.load_policy(POLICY_PATH)
+    api = FakeAPI(
+        pulls_sequence=[_pull(head_sha=SHA), _pull(head_sha=OTHER_SHA)],
+        runs_by_workflow={"pr-test.yml": [_run(40, 1, ".github/workflows/pr-test.yml")]},
+    )
+    with pytest.raises(cmd.CommentCommandError, match="head changed"):
+        cmd.process_event(_event("/rerun-failed-ci"), policy, api)
+    assert api.reran_run_ids == []
+
+
+def test_rerun_test_dispatches_with_pr_body_pins_and_acknowledges():
+    policy = cmd.load_policy(POLICY_PATH)
+    body = "Some description\nci-image-tag: pr-501\nci-sglang-pr: #1234\nci-sglang-repo: myorg/sglang\n"
+    api = FakeAPI(pull=_pull(body=body))
+    event = _event("/rerun-test tests/fast/ci/test_ci_register.py")
+    result = cmd.process_event(event, policy, api)
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+    assert api.dispatches == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {
+                "pull_number": "501",
+                "head_sha": SHA,
+                "test_file": "tests/fast/ci/test_ci_register.py",
+                "ci_image_tag": "pr-501",
+                "ci_sglang_pr": "#1234",
+                "ci_sglang_repo": "myorg/sglang",
+            },
+        )
+    ]
+
+    ack = cmd.acknowledge_event(event, api)
+    assert ack["decision"] == "ALLOW_SUCCESS_REACTION_CONFIRMED"
+    assert api.reactions == [(777, "+1")]
+
+
+def test_rerun_test_rejects_invalid_pr_body_pin():
+    policy = cmd.load_policy(POLICY_PATH)
+    api = FakeAPI(pull=_pull(body="ci-image-tag: bad/image:tag\n"))
+    with pytest.raises(cmd.CommentCommandError, match="ci-image-tag"):
+        cmd.process_event(_event("/rerun-test tests/fast/ci/test_ci_register.py"), policy, api)
+
+
+def test_announce_and_report_file_run_lifecycle(monkeypatch):
+    fixed_now = datetime.datetime(2026, 12, 23, 10, 2, 5, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(cmd, "_utc_now", lambda: fixed_now)
+
+    api = FakeAPI(pull=_pull(head_repo_id=FORK_REPO_ID, head_owner="ext"), started_at="2026-12-23T10:00:00Z")
+    status = cmd.FileRunStatus(
+        pull_number=501,
+        test_file="tests/fast/ci/test_ci_register.py",
+        run_id=9001,
+        suite="stage-a-cpu",
+        resolve_result="success",
+        execute_result="success",
+    )
+    announced = cmd.announce_file_run(api, status, head_sha=SHA)
+    assert announced["comment_id"] == 8888
+    assert announced["same_repo"] is False
+    assert "⏳ `tests/fast/ci/test_ci_register.py` is **running**" in api.created_comments[0][1]
+
+    reported = cmd.report_file_run(api, status, 8888)
+    assert reported["decision"] == "FILE_RUN_PASSED"
+    assert reported["duration"] == "2m05s"
+    assert "✅ `tests/fast/ci/test_ci_register.py` **passed** on `stage-a-cpu` in 2m05s" in api.updated_comments[0][1]
+
+    # Stale SHA posts did-not-start comment and fails.
+    api_stale = FakeAPI(pull=_pull(head_sha=OTHER_SHA))
+    with pytest.raises(cmd.CommentCommandError, match="no longer the PR head"):
+        cmd.announce_file_run(api_stale, status, head_sha=SHA)
+    assert "**did not start**" in api_stale.created_comments[0][1]
+
+    # Closed PR posts did-not-start comment and fails.
+    api_closed = FakeAPI(pull=_pull(state="closed"))
+    with pytest.raises(cmd.CommentCommandError, match="PR is closed"):
+        cmd.announce_file_run(api_closed, status, head_sha=SHA)
+    assert "**did not start**" in api_closed.created_comments[0][1]
+
+
+def test_file_run_resolves_cpu_and_cuda_files_in_repo():
+    cpu_plan = file_run.resolve_file_run("tests/fast/ci/test_ci_register.py", "latest", ROOT)
+    assert cpu_plan["hw"] == "cpu"
+    assert cpu_plan["suite"] == "stage-a-cpu"
+    assert cpu_plan["runs_on"] == ""
+    assert "--test-file tests/fast/ci/test_ci_register.py" in cpu_plan["execute_command"]
+
+    cuda_plan = file_run.resolve_file_run(
+        "tests/e2e/short/test_sd3_ocr_grpo_2xGPU.py",
+        "pr-501",
+        ROOT,
+    )
+    assert cuda_plan["hw"] == "cuda"
+    assert cuda_plan["suite"] == "stage-c-3-gpu-h200"
+    assert json.loads(cuda_plan["runs_on"]) == ["h200", "3gpu"]
+    assert cuda_plan["container_image"] == "radixark/miles_diffusion:pr-501"
+    assert "--test-file tests/e2e/short/test_sd3_ocr_grpo_2xGPU.py" in cuda_plan["execute_command"]
+
+
+def test_file_run_rejects_unregistered_disabled_and_symlinked_files(tmp_path: Path):
+    (tmp_path / "tests/ci").mkdir(parents=True)
+    (tmp_path / "tests/fast").mkdir(parents=True)
+    (tmp_path / "tests/ci/labels.py").write_text('KNOWN_LABELS: dict[str, str] = {"basic": "b"}\n')
+    (tmp_path / "tests/fast/test_unreg.py").write_text("def test_x(): pass\n")
+    (tmp_path / "tests/fast/test_disabled.py").write_text(
+        "from tests.ci.ci_register import register_cpu_ci\n"
+        'register_cpu_ci(est_time=1, suite="stage-a-cpu", disabled="flaky")\n'
+    )
+
+    with pytest.raises(file_run.FileRunError, match="no CI registration"):
+        file_run.resolve_file_run("tests/fast/test_unreg.py", "latest", tmp_path)
+    with pytest.raises(file_run.FileRunError, match="disabled: flaky"):
+        file_run.resolve_file_run("tests/fast/test_disabled.py", "latest", tmp_path)
+
+    target = tmp_path / "outside.py"
+    target.write_text("def test_x(): pass\n")
+    (tmp_path / "tests/fast/test_link.py").symlink_to(target)
+    with pytest.raises(file_run.FileRunError, match="must not be a symlink"):
+        file_run.resolve_file_run("tests/fast/test_link.py", "latest", tmp_path)
+
+
+def test_run_suite_test_file_list_only_selects_exact_file():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "tests/ci/run_suite.py",
+            "--hw",
+            "cpu",
+            "--suite",
+            "stage-a-cpu",
+            "--test-file",
+            "tests/fast/ci/test_ci_register.py",
+            "--nightly",
+            "--match-all-labels",
+            "--list-only",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Enabled 1 test(s)" in result.stdout
+    assert "tests/fast/ci/test_ci_register.py" in result.stdout
+
+    missing = subprocess.run(
+        [
+            sys.executable,
+            "tests/ci/run_suite.py",
+            "--hw",
+            "cpu",
+            "--suite",
+            "stage-a-cpu",
+            "--test-file",
+            "tests/fast/ci/test_does_not_exist.py",
+            "--list-only",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert missing.returncode != 0
+    assert "not enabled in this suite" in missing.stderr
+
+
+def test_cancel_merged_file_ci_cancels_matching_active_runs_and_records_queued(tmp_path: Path):
+    cancelled_paths: list[str] = []
+
+    def fake_request(path: str, *, method: str = "GET"):
+        if method == "POST":
+            cancelled_paths.append(path)
+            if path.endswith("/103/cancel"):
+                raise urllib.error.HTTPError(path, 409, "Conflict", {}, io.BytesIO(b""))
+            return None
+        if path.endswith("/runs/103"):
+            return {"status": "completed"}
+        if "status=queued" in path:
+            return {
+                "total_count": 2,
+                "workflow_runs": [
+                    {
+                        "id": 101,
+                        "path": ".github/workflows/run-ci-file.yml",
+                        "event": "workflow_dispatch",
+                        "status": "queued",
+                        "display_title": "/rerun-test tests/fast/ci/test_ci_register.py (PR #501)",
+                    },
+                    {
+                        "id": 102,
+                        "path": ".github/workflows/run-ci-file.yml",
+                        "event": "workflow_dispatch",
+                        "status": "queued",
+                        "display_title": "/rerun-test tests/fast/ci/test_ci_register.py (PR #999)",
+                    },
+                ],
+            }
+        if "status=in_progress" in path:
+            return {
+                "total_count": 2,
+                "workflow_runs": [
+                    {
+                        "id": 103,
+                        "path": ".github/workflows/run-ci-file.yml",
+                        "event": "workflow_dispatch",
+                        "status": "in_progress",
+                        "display_title": "/rerun-test tests/e2e/sd3/test_sd3_ocr_grpo_2xGPU.py (PR #501)",
+                    },
+                    {
+                        "id": 104,
+                        "path": ".github/workflows/run-ci-file.yml",
+                        "event": "workflow_dispatch",
+                        "status": "in_progress",
+                        "display_title": "/rerun-test tests/fast/ci/test_slash_lint.py (PR #501)",
+                    },
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    output_file = tmp_path / "github_output"
+    event = {
+        "action": "closed",
+        "number": 501,
+        "repository": {"full_name": cmd.REPOSITORY},
+        "pull_request": {"merged": True},
+    }
+    cancelled = cancel_mod.cancel_merged_file_runs(event, request=fake_request, output_path=output_file)
+    assert cancelled == [101, 104]
+    assert output_file.read_text().strip() == "queued=[101]"
+
+    # Non-merged close cancels nothing.
+    event_unmerged = {**event, "pull_request": {"merged": False}}
+    assert cancel_mod.cancel_merged_file_runs(event_unmerged, request=fake_request) == []
+
+
+def test_workflow_contracts_pin_checkout_and_least_privilege():
+    for filename in ("comment-ci-command.yml", "run-ci-file.yml", "cancel-merged-file-ci.yml"):
+        workflow = yaml.load((WORKFLOWS / filename).read_text(), Loader=yaml.BaseLoader)
+        for job in workflow["jobs"].values():
+            for step in job.get("steps", []):
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout@"):
+                    assert uses == f"actions/checkout@{CHECKOUT_SHA}", (filename, step["name"])
+                    assert step["with"]["persist-credentials"] == "false"

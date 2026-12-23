@@ -130,6 +130,18 @@ Adding a label means adding an entry to `tests/ci/labels.py` **and** creating th
 `run-ci-<key>` label in GitHub repo settings. The workflow needs no edit — the stage job filters
 at runtime.
 
+### Rerunning CI from PR comments
+
+Repository maintainers and prior contributors (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`) can
+trigger targeted reruns on an open PR by posting a standalone comment:
+
+- `/rerun-failed-ci` — reruns the failed jobs (and dependent jobs) of the latest failed `pre-commit`
+  and `PR Test` runs on the PR's current head commit.
+- `/rerun-test <test-file>` — dispatches `.github/workflows/run-ci-file.yml` to run one registered
+  test file (for example `/rerun-test tests/fast/ci/test_ci_register.py`) on the PR's current head,
+  reacting with 👍 on acceptance and posting a live status comment updated with the final result and
+  elapsed time. Unfinished `/rerun-test` runs are cancelled automatically when the PR merges.
+
 ### E2E metric standards
 
 An e2e test declares the recipe to run, the arguments to run it with, and the metrics to check:
