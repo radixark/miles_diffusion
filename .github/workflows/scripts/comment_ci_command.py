@@ -33,23 +33,25 @@ TEST_FILE_PATTERN = re.compile(
     r"tests/(?:e2e|fast|fast-gpu|ci)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*/test_[A-Za-z0-9_][A-Za-z0-9_.-]*\.py"
 )
 RUN_FILE_COMMAND_PATTERN = re.compile(rf"/{RUN_FILE_COMMAND} +({TEST_FILE_PATTERN.pattern})")
-# PR-body dependency pins, mirroring the exact patterns pr-test.yml and
-# _run-ci.yml grep for; each match is forwarded as one dispatch input.
+HTML_COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
+# PR-body dependency pins, mirroring the patterns pr-test.yml and _run-ci.yml
+# accept. Spaces/tabs only (no cross-line match), HTML comments stripped first,
+# and ci-sglang-repo restricted to trusted upstream/org repositories.
 PR_BODY_PINS = (
     (
         "ci_image_tag",
-        re.compile(r"^ci-image-tag:\s+(\S+)", re.MULTILINE),
+        re.compile(r"^ci-image-tag:[ \t]+(\S+)", re.MULTILINE),
         re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"),
     ),
     (
         "ci_sglang_pr",
-        re.compile(r"^ci-sglang-pr:\s+(\S+)", re.MULTILINE),
+        re.compile(r"^ci-sglang-pr:[ \t]+(\S+)", re.MULTILINE),
         re.compile(r"#[0-9]+|[A-Za-z0-9_][A-Za-z0-9_./-]*"),
     ),
     (
         "ci_sglang_repo",
-        re.compile(r"^ci-sglang-repo:\s+(\S+)", re.MULTILINE),
-        re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"),
+        re.compile(r"^ci-sglang-repo:[ \t]+(\S+)", re.MULTILINE),
+        re.compile(r"(?:sgl-project/sglang|radixark/[A-Za-z0-9_.-]+)"),
     ),
 )
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -57,21 +59,8 @@ WORKFLOW_RUN_URL_PATTERN = re.compile(rf"https://github\.com/{re.escape(REPOSITO
 # Suite names come from the resolver, and reach a comment body verbatim.
 SUITE_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
 POLICY_PERMISSIONS = frozenset({"write", "admin"})
-POLICY_GROUPS = frozenset({"prior_contributor_access"})
-# The comment payload's author_association enum, as GitHub defines it. Groups
-# may allow a subset; associations outside the enum fail loudly.
-AUTHOR_ASSOCIATIONS = frozenset(
-    {
-        "COLLABORATOR",
-        "CONTRIBUTOR",
-        "FIRST_TIMER",
-        "FIRST_TIME_CONTRIBUTOR",
-        "MANNEQUIN",
-        "MEMBER",
-        "NONE",
-        "OWNER",
-    }
-)
+POLICY_GROUPS = frozenset({"repo_write_access"})
+DECISIVE_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 
 
 class CommentCommandError(Exception):
@@ -94,7 +83,6 @@ class CommandSpec(NamedTuple):
     policy_key: str
     capability: str
     handler: object
-    allows_user_ids: bool
     audit_key: str
     audit_value: object
     success_reaction: str
@@ -105,10 +93,7 @@ class CommandContext(NamedTuple):
     pull_number: int
     actor_id: int
     actor_login: str
-    author_association: str
     allowed_permissions: frozenset
-    allowed_user_ids: frozenset
-    allowed_author_associations: frozenset
     current_labels: frozenset
     head_sha: str
     head_repository_id: int
@@ -152,33 +137,6 @@ def _validate_permissions(name, values):
     return frozenset(values)
 
 
-def _validate_author_associations(name, values):
-    if not isinstance(values, list) or not values:
-        raise CommentCommandError(f"{name} must be a non-empty array")
-    if any(type(value) is not str or value not in AUTHOR_ASSOCIATIONS for value in values):
-        raise CommentCommandError(f"{name} must contain only GitHub author associations")
-    if len(set(values)) != len(values):
-        raise CommentCommandError(f"{name} contains duplicate author associations")
-    return frozenset(values)
-
-
-def _validate_users(name, values):
-    if not isinstance(values, list):
-        raise CommentCommandError(f"{name} must be an array")
-    user_ids = []
-    for entry in values:
-        if not isinstance(entry, dict) or set(entry) != {"id", "login"}:
-            raise CommentCommandError(f"{name} entries must contain only id and login")
-        user_id = _positive_int(entry["id"], f"{name} user ID")
-        login = entry["login"]
-        if type(login) is not str or not login:
-            raise CommentCommandError(f"{name} user login must be a non-empty string")
-        user_ids.append(user_id)
-    if len(set(user_ids)) != len(user_ids):
-        raise CommentCommandError(f"{name} contains duplicate user IDs")
-    return frozenset(user_ids)
-
-
 def load_policy(path):
     raw = load_json(path)
     if not isinstance(raw, dict) or set(raw) != {"version", "groups", "commands"}:
@@ -188,21 +146,15 @@ def load_policy(path):
 
     raw_groups = raw["groups"]
     if not isinstance(raw_groups, dict) or set(raw_groups) != POLICY_GROUPS:
-        raise CommentCommandError("policy groups must contain only prior_contributor_access")
+        raise CommentCommandError("policy groups must contain only repo_write_access")
     groups = {}
     for name, raw_group in raw_groups.items():
-        expected_keys = {"repository_permissions", "users", "author_associations"}
-        if not isinstance(raw_group, dict) or set(raw_group) != expected_keys:
+        if not isinstance(raw_group, dict) or set(raw_group) != {"repository_permissions"}:
             raise CommentCommandError(f"invalid fields for policy group {name}")
         groups[name] = {
             "repository_permissions": _validate_permissions(
                 f"groups.{name}.repository_permissions",
                 raw_group["repository_permissions"],
-            ),
-            "user_ids": _validate_users(f"groups.{name}.users", raw_group["users"]),
-            "author_associations": _validate_author_associations(
-                f"groups.{name}.author_associations",
-                raw_group["author_associations"],
             ),
         }
 
@@ -213,15 +165,13 @@ def load_policy(path):
     if not isinstance(raw_commands, dict) or set(raw_commands) != set(specs_by_key):
         raise CommentCommandError("policy commands do not match the static command registry")
     commands = {}
-    for name, spec in specs_by_key.items():
+    for name in specs_by_key:
         raw_command = raw_commands[name]
         if not isinstance(raw_command, dict) or set(raw_command) != {"group"}:
             raise CommentCommandError(f"invalid fields for policy command {name}")
         group_name = raw_command["group"]
         if not isinstance(group_name, str) or group_name not in groups:
             raise CommentCommandError(f"policy command {name} references an unknown group")
-        if not spec.allows_user_ids and groups[group_name]["user_ids"]:
-            raise CommentCommandError(f"policy command {name} cannot grant access by user ID")
         commands[name] = {"group": group_name}
 
     return {"groups": groups, "commands": commands}
@@ -277,17 +227,12 @@ def parse_event(event):
     actor_login = comment["user"].get("login")
     if not isinstance(actor_login, str) or not actor_login:
         raise CommentCommandError("comment author login is missing")
-    # GitHub stamps the association at comment time; an unknown value fails
-    # loudly rather than defaulting into or out of any policy tier.
-    author_association = comment.get("author_association")
-    if not isinstance(author_association, str) or author_association not in AUTHOR_ASSOCIATIONS:
-        raise CommentCommandError("comment author association is invalid")
 
     sender = event.get("sender")
     if not isinstance(sender, dict) or sender.get("id") != actor_id:
         raise CommentCommandError("event sender does not match the comment author")
 
-    return pull_number, actor_id, actor_login, author_association, parse_command(comment.get("body"))
+    return pull_number, actor_id, actor_login, parse_command(comment.get("body"))
 
 
 class GitHubAPI:
@@ -341,6 +286,18 @@ class GitHubAPI:
     def get_permission(self, actor_login):
         encoded_login = urllib.parse.quote(actor_login, safe="")
         return self._request(f"/repos/{REPOSITORY}/collaborators/{encoded_login}/permission")
+
+    def list_pull_reviews(self, pull_number):
+        reviews = []
+        for page in range(1, 11):
+            query = urllib.parse.urlencode({"page": page, "per_page": 100})
+            result = self._request(f"/repos/{REPOSITORY}/pulls/{pull_number}/reviews?{query}")
+            if not isinstance(result, list):
+                raise CommentCommandError("GitHub API returned an invalid pull-request review page")
+            reviews.extend(result)
+            if len(result) < 100:
+                return reviews
+        raise CommentCommandError("pull-request review listing exceeded the 1000-result limit")
 
     def list_workflow_runs(self, workflow_file, head_sha):
         encoded_workflow = urllib.parse.quote(workflow_file, safe="")
@@ -522,30 +479,18 @@ def _command_spec(request):
 
 
 def resolve_policy(event, policy):
-    pull_number, actor_id, actor_login, author_association, request = parse_event(event)
+    pull_number, actor_id, actor_login, request = parse_event(event)
     spec = _command_spec(request)
     try:
         command_policy = policy["commands"][spec.policy_key]
         group = policy["groups"][command_policy["group"]]
         allowed_permissions = group["repository_permissions"]
-        allowed_user_ids = group["user_ids"] if spec.allows_user_ids else frozenset()
-        allowed_author_associations = group["author_associations"]
     except (KeyError, TypeError) as error:
         raise CommentCommandError("resolved command policy is invalid") from error
-    return (
-        pull_number,
-        actor_id,
-        actor_login,
-        author_association,
-        request,
-        spec,
-        allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
-    )
+    return pull_number, actor_id, actor_login, request, spec, allowed_permissions
 
 
-def require_permission(api, actor_id, actor_login, allowed_permissions):
+def _has_permission(api, actor_id, actor_login, allowed_permissions):
     permission_result = api.get_permission(actor_login)
     if not isinstance(permission_result, dict):
         raise CommentCommandError("GitHub API returned an invalid repository permission")
@@ -554,30 +499,61 @@ def require_permission(api, actor_id, actor_login, allowed_permissions):
     if type(permission_user_id) is not int or permission_user_id <= 0:
         raise CommentCommandError("GitHub API returned an invalid repository permission identity")
     if permission_user_id != actor_id:
-        raise CommentCommandError("repository permission identity does not match the comment author")
+        raise CommentCommandError("repository permission identity does not match the user")
     permission = permission_result.get("permission")
     if not isinstance(permission, str):
         raise CommentCommandError("GitHub API returned an invalid repository permission")
-    if permission not in allowed_permissions:
+    return permission in allowed_permissions
+
+
+def require_permission(api, actor_id, actor_login, allowed_permissions):
+    if not _has_permission(api, actor_id, actor_login, allowed_permissions):
         raise CommentCommandError("comment author is not authorized for the requested operation")
 
 
-def require_access(
-    api,
-    actor_id,
-    actor_login,
-    author_association,
-    allowed_permissions,
-    allowed_user_ids,
-    allowed_author_associations,
-):
-    if actor_id in allowed_user_ids:
-        return
-    # The association GitHub stamped on the comment admits prior contributors
-    # without a live-permission lookup; anyone else needs write or admin.
-    if author_association in allowed_author_associations:
-        return
-    require_permission(api, actor_id, actor_login, allowed_permissions)
+def _require_fork_head_approval(api, pull_number, head_sha, allowed_permissions):
+    """Require an active write/admin approval pinned to the exact fork head SHA.
+
+    GitHub binds `review.commit_id` to the reviewed commit, so a fork push
+    racing after a maintainer's `/rerun-test` comment invalidates the check.
+    """
+    reviews = api.list_pull_reviews(pull_number)
+    verdicts = {}
+    for review in reviews:
+        if not isinstance(review, dict):
+            raise CommentCommandError("GitHub API returned an invalid pull-request review")
+        state = review.get("state")
+        user = review.get("user")
+        if not isinstance(user, dict) or user.get("type") != "User" or state not in DECISIVE_REVIEW_STATES:
+            continue
+        review_id = _positive_int(review.get("id"), "review ID")
+        user_id = _positive_int(user.get("id"), "reviewer ID")
+        login = user.get("login")
+        if not isinstance(login, str) or not login:
+            continue
+        previous = verdicts.get(user_id)
+        if previous is None or review_id > previous["id"]:
+            verdicts[user_id] = {
+                "id": review_id,
+                "state": state,
+                "commit_id": review.get("commit_id"),
+                "user_id": user_id,
+                "login": login,
+            }
+
+    for verdict in verdicts.values():
+        if verdict["state"] != "APPROVED" or verdict["commit_id"] != head_sha:
+            continue
+        try:
+            if _has_permission(api, verdict["user_id"], verdict["login"], allowed_permissions):
+                return
+        except CommentCommandError as error:
+            if "HTTP 404" in str(error):
+                continue
+            raise
+    raise CommentCommandError(
+        "fork PR requires an active write/admin approval on the exact current head commit before /rerun-test"
+    )
 
 
 def _latest_failed_run(
@@ -668,10 +644,7 @@ def _handle_rerun_failed_ci(context, request):
         pull_number,
         actor_id,
         actor_login,
-        author_association,
         allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
         _,
         head_sha,
         head_repository_id,
@@ -706,15 +679,7 @@ def _handle_rerun_failed_ci(context, request):
 
     candidates.sort()
     if not candidates:
-        require_access(
-            api,
-            actor_id,
-            actor_login,
-            author_association,
-            allowed_permissions,
-            allowed_user_ids,
-            allowed_author_associations,
-        )
+        require_permission(api, actor_id, actor_login, allowed_permissions)
     for run_id, workflow_file, workflow_path in candidates:
         current_pull = api.get_pull(pull_number)
         (
@@ -751,15 +716,7 @@ def _handle_rerun_failed_ci(context, request):
         )
         if current_run_id != run_id:
             raise CommentCommandError("latest workflow-run state changed before rerun")
-        require_access(
-            api,
-            actor_id,
-            actor_login,
-            author_association,
-            allowed_permissions,
-            allowed_user_ids,
-            allowed_author_associations,
-        )
+        require_permission(api, actor_id, actor_login, allowed_permissions)
         try:
             api.rerun_failed_jobs(run_id)
         except CommentCommandError as error:
@@ -775,9 +732,10 @@ def _handle_rerun_failed_ci(context, request):
 
 
 def _pr_body_pins(body, table=PR_BODY_PINS):
+    visible_body = HTML_COMMENT_PATTERN.sub("", body)
     pins = {}
     for input_name, body_pattern, value_pattern in table:
-        match = body_pattern.search(body)
+        match = body_pattern.search(visible_body)
         if match is None:
             continue
         value = match.group(1)
@@ -791,9 +749,9 @@ def _pr_body_pins(body, table=PR_BODY_PINS):
 def _handle_run_test_file(context, request):
     if not isinstance(request, RunTestFile):
         raise CommentCommandError("rerun-test handler received the wrong request type")
-    if context.head_repository_id != REPOSITORY_ID:
-        # Pin fork heads to their unique open PR; the dispatched workflow
-        # withholds repository secrets from fork heads.
+    require_permission(context.api, context.actor_id, context.actor_login, context.allowed_permissions)
+    is_fork = context.head_repository_id != REPOSITORY_ID
+    if is_fork:
         _require_unique_head_pull(
             context.api,
             context.pull_number,
@@ -802,15 +760,12 @@ def _handle_run_test_file(context, request):
             context.head_owner_login,
             context.head_ref,
         )
-    require_access(
-        context.api,
-        context.actor_id,
-        context.actor_login,
-        context.author_association,
-        context.allowed_permissions,
-        context.allowed_user_ids,
-        context.allowed_author_associations,
-    )
+        _require_fork_head_approval(
+            context.api,
+            context.pull_number,
+            context.head_sha,
+            context.allowed_permissions,
+        )
     inputs = {
         "pull_number": str(context.pull_number),
         "head_sha": context.head_sha,
@@ -849,7 +804,6 @@ COMMAND_REGISTRY = {
         "rerun_failed_ci",
         "actions",
         _handle_rerun_failed_ci,
-        True,
         "command",
         _rerun_command_value,
         "none",
@@ -858,7 +812,6 @@ COMMAND_REGISTRY = {
         "run_test_file",
         "actions",
         _handle_run_test_file,
-        True,
         "test_file",
         _run_file_value,
         "+1",
@@ -867,17 +820,7 @@ COMMAND_REGISTRY = {
 
 
 def process_event(event, policy, api):
-    (
-        pull_number,
-        actor_id,
-        actor_login,
-        author_association,
-        request,
-        spec,
-        allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
-    ) = resolve_policy(event, policy)
+    pull_number, actor_id, actor_login, request, spec, allowed_permissions = resolve_policy(event, policy)
     pull = api.get_pull(pull_number)
     (
         current_labels,
@@ -891,10 +834,7 @@ def process_event(event, policy, api):
         pull_number,
         actor_id,
         actor_login,
-        author_association,
         allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
         current_labels,
         head_sha,
         head_repository_id,
@@ -906,31 +846,13 @@ def process_event(event, policy, api):
 
 
 def authorize_policy(event, policy, api):
-    (
-        pull_number,
-        actor_id,
-        actor_login,
-        author_association,
-        request,
-        spec,
-        allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
-    ) = resolve_policy(event, policy)
-    require_access(
-        api,
-        actor_id,
-        actor_login,
-        author_association,
-        allowed_permissions,
-        allowed_user_ids,
-        allowed_author_associations,
-    )
+    pull_number, actor_id, actor_login, request, spec, allowed_permissions = resolve_policy(event, policy)
+    require_permission(api, actor_id, actor_login, allowed_permissions)
     return pull_number, actor_id, request, spec
 
 
 def acknowledge_event(event, api):
-    pull_number, actor_id, _, _, request = parse_event(event)
+    pull_number, actor_id, _, request = parse_event(event)
     spec = _command_spec(request)
     if spec.success_reaction == "none":
         raise CommentCommandError("command does not define a success reaction")
@@ -1052,9 +974,25 @@ def _file_run_outcome(status):
     return "failed", "No CPU or CUDA execution job ran."
 
 
-def announce_file_run(api, status, *, head_sha):
+def _validated_overrides(overrides):
+    if not overrides:
+        return []
+    pin_patterns = {name: value_pattern for name, _, value_pattern in PR_BODY_PINS}
+    formatted = []
+    for name in ("ci_image_tag", "ci_sglang_repo", "ci_sglang_pr"):
+        value = overrides.get(name, "")
+        if not value:
+            continue
+        if pin_patterns[name].fullmatch(value) is None:
+            raise CommentCommandError(f"dispatch override {name} has an unsupported value: {value!r}")
+        formatted.append(f"`{name}={value}`")
+    return formatted
+
+
+def announce_file_run(api, status, *, head_sha, overrides=None):
     if not isinstance(head_sha, str) or SHA_PATTERN.fullmatch(head_sha) is None:
         raise CommentCommandError("requested file run SHA is invalid")
+    override_items = _validated_overrides(overrides)
     run_url = f"https://github.com/{REPOSITORY}/actions/runs/{status.run_id}"
 
     # A failed announcement skips the reporter. Notify only a verified PR and emit no job outputs.
@@ -1074,13 +1012,15 @@ def announce_file_run(api, status, *, head_sha):
     if head_sha != live_sha:
         reject("The requested commit is no longer the PR head. Request a new file run for the latest commit.")
 
-    body = (
-        f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})\n\n"
+    lines = [
+        f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})",
         f"Started at {_utc_now().strftime('%Y-%m-%d %H:%M:%S')} UTC; "
-        "elapsed time and the result will be recorded here when it finishes.\n\n"
-        f"{_file_run_marker(status.run_id)}"
-    )
-    comment_id = api.create_issue_comment(status.pull_number, body)
+        "elapsed time and the result will be recorded here when it finishes.",
+    ]
+    if override_items:
+        lines.append("Overrides: " + ", ".join(override_items))
+    lines.append(_file_run_marker(status.run_id))
+    comment_id = api.create_issue_comment(status.pull_number, "\n\n".join(lines))
     return {
         "comment_id": comment_id,
         "decision": "FILE_RUN_ANNOUNCED",
@@ -1154,7 +1094,17 @@ def main():
             mode, status, comment_id = _file_run_status_inputs(os.environ)
             api = GitHubAPI(os.environ["CI_COMMAND_API_TOKEN"])
             if mode == "announce":
-                result = announce_file_run(api, status, head_sha=os.environ.get("FILE_RUN_HEAD_SHA"))
+                overrides = {
+                    "ci_image_tag": os.environ.get("FILE_RUN_CI_IMAGE_TAG", ""),
+                    "ci_sglang_pr": os.environ.get("FILE_RUN_CI_SGLANG_PR", ""),
+                    "ci_sglang_repo": os.environ.get("FILE_RUN_CI_SGLANG_REPO", ""),
+                }
+                result = announce_file_run(
+                    api,
+                    status,
+                    head_sha=os.environ.get("FILE_RUN_HEAD_SHA"),
+                    overrides=overrides,
+                )
                 _write_file_run_outputs(result["comment_id"], result["same_repo"])
             else:
                 result = report_file_run(api, status, comment_id)
@@ -1165,7 +1115,7 @@ def main():
             api = GitHubAPI(os.environ["CI_COMMAND_API_TOKEN"])
             result = acknowledge_event(event, api)
         elif os.environ.get("CI_COMMAND_PREFLIGHT") == "true":
-            pull_number, actor_id, _, _, request = parse_event(event)
+            pull_number, actor_id, _, request = parse_event(event)
             if request is None:
                 _write_routing("none", "none")
                 print(

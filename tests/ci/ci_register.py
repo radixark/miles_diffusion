@@ -1,4 +1,5 @@
 import ast
+import math
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -186,8 +187,13 @@ class RegistryVisitor(ast.NodeVisitor):
         if "suite" not in parsed:
             raise ValueError(f"{self.filename}: suite is required in {func_name}()")
 
-        if not isinstance(parsed["est_time"], (int, float)):
-            raise ValueError(f"{self.filename}: est_time must be a number in {func_name}()")
+        if (
+            isinstance(parsed["est_time"], bool)
+            or not isinstance(parsed["est_time"], (int, float))
+            or not math.isfinite(parsed["est_time"])
+            or parsed["est_time"] <= 0
+        ):
+            raise ValueError(f"{self.filename}: est_time must be a positive finite number in {func_name}()")
         if not isinstance(parsed["suite"], str):
             raise ValueError(f"{self.filename}: suite must be a string in {func_name}()")
 

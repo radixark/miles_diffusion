@@ -1,4 +1,4 @@
-"""Unit tests for PR comment CI commands, single-file rerun resolver, and merge cancellation."""
+"""Unit tests for PR comment CI commands, single-file rerun resolver, and close cancellation."""
 
 from tests.ci.ci_register import register_cpu_ci
 
@@ -8,6 +8,7 @@ import datetime
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -27,7 +28,7 @@ CANCEL_SCRIPT_PATH = WORKFLOWS / "scripts/cancel_merged_file_ci.py"
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
 FORK_REPO_ID = 987654321
-CHECKOUT_SHA = "11bd71901bbe5b1630ceea73d27597364c9af683"
+PINNED_ACTION_PATTERN = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 
 
 def _load_module(name: str, path: Path):
@@ -47,9 +48,9 @@ def _event(
     *,
     pull_number: int = 501,
     actor_id: int = 42,
-    actor_login: str = "dev",
+    actor_login: str = "maint",
     user_type: str = "User",
-    author_association: str = "CONTRIBUTOR",
+    author_association: str = "MEMBER",
     action: str = "created",
     comment_id: int = 777,
     repo_id: int = cmd.REPOSITORY_ID,
@@ -95,6 +96,23 @@ def _pull(
     }
 
 
+def _review(
+    review_id: int,
+    state: str,
+    *,
+    user_id: int = 42,
+    login: str = "maint",
+    commit_id: str = SHA,
+    user_type: str = "User",
+):
+    return {
+        "id": review_id,
+        "state": state,
+        "commit_id": commit_id,
+        "user": {"id": user_id, "login": login, "type": user_type},
+    }
+
+
 def _run(
     run_id: int,
     run_number: int,
@@ -127,16 +145,16 @@ class FakeAPI:
         *,
         pull=None,
         pulls_sequence=None,
-        permission: str = "read",
-        permission_user_id: int = 42,
+        permissions=None,
+        reviews=None,
         runs_by_workflow=None,
         head_pulls=None,
         started_at: str = "2026-12-23T10:00:00Z",
     ):
         self.pull = pull or _pull()
         self.pulls_sequence = list(pulls_sequence) if pulls_sequence is not None else None
-        self.permission = permission
-        self.permission_user_id = permission_user_id
+        self.permissions = dict(permissions) if permissions is not None else {"maint": ("write", 42)}
+        self.reviews = list(reviews) if reviews is not None else []
         self.runs_by_workflow = runs_by_workflow or {}
         self.head_pulls = head_pulls
         self.started_at = started_at
@@ -154,7 +172,16 @@ class FakeAPI:
 
     def get_permission(self, actor_login):
         self.permission_calls += 1
-        return {"permission": self.permission, "user": {"id": self.permission_user_id}}
+        entry = self.permissions.get(actor_login)
+        if entry == 404:
+            raise cmd.CommentCommandError(f"GitHub API returned HTTP 404 for GET /collaborators/{actor_login}")
+        if entry is None:
+            return {"permission": "read", "user": {"id": 9999}}
+        perm, uid = entry
+        return {"permission": perm, "user": {"id": uid}}
+
+    def list_pull_reviews(self, pull_number):
+        return list(self.reviews)
 
     def list_workflow_runs(self, workflow_file, head_sha):
         return list(self.runs_by_workflow.get(workflow_file, []))
@@ -210,27 +237,27 @@ def test_parse_command_rejects_malformed_markers(body: str):
         cmd.parse_command(body)
 
 
-def test_load_repo_policy_and_authorization_tiers():
+def test_load_repo_policy_requires_live_write_or_admin_permission():
     policy = cmd.load_policy(POLICY_PATH)
-    # Prior contributor passes without live collaborator lookup.
-    api = FakeAPI(permission="read")
-    pull_num, actor_id, request, spec = cmd.authorize_policy(
-        _event("/rerun-failed-ci", author_association="CONTRIBUTOR"), policy, api
-    )
-    assert (pull_num, actor_id, request, spec.capability) == (501, 42, cmd.RerunFailedCI(), "actions")
-    assert api.permission_calls == 0
 
-    # First-time contributor without write permission is rejected.
-    api_denied = FakeAPI(permission="read")
+    # Prior contributor with read permission is denied (no author_association bypass).
+    api_contrib = FakeAPI(permissions={"ext": ("read", 77)})
     with pytest.raises(cmd.CommentCommandError, match="not authorized"):
         cmd.authorize_policy(
-            _event("/rerun-failed-ci", author_association="FIRST_TIME_CONTRIBUTOR"), policy, api_denied
+            _event("/rerun-failed-ci", actor_id=77, actor_login="ext", author_association="CONTRIBUTOR"),
+            policy,
+            api_contrib,
         )
-    assert api_denied.permission_calls == 1
+    assert api_contrib.permission_calls == 1
 
-    # Write permission author passes even if author_association is NONE.
-    api_write = FakeAPI(permission="write")
-    cmd.authorize_policy(_event("/rerun-failed-ci", author_association="NONE"), policy, api_write)
+    # Write permission passes via live permission lookup.
+    api_write = FakeAPI(permissions={"maint": ("write", 42)})
+    pull_num, actor_id, request, spec = cmd.authorize_policy(
+        _event("/rerun-failed-ci", actor_id=42, actor_login="maint", author_association="NONE"),
+        policy,
+        api_write,
+    )
+    assert (pull_num, actor_id, request, spec.capability) == (501, 42, cmd.RerunFailedCI(), "actions")
     assert api_write.permission_calls == 1
 
 
@@ -284,7 +311,6 @@ def test_rerun_failed_ci_fork_accepts_empty_pull_requests_and_rejects_ambiguous_
     assert result["workflow_run_ids"] == [30]
     assert api.reran_run_ids == [30]
 
-    # Ambiguous fork head (two PRs sharing owner:ref) fails closed.
     api_ambig = FakeAPI(pull=fork_pull, head_pulls=[fork_pull, _pull(pull_number=502, head_repo_id=FORK_REPO_ID)])
     with pytest.raises(cmd.CommentCommandError, match="exactly one pull request"):
         cmd.process_event(_event("/rerun-failed-ci"), policy, api_ambig)
@@ -301,9 +327,55 @@ def test_rerun_failed_ci_aborts_if_head_changes_before_rerun():
     assert api.reran_run_ids == []
 
 
-def test_rerun_test_dispatches_with_pr_body_pins_and_acknowledges():
+def test_rerun_test_fork_requires_exact_head_write_approval():
     policy = cmd.load_policy(POLICY_PATH)
-    body = "Some description\nci-image-tag: pr-501\nci-sglang-pr: #1234\nci-sglang-repo: myorg/sglang\n"
+    fork_pull = _pull(head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=SHA)
+    event = _event("/rerun-test tests/fast/ci/test_ci_register.py")
+
+    # Unapproved fork PR is rejected.
+    with pytest.raises(cmd.CommentCommandError, match="exact current head commit"):
+        cmd.process_event(event, policy, FakeAPI(pull=fork_pull, reviews=[]))
+
+    # Stale approval on an earlier SHA (e.g., after a racing force-push) is rejected.
+    with pytest.raises(cmd.CommentCommandError, match="exact current head commit"):
+        cmd.process_event(
+            event, policy, FakeAPI(pull=fork_pull, reviews=[_review(1, "APPROVED", commit_id=OTHER_SHA)])
+        )
+
+    # Dismissed or bot-only approvals are rejected.
+    with pytest.raises(cmd.CommentCommandError, match="exact current head commit"):
+        cmd.process_event(
+            event,
+            policy,
+            FakeAPI(
+                pull=fork_pull,
+                reviews=[
+                    _review(1, "APPROVED", user_id=1, login="bot[bot]", user_type="Bot"),
+                    _review(2, "APPROVED"),
+                    _review(3, "DISMISSED"),
+                ],
+                permissions={"maint": ("write", 42), "bot[bot]": 404},
+            ),
+        )
+
+    # Active write/admin approval on the exact head SHA succeeds.
+    api_ok = FakeAPI(
+        pull=fork_pull,
+        reviews=[_review(1, "CHANGES_REQUESTED"), _review(2, "APPROVED", commit_id=SHA)],
+        permissions={"maint": ("write", 42)},
+    )
+    result = cmd.process_event(event, policy, api_ok)
+    assert result["decision"] == "ALLOW_FILE_RUN_DISPATCHED"
+
+
+def test_rerun_test_dispatches_with_trusted_pr_body_pins_and_ignores_html_comments():
+    policy = cmd.load_policy(POLICY_PATH)
+    body = (
+        "<!--\nci-sglang-repo: evil/sglang\nci-image-tag: hidden-tag\n-->\n"
+        "ci-image-tag: pr-501\n"
+        "ci-sglang-pr: #1234\n"
+        "ci-sglang-repo: radixark/sglang\n"
+    )
     api = FakeAPI(pull=_pull(body=body))
     event = _event("/rerun-test tests/fast/ci/test_ci_register.py")
     result = cmd.process_event(event, policy, api)
@@ -318,7 +390,7 @@ def test_rerun_test_dispatches_with_pr_body_pins_and_acknowledges():
                 "test_file": "tests/fast/ci/test_ci_register.py",
                 "ci_image_tag": "pr-501",
                 "ci_sglang_pr": "#1234",
-                "ci_sglang_repo": "myorg/sglang",
+                "ci_sglang_repo": "radixark/sglang",
             },
         )
     ]
@@ -328,10 +400,18 @@ def test_rerun_test_dispatches_with_pr_body_pins_and_acknowledges():
     assert api.reactions == [(777, "+1")]
 
 
-def test_rerun_test_rejects_invalid_pr_body_pin():
+@pytest.mark.parametrize(
+    ("body", "expected_error"),
+    [
+        ("ci-image-tag: bad/image:tag\n", "ci-image-tag"),
+        ("ci-sglang-repo: attacker/sglang\n", "ci-sglang-repo"),
+        ("ci-sglang-pr: --upload-pack=evil\n", "ci-sglang-pr"),
+    ],
+)
+def test_rerun_test_rejects_untrusted_or_invalid_pr_body_pins(body: str, expected_error: str):
     policy = cmd.load_policy(POLICY_PATH)
-    api = FakeAPI(pull=_pull(body="ci-image-tag: bad/image:tag\n"))
-    with pytest.raises(cmd.CommentCommandError, match="ci-image-tag"):
+    api = FakeAPI(pull=_pull(body=body))
+    with pytest.raises(cmd.CommentCommandError, match=expected_error):
         cmd.process_event(_event("/rerun-test tests/fast/ci/test_ci_register.py"), policy, api)
 
 
@@ -348,15 +428,27 @@ def test_announce_and_report_file_run_lifecycle(monkeypatch):
         resolve_result="success",
         execute_result="success",
     )
-    announced = cmd.announce_file_run(api, status, head_sha=SHA)
+    announced = cmd.announce_file_run(
+        api,
+        status,
+        head_sha=SHA,
+        overrides={"ci_image_tag": "pr-501", "ci_sglang_repo": "sgl-project/sglang", "ci_sglang_pr": "#42"},
+    )
     assert announced["comment_id"] == 8888
     assert announced["same_repo"] is False
     assert "⏳ `tests/fast/ci/test_ci_register.py` is **running**" in api.created_comments[0][1]
+    assert "Overrides: `ci_image_tag=pr-501`, `ci_sglang_repo=sgl-project/sglang`, `ci_sglang_pr=#42`" in (
+        api.created_comments[0][1]
+    )
 
     reported = cmd.report_file_run(api, status, 8888)
     assert reported["decision"] == "FILE_RUN_PASSED"
     assert reported["duration"] == "2m05s"
     assert "✅ `tests/fast/ci/test_ci_register.py` **passed** on `stage-a-cpu` in 2m05s" in api.updated_comments[0][1]
+
+    # Invalid dispatch override fails before posting.
+    with pytest.raises(cmd.CommentCommandError, match="ci_sglang_repo"):
+        cmd.announce_file_run(api, status, head_sha=SHA, overrides={"ci_sglang_repo": "evil/sglang"})
 
     # Stale SHA posts did-not-start comment and fails.
     api_stale = FakeAPI(pull=_pull(head_sha=OTHER_SHA))
@@ -390,7 +482,7 @@ def test_file_run_resolves_cpu_and_cuda_files_in_repo():
     assert "--test-file tests/e2e/short/test_sd3_ocr_grpo_2xGPU.py" in cuda_plan["execute_command"]
 
 
-def test_file_run_rejects_unregistered_disabled_and_symlinked_files(tmp_path: Path):
+def test_file_run_rejects_unregistered_disabled_symlinked_and_unbounded_timeout(tmp_path: Path):
     (tmp_path / "tests/ci").mkdir(parents=True)
     (tmp_path / "tests/fast").mkdir(parents=True)
     (tmp_path / "tests/ci/labels.py").write_text('KNOWN_LABELS: dict[str, str] = {"basic": "b"}\n')
@@ -399,11 +491,16 @@ def test_file_run_rejects_unregistered_disabled_and_symlinked_files(tmp_path: Pa
         "from tests.ci.ci_register import register_cpu_ci\n"
         'register_cpu_ci(est_time=1, suite="stage-a-cpu", disabled="flaky")\n'
     )
+    (tmp_path / "tests/fast/test_huge.py").write_text(
+        "from tests.ci.ci_register import register_cpu_ci\n" 'register_cpu_ci(est_time=100000, suite="stage-a-cpu")\n'
+    )
 
     with pytest.raises(file_run.FileRunError, match="no CI registration"):
         file_run.resolve_file_run("tests/fast/test_unreg.py", "latest", tmp_path)
     with pytest.raises(file_run.FileRunError, match="disabled: flaky"):
         file_run.resolve_file_run("tests/fast/test_disabled.py", "latest", tmp_path)
+    with pytest.raises(file_run.FileRunError, match="single-file rerun limit"):
+        file_run.resolve_file_run("tests/fast/test_huge.py", "latest", tmp_path)
 
     target = tmp_path / "outside.py"
     target.write_text("def test_x(): pass\n")
@@ -455,12 +552,9 @@ def test_run_suite_test_file_list_only_selects_exact_file():
     assert "not enabled in this suite" in missing.stderr
 
 
-def test_cancel_merged_file_ci_cancels_matching_active_runs_and_records_queued(tmp_path: Path):
-    cancelled_paths: list[str] = []
-
+def test_cancel_closed_file_ci_cancels_on_both_merged_and_unmerged_close(tmp_path: Path):
     def fake_request(path: str, *, method: str = "GET"):
         if method == "POST":
-            cancelled_paths.append(path)
             if path.endswith("/103/cancel"):
                 raise urllib.error.HTTPError(path, 409, "Conflict", {}, io.BytesIO(b""))
             return None
@@ -495,7 +589,7 @@ def test_cancel_merged_file_ci_cancels_matching_active_runs_and_records_queued(t
                         "path": ".github/workflows/run-ci-file.yml",
                         "event": "workflow_dispatch",
                         "status": "in_progress",
-                        "display_title": "/rerun-test tests/e2e/sd3/test_sd3_ocr_grpo_2xGPU.py (PR #501)",
+                        "display_title": "/rerun-test tests/e2e/short/test_sd3_ocr_grpo_2xGPU.py (PR #501)",
                     },
                     {
                         "id": 104,
@@ -515,21 +609,28 @@ def test_cancel_merged_file_ci_cancels_matching_active_runs_and_records_queued(t
         "repository": {"full_name": cmd.REPOSITORY},
         "pull_request": {"merged": True},
     }
-    cancelled = cancel_mod.cancel_merged_file_runs(event, request=fake_request, output_path=output_file)
+    cancelled = cancel_mod.cancel_closed_file_runs(event, request=fake_request, output_path=output_file)
     assert cancelled == [101, 104]
     assert output_file.read_text().strip() == "queued=[101]"
 
-    # Non-merged close cancels nothing.
+    # Unmerged close also cancels active runs.
     event_unmerged = {**event, "pull_request": {"merged": False}}
-    assert cancel_mod.cancel_merged_file_runs(event_unmerged, request=fake_request) == []
+    assert cancel_mod.cancel_closed_file_runs(event_unmerged, request=fake_request) == [101, 104]
 
 
-def test_workflow_contracts_pin_checkout_and_least_privilege():
+def test_workflow_contracts_pin_all_actions_and_gate_docker_login():
     for filename in ("comment-ci-command.yml", "run-ci-file.yml", "cancel-merged-file-ci.yml"):
         workflow = yaml.load((WORKFLOWS / filename).read_text(), Loader=yaml.BaseLoader)
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
                 uses = step.get("uses", "")
+                if uses:
+                    assert PINNED_ACTION_PATTERN.fullmatch(uses), (filename, step["name"], uses)
                 if uses.startswith("actions/checkout@"):
-                    assert uses == f"actions/checkout@{CHECKOUT_SHA}", (filename, step["name"])
                     assert step["with"]["persist-credentials"] == "false"
+
+    run_file = yaml.load((WORKFLOWS / "run-ci-file.yml").read_text(), Loader=yaml.BaseLoader)
+    assert "queue" not in run_file["concurrency"]
+    resolve_steps = run_file["jobs"]["resolve-file-run"]["steps"]
+    docker_login = next(step for step in resolve_steps if step.get("uses", "").startswith("docker/login-action@"))
+    assert "same_repo == 'true'" in docker_login["if"]

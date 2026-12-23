@@ -1,18 +1,16 @@
 {
   "version": 1,
   "groups": {
-    "prior_contributor_access": {
-      "repository_permissions": ["write", "admin"],
-      "users": [],
-      "author_associations": ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]
+    "repo_write_access": {
+      "repository_permissions": ["write", "admin"]
     }
   },
   "commands": {
     "rerun_failed_ci": {
-      "group": "prior_contributor_access"
+      "group": "repo_write_access"
     },
     "run_test_file": {
-      "group": "prior_contributor_access"
+      "group": "repo_write_access"
     }
   }
 }

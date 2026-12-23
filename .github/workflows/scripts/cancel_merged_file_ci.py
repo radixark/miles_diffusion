@@ -28,8 +28,8 @@ def github_request(path, *, method="GET"):
         return json.load(response)
 
 
-def cancel_merged_file_runs(event, request=github_request, *, output_path=None):
-    if event["action"] != "closed" or event["pull_request"]["merged"] is not True:
+def cancel_closed_file_runs(event, request=github_request, *, output_path=None):
+    if event["action"] != "closed":
         return []
 
     repo = event["repository"]["full_name"]
@@ -88,4 +88,4 @@ def cancel_merged_file_runs(event, request=github_request, *, output_path=None):
 
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    cancel_merged_file_runs(event, output_path=os.environ["GITHUB_OUTPUT"])
+    cancel_closed_file_runs(event, output_path=os.environ["GITHUB_OUTPUT"])

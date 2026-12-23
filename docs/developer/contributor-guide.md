@@ -132,15 +132,17 @@ at runtime.
 
 ### Rerunning CI from PR comments
 
-Repository maintainers and prior contributors (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`) can
-trigger targeted reruns on an open PR by posting a standalone comment:
+Maintainers with repository `write` or `admin` access can trigger targeted reruns on an open PR by
+posting a standalone comment:
 
 - `/rerun-failed-ci` — reruns the failed jobs (and dependent jobs) of the latest failed `pre-commit`
   and `PR Test` runs on the PR's current head commit.
 - `/rerun-test <test-file>` — dispatches `.github/workflows/run-ci-file.yml` to run one registered
   test file (for example `/rerun-test tests/fast/ci/test_ci_register.py`) on the PR's current head,
   reacting with 👍 on acceptance and posting a live status comment updated with the final result and
-  elapsed time. Unfinished `/rerun-test` runs are cancelled automatically when the PR merges.
+  elapsed time. For fork PRs, the exact current head commit must carry an active `write`/`admin`
+  approval before `/rerun-test` runs. Unfinished `/rerun-test` runs are cancelled automatically when
+  the PR closes.
 
 ### E2E metric standards
 

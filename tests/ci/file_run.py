@@ -27,6 +27,7 @@ CUDA_SUITE_RUNS_ON = {
 
 # Same shape the pr-test.yml resolve-ci-image step enforces for a Docker tag.
 _IMAGE_TAG_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+MAX_FILE_TIMEOUT_SECONDS = 7200
 
 
 class FileRunError(Exception):
@@ -86,6 +87,10 @@ def plan_file_run(
         raise FileRunError(f"{test_file} is disabled: {registration.disabled}")
 
     timeout = file_timeout(registration.est_time, 1800)
+    if timeout > MAX_FILE_TIMEOUT_SECONDS:
+        raise FileRunError(
+            f"{test_file} resolved timeout {timeout}s exceeds the {MAX_FILE_TIMEOUT_SECONDS}s single-file rerun limit"
+        )
     if registration.backend is HWBackend.CUDA:
         runs_on = CUDA_SUITE_RUNS_ON.get(registration.suite)
         if runs_on is None:
@@ -140,7 +145,7 @@ def _read_snapshot_labels() -> dict[str, str]:
         if len(definitions) != 1:
             raise FileRunError(f"{path} must define KNOWN_LABELS once as a literal dictionary")
         labels = ast.literal_eval(definitions[0])
-    except (OSError, SyntaxError, ValueError, TypeError) as error:
+    except (OSError, SyntaxError, ValueError, TypeError, RecursionError, OverflowError) as error:
         raise FileRunError(f"cannot read CI label registry {path}: {error}") from error
     if not isinstance(labels, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in labels.items()
@@ -164,7 +169,7 @@ def collect_snapshot_tests(source_root: str | Path):
         files = _discover_regular_ci_files()
         try:
             return collect_tests(files, sanity_check=False, known_labels=_read_snapshot_labels())
-        except ValueError as error:
+        except (ValueError, SyntaxError, RecursionError, OverflowError) as error:
             raise FileRunError(
                 f"{error}. The PR's CI registrations do not parse under the default branch's rules; "
                 "if the PR predates them, merge the default branch into it, then rerun."

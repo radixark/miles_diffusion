@@ -1,4 +1,4 @@
-name: Cancel merged PR file tests
+name: Cancel closed PR file tests
 
 on:
   pull_request_target:
@@ -10,7 +10,6 @@ permissions:
 
 jobs:
   cancel-file-runs:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -24,7 +23,7 @@ jobs:
           sparse-checkout: .github/workflows/scripts/cancel_merged_file_ci.py
           sparse-checkout-cone-mode: false
 
-      - name: Cancel unfinished file runs for the merged PR
+      - name: Cancel unfinished file runs for the closed PR
         id: cancel
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,7 +45,7 @@ jobs:
           QUEUED: ${{ needs.cancel-file-runs.outputs.queued }}
         run: |
           body=$(jq -r --arg repo "$GITHUB_REPOSITORY" '
-            "This PR merged. Requested cancellation of queued `/rerun-test` runs (\(length) total).",
+            "This PR closed. Requested cancellation of queued `/rerun-test` runs (\(length) total).",
             (.[:10][] | "- [Run \(.)](https://github.com/\($repo)/actions/runs/\(.))")
           ' <<< "$QUEUED")
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body"
