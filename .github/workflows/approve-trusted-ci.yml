@@ -1,0 +1,195 @@
+# A write-access reviewer's PR approval doubles as GitHub's "Approve and run"
+# decision for held fork-PR workflow runs. Pushes after approval stay approved
+# unless the PR modifies .github/workflows/, which requires approving the exact
+# head SHA. Runs on main via pull_request_target without checking out fork code.
+
+name: Approve Trusted CI
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: approve-trusted-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  approve-held-runs:
+    if: >-
+      github.event.pull_request.head.repo != null &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Approve held runs for an approved fork PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const repoFullName = `${owner}/${repo}`;
+            const pull_number = context.payload.pull_request.number;
+
+            const hasWriteAccess = async (username) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel(
+                  { owner, repo, username },
+                );
+                return ["write", "admin"].includes(data.permission);
+              } catch (error) {
+                if (error.status === 404) {
+                  return false;
+                }
+                throw error;
+              }
+            };
+
+            const checkAuthorization = async () => {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+              if (pr.state !== "open" || !pr.head.repo || pr.head.repo.full_name === repoFullName) {
+                return { authorized: false, pr, reason: "PR is not an open fork PR" };
+              }
+
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                { owner, repo, pull_number, per_page: 100 },
+              );
+              // Newest decisive review per reviewer is their current verdict (matches pr-test.yml).
+              const verdicts = new Map();
+              for (const review of reviews) {
+                if (
+                  !review.user ||
+                  review.user.type !== "User" ||
+                  !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state)
+                ) {
+                  continue;
+                }
+                const previous = verdicts.get(review.user.id);
+                if (!previous || review.id > previous.id) {
+                  verdicts.set(review.user.id, review);
+                }
+              }
+
+              let approved = false;
+              let approvedCurrentHead = false;
+              for (const review of verdicts.values()) {
+                if (review.state === "APPROVED" && await hasWriteAccess(review.user.login)) {
+                  approved = true;
+                  if (review.commit_id === pr.head.sha) {
+                    approvedCurrentHead = true;
+                    break;
+                  }
+                }
+              }
+              if (!approved) {
+                return { authorized: false, pr, reason: "no active write/admin approval" };
+              }
+
+              if (!approvedCurrentHead) {
+                // Unreviewed pushes cannot modify workflow definitions and bypass ci-gate.
+                // pulls.listFiles silently truncates at 3,000 files; fail closed if incomplete.
+                if (typeof pr.changed_files !== "number" || pr.changed_files >= 3000) {
+                  return {
+                    authorized: false,
+                    pr,
+                    reason: "PR changed file count cannot be verified completely and needs approval on the current head SHA",
+                  };
+                }
+                const files = await github.paginate(
+                  github.rest.pulls.listFiles,
+                  { owner, repo, pull_number, per_page: 100 },
+                );
+                if (files.length >= 3000 || files.length < pr.changed_files) {
+                  return {
+                    authorized: false,
+                    pr,
+                    reason: "PR changed file list was truncated and needs approval on the current head SHA",
+                  };
+                }
+                const touchesWorkflows = files.some(
+                  (file) =>
+                    file.filename.startsWith(".github/workflows/") ||
+                    (file.previous_filename && file.previous_filename.startsWith(".github/workflows/")),
+                );
+                if (touchesWorkflows) {
+                  return {
+                    authorized: false,
+                    pr,
+                    reason: "PR modifies .github/workflows/ and needs approval on the current head SHA",
+                  };
+                }
+              }
+
+              return { authorized: true, pr, reason: "" };
+            };
+
+            const initial = await checkAuthorization();
+            if (!initial.authorized) {
+              core.info(`PR #${pull_number}: ${initial.reason}; not approving held runs.`);
+              return;
+            }
+            const targetSha = initial.pr.head.sha;
+            const targetRef = initial.pr.head.ref;
+            const targetRepoId = initial.pr.head.repo.id;
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const approvedRunIds = new Set();
+            let lastErrors = new Map();
+
+            // Held runs appear around the same time pull_request_target fires; poll so none are missed.
+            for (let attempt = 1; attempt <= 5; attempt += 1) {
+              await sleep(15000);
+              const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+                owner,
+                repo,
+                head_sha: targetSha,
+                status: "action_required",
+                per_page: 100,
+              });
+              const candidates = runs.filter(
+                (run) =>
+                  !approvedRunIds.has(run.id) &&
+                  run.status === "action_required" &&
+                  run.event === "pull_request" &&
+                  run.head_branch === targetRef &&
+                  run.head_repository?.id === targetRepoId,
+              );
+              if (candidates.length === 0) {
+                lastErrors = new Map();
+                continue;
+              }
+
+              // Re-verify live PR state and approval before approving after sleeping.
+              const current = await checkAuthorization();
+              if (!current.authorized || current.pr.head.sha !== targetSha) {
+                core.info(`PR #${pull_number}: authorization or head changed during poll; stopping.`);
+                return;
+              }
+
+              const attemptErrors = new Map();
+              for (const run of candidates) {
+                core.info(`Approving held run ${run.id} (${run.name}) for PR #${pull_number} @ ${targetSha}`);
+                try {
+                  await github.request("POST /repos/{owner}/{repo}/actions/runs/{run_id}/approve", {
+                    owner,
+                    repo,
+                    run_id: run.id,
+                  });
+                  approvedRunIds.add(run.id);
+                } catch (error) {
+                  const detail = String(error.status || error.message);
+                  attemptErrors.set(run.id, detail);
+                  core.warning(`Failed to approve run ${run.id} (attempt ${attempt}/5): ${detail}`);
+                }
+              }
+              lastErrors = attemptErrors;
+            }
+
+            if (lastErrors.size > 0) {
+              const summary = [...lastErrors.entries()].map(([id, err]) => `${id} (${err})`).join(", ");
+              core.setFailed(`Could not approve held workflow run(s): ${summary}`);
+            }
