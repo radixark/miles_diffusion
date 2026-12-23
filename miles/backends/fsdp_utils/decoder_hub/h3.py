@@ -10,11 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from miles.backends.fsdp_utils.decoder_hub import (
-    DecodedMedia,
-    TrainerMediaDecoder,
-    register_trainer_decoder,
-)
+from miles.backends.fsdp_utils.decoder_hub import DecodedMedia, TrainerMediaDecoder, register_trainer_decoder
 
 if TYPE_CHECKING:
     from miles.backends.fsdp_utils.trainer_rollout import TrainerRolloutTask

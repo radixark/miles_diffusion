@@ -720,10 +720,7 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
 
 
 def test_qwen_image_unpack_latents_and_patch_grid():
-    from miles.backends.fsdp_utils.decoder_hub.qwen_image import (
-        _resolve_patch_grid,
-        _unpack_qwen_image_latents,
-    )
+    from miles.backends.fsdp_utils.decoder_hub.qwen_image import _resolve_patch_grid, _unpack_qwen_image_latents
 
     # 2x3 patch grid -> 4x6 latent spatial dims, 16 channels -> 64 packed channels.
     raw = torch.arange(1 * 16 * 1 * 4 * 6, dtype=torch.float32).reshape(1, 16, 1, 4, 6)

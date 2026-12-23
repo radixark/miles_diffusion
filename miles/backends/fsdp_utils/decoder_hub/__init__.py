@@ -121,7 +121,8 @@ class TrainerMediaDecoder(ABC):
                     outputs.append((media, time.perf_counter() - t0))
         finally:
             self.move_to("cpu", include_audio=any_audio)
-            clear_memory()
+            if device.type == "cuda":
+                clear_memory()
         return outputs
 
 
