@@ -17,10 +17,7 @@ from miles.backends.fsdp_utils.configs.qwen_image import QwenImageTrainPipelineC
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.wan2_2 import Wan2_2TrainPipelineConfig
 from miles.backends.fsdp_utils.ode_step_backend import FlowEulerOdeStepBackend
-from miles.backends.fsdp_utils.sde_step_backend import (
-    CpsSdeStepBackend,
-    FlowSdeStepBackend,
-)
+from miles.backends.fsdp_utils.sde_step_backend import CpsSdeStepBackend, FlowSdeStepBackend
 from miles.backends.fsdp_utils.trainer_rollout import (
     TrainerRolloutResult,
     TrainerRolloutTask,
@@ -80,9 +77,9 @@ class _DummyPipelineConfig:
         if not per_sample_cond_kwargs or not per_sample_cond_kwargs[0]:
             return {}
         return {
-            "encoder_hidden_states": torch.cat([kw["encoder_hidden_states"] for kw in per_sample_cond_kwargs], dim=0).to(
-                device
-            )
+            "encoder_hidden_states": torch.cat(
+                [kw["encoder_hidden_states"] for kw in per_sample_cond_kwargs], dim=0
+            ).to(device)
         }
 
 
@@ -92,10 +89,10 @@ class _DualDitPipelineConfig(_DummyPipelineConfig):
     def component_for_timestep(self, timestep: float) -> str:
         return "transformer" if timestep >= self.boundary_ratio * self.num_train_timesteps else "transformer_2"
 
-    def select_guidance_scale(
-        self, timestep: float, guidance_scale: float, guidance_scale_2: float | None
-    ) -> float:
-        return guidance_scale if timestep >= self.boundary_ratio * self.num_train_timesteps else float(guidance_scale_2)
+    def select_guidance_scale(self, timestep: float, guidance_scale: float, guidance_scale_2: float | None) -> float:
+        return (
+            guidance_scale if timestep >= self.boundary_ratio * self.num_train_timesteps else float(guidance_scale_2)
+        )
 
 
 @pytest.mark.parametrize("backend_cls", [FlowSdeStepBackend, CpsSdeStepBackend])
@@ -244,7 +241,9 @@ def test_dmd2_multistream_trainer_rollout_and_data_conversion():
             lat = pair["latent"][stream_name].unsqueeze(0)
             ts = pair["timestep"][stream_name].unsqueeze(0)
             sig = pair["sigma"][stream_name].view(1, 1, 1)
-            pred = _mock_compute_noise_pred(None, SimpleNamespace(latents={"visual": lat, "audio": lat}, timesteps={"visual": ts, "audio": ts}))[stream_name]
+            pred = _mock_compute_noise_pred(
+                None, SimpleNamespace(latents={"visual": lat, "audio": lat}, timesteps={"visual": ts, "audio": ts})
+            )[stream_name]
             x0_recomputed = (lat - sig * pred)[0]
             assert torch.equal(x0_recomputed, pair["x0"][stream_name])
 

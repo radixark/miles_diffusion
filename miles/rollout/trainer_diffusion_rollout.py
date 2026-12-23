@@ -162,9 +162,7 @@ async def _encode_microgroup_via_sglang(
                 **sample_params,
             }
 
-    payload = build_rollout_generate_payload(
-        req_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup)
-    )
+    payload = build_rollout_generate_payload(req_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup))
 
     st = hooks.StageTimer()
     async with state.semaphore:
@@ -191,9 +189,7 @@ async def _encode_microgroup_via_sglang(
                     state.parser_inflight[i] += 1
                     parser, pending = state.response_parsers[i], microgroup
                     try:
-                        microgroup = await asyncio.to_thread(
-                            lambda: ray.get(parser.apply_raw.remote(pending, raw))
-                        )
+                        microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
                     finally:
                         state.parser_inflight[i] -= 1
 
@@ -469,11 +465,7 @@ async def generate_rollout_async(
     encode_params = _build_encode_only_sampling_params(args, evaluation=False)
     decode_media = _needs_decoded_media(args, evaluation=False)
     has_multiple_train_groups = len(compute_trainer_configs(args)) > 1
-    must_offload_trainer = (
-        dynamic_filter is not None
-        or _has_colocated_rm(args)
-        or has_multiple_train_groups
-    )
+    must_offload_trainer = dynamic_filter is not None or _has_colocated_rm(args) or has_multiple_train_groups
 
     kept_groups: list[list[Sample]] = []
     do_print = True
@@ -487,10 +479,7 @@ async def generate_rollout_async(
         if args.offload_rollout:
             runtime.onload_engines()
         encoded_pairs = await asyncio.gather(
-            *[
-                _encode_group_via_sglang(args, group, encode_params, evaluation=False)
-                for group in raw_groups
-            ]
+            *[_encode_group_via_sglang(args, group, encode_params, evaluation=False) for group in raw_groups]
         )
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
