@@ -10,6 +10,7 @@ from torch.distributed.tensor import DTensor
 
 from miles.ray.train_actor import TrainRayActor
 from miles.utils import tracking_utils, train_metric_utils
+from miles.utils.arguments import rollout_skips_dit
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.memory_utils import clear_memory, print_memory
@@ -43,8 +44,32 @@ from .metrics import new_metric_buffer
 from .mixed_precision import parse_dtype_from_str
 from .model_loader import eval_mode_context, load_fsdp_models
 from .parallel import create_fsdp_parallel_state
+from .trainer_rollout import TrainerRolloutResult, run_trainer_rollout_denoise
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_noise_pred(
+    train_pipeline_config: Any,
+    input_dtypes: InputDtypes,
+    forward_dtype: torch.dtype,
+    model: torch.nn.Module,
+    batch_in: Any,
+) -> dict[str, torch.Tensor]:
+    """Single forward boundary shared by training stages and trainer-side rollout denoising."""
+    with torch.autocast(
+        "cuda",
+        dtype=forward_dtype,
+        enabled=forward_dtype != torch.float32 and train_pipeline_config.enable_autocast,
+    ):
+        return train_pipeline_config.compute_noise_pred(
+            model=model,
+            **batch_in.model_inputs(input_dtypes),
+            use_cfg=batch_in.use_cfg,
+            cfg_batching=batch_in.cfg_batching,
+            guidance_scale=batch_in.guidance_scale,
+            true_cfg_scale=batch_in.true_cfg_scale,
+        )
 
 
 def _enable_deterministic_training(args: Namespace) -> None:
@@ -221,7 +246,7 @@ class FSDPTrainRayActor(TrainRayActor):
         checkpoint_payload = checkpoint.load(self)
 
         # sglang-d now supports /update_weights_from_tensor (PR #20464).
-        if self.args.train_only:
+        if self.args.train_only or rollout_skips_dit(self.args):
             self.weight_updater = None
         elif self.args.use_lora:
             if self.args.colocate:
@@ -238,6 +263,8 @@ class FSDPTrainRayActor(TrainRayActor):
             self.weight_updater = DiffusionUpdateWeightFromDistributed(self.args, self.models)
 
         checkpoint.finalize_load(self, checkpoint_payload)
+        self._actor_weights_on_gpu = True
+        self._train_state_on_gpu = True
 
         if self.args.offload_train:
             self.sleep()
@@ -252,13 +279,17 @@ class FSDPTrainRayActor(TrainRayActor):
         print_memory("before sleep DiT")
         self.optimizer.zero_grad(set_to_none=True)
 
-        for model in self.actor_models_to_sleep:
-            move_model(model, "cpu")
-        for model in self.frozen_models_to_sleep:
-            sleep_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
-        move_optimizer(self.optimizer, "cpu")
-        if self.ema_optimizer is not None:
-            move_optimizer(self.ema_optimizer, "cpu")
+        if self._actor_weights_on_gpu:
+            for model in self.actor_models_to_sleep:
+                move_model(model, "cpu")
+            self._actor_weights_on_gpu = False
+        if self._train_state_on_gpu:
+            for model in self.frozen_models_to_sleep:
+                sleep_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
+            move_optimizer(self.optimizer, "cpu")
+            if self.ema_optimizer is not None:
+                move_optimizer(self.ema_optimizer, "cpu")
+            self._train_state_on_gpu = False
         clear_memory()
         dist.barrier(group=get_gloo_group())
         print_memory("after sleep DiT")
@@ -268,16 +299,119 @@ class FSDPTrainRayActor(TrainRayActor):
         if not self.args.offload_train:
             return
 
-        for model in self.actor_models_to_sleep:
-            move_model(model, "cuda")
-        for model in self.frozen_models_to_sleep:
-            wake_up_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
-        if not self.args.fsdp_cpu_offload:
-            move_optimizer(self.optimizer, "cuda")
-            if self.ema_optimizer is not None:
-                move_optimizer(self.ema_optimizer, "cuda")
+        if not self._actor_weights_on_gpu:
+            for model in self.actor_models_to_sleep:
+                move_model(model, "cuda")
+            self._actor_weights_on_gpu = True
+        if not self._train_state_on_gpu:
+            for model in self.frozen_models_to_sleep:
+                wake_up_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
+            if not self.args.fsdp_cpu_offload:
+                move_optimizer(self.optimizer, "cuda")
+                if self.ema_optimizer is not None:
+                    move_optimizer(self.ema_optimizer, "cuda")
+            self._train_state_on_gpu = True
         dist.barrier(group=get_gloo_group())
         print_memory("after wake_up DiT")
+
+    @timer
+    def _wake_up_for_rollout(self) -> None:
+        """Wake only actor DiT weights (and EMA if --rollout-weights ema), leaving optimizer/teacher/ref on CPU."""
+        if not self.args.offload_train:
+            return
+        if not self._actor_weights_on_gpu:
+            for model in self.actor_models_to_sleep:
+                move_model(model, "cuda")
+            self._actor_weights_on_gpu = True
+        if (
+            self.args.rollout_weights == "ema"
+            and self.ema_optimizer is not None
+            and not self._train_state_on_gpu
+            and not self.args.fsdp_cpu_offload
+        ):
+            move_optimizer(self.ema_optimizer, "cuda")
+        dist.barrier(group=get_gloo_group())
+
+    @timer
+    def _sleep_after_rollout(self) -> None:
+        if not self.args.offload_train:
+            return
+        if self._actor_weights_on_gpu:
+            for model in self.actor_models_to_sleep:
+                move_model(model, "cpu")
+            self._actor_weights_on_gpu = False
+        if (
+            self.args.rollout_weights == "ema"
+            and self.ema_optimizer is not None
+            and not self._train_state_on_gpu
+            and not self.args.fsdp_cpu_offload
+        ):
+            move_optimizer(self.ema_optimizer, "cpu")
+        clear_memory()
+        dist.barrier(group=get_gloo_group())
+
+    @timer
+    def rollout_denoise(
+        self,
+        dp_shard_refs: list[Any],
+        fallback_ref: Any,
+        *,
+        offload_after: bool = True,
+    ) -> list[TrainerRolloutResult] | None:
+        """Denoise this DP group's rollout tasks on the FSDP actor model in strict cross-rank lockstep."""
+        dp_rank = self.parallel_state.dp_rank
+        sp_rank = self.parallel_state.sp_rank
+        local_tasks = ray.get(dp_shard_refs[dp_rank])
+        fallback_task = ray.get(fallback_ref) if not local_tasks else None
+        if self.args.use_output_store:
+            materialize_stored_tensors(local_tasks, store=self._output_store)
+            if fallback_task is not None:
+                materialize_stored_tensors(fallback_task, store=self._output_store)
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        self._wake_up_for_rollout()
+        ema_ctx = (
+            self.ema_optimizer.use_weights(self.model)
+            if self.args.rollout_weights == "ema" and self.ema_optimizer is not None
+            else nullcontext()
+        )
+        eval_contexts = [eval_mode_context(model) for model in self.models.values()]
+        try:
+            with torch.no_grad(), ema_ctx:
+                for ctx_mgr in eval_contexts:
+                    ctx_mgr.__enter__()
+                try:
+                    results = run_trainer_rollout_denoise(
+                        local_tasks=local_tasks,
+                        fallback_task=fallback_task,
+                        args=self.args,
+                        models=self.models,
+                        train_pipeline_config=self.train_pipeline_config,
+                        sde_backends=self.sde_backends,
+                        compute_noise_pred_fn=lambda model, batch_in: _compute_noise_pred(
+                            self.train_pipeline_config, self._input_dtypes, self._forward_dtype, model, batch_in
+                        ),
+                        device=device,
+                        distributed=True,
+                    )
+                finally:
+                    for ctx_mgr in reversed(eval_contexts):
+                        ctx_mgr.__exit__(None, None, None)
+        finally:
+            if offload_after:
+                self._sleep_after_rollout()
+            elif (
+                self.args.offload_train
+                and self.args.rollout_weights == "ema"
+                and self.ema_optimizer is not None
+                and not self._train_state_on_gpu
+                and not self.args.fsdp_cpu_offload
+            ):
+                # Keep actor weights hot for immediate train(), return EMA until wake_up() restores full train state.
+                move_optimizer(self.ema_optimizer, "cpu")
+                clear_memory()
+
+        return results if sp_rank == 0 else None
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:  # type: ignore[override]
         if self.args.save is None:
@@ -548,26 +682,12 @@ class FSDPTrainRayActor(TrainRayActor):
                 f"the prepare hook (--custom-prepare-train-batch-path) must return PreparedBatches, "
                 f"got {type(prepared_batches).__name__}"
             )
-        train_pipeline_config = self.train_pipeline_config
-        forward_dtype = self._forward_dtype
         prepared = prepared_batches.actor
 
-        def _compute_noise_pred(model, batch_in) -> dict[str, torch.Tensor]:
-            # The batch's inputs are cast to the family's boundary dtypes as they are sent; op interiors stay
-            # autocast-managed.
-            with torch.autocast(
-                "cuda",
-                dtype=forward_dtype,
-                enabled=forward_dtype != torch.float32 and train_pipeline_config.enable_autocast,
-            ):
-                return train_pipeline_config.compute_noise_pred(
-                    model=model,
-                    **batch_in.model_inputs(self._input_dtypes),
-                    use_cfg=batch_in.use_cfg,
-                    cfg_batching=batch_in.cfg_batching,
-                    guidance_scale=batch_in.guidance_scale,
-                    true_cfg_scale=batch_in.true_cfg_scale,
-                )
+        def _forward(model, batch_in) -> dict[str, torch.Tensor]:
+            return _compute_noise_pred(
+                self.train_pipeline_config, self._input_dtypes, self._forward_dtype, model, batch_in
+            )
 
         # The frozen teacher runs before the training forward, so its gather never overlaps the activations.
         teacher_pred = None
@@ -576,7 +696,7 @@ class FSDPTrainRayActor(TrainRayActor):
             teacher = self.models[teacher_batch.component_name]
             # adapters off, eval mode: the forward of the teacher --teacher-load would load
             with torch.no_grad(), teacher.disable_adapter(), eval_mode_context(teacher):
-                teacher_pred = _compute_noise_pred(teacher, teacher_batch)
+                teacher_pred = _forward(teacher, teacher_batch)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
                 reshard_model(teacher)
         elif teacher_batch is not None:
@@ -584,7 +704,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 raise ValueError("the prepared batches ask for a teacher forward, which needs --teacher-load")
             teacher = self.teacher_models[teacher_batch.component_name]
             with torch.no_grad():
-                teacher_pred = _compute_noise_pred(teacher, teacher_batch)
+                teacher_pred = _forward(teacher, teacher_batch)
             # A no-grad forward leaves FSDP's root parameters gathered; sleep must move the shards.
             reshard_model(teacher)
 
@@ -592,24 +712,24 @@ class FSDPTrainRayActor(TrainRayActor):
         actor_forward_batch = prepared_batches.actor_forward
         if actor_forward_batch is not None:
             with torch.no_grad():
-                actor_forward_pred = _compute_noise_pred(actor_forward_batch.model, actor_forward_batch)
+                actor_forward_pred = _forward(actor_forward_batch.model, actor_forward_batch)
 
-        new_pred = _compute_noise_pred(prepared.model, prepared)
+        new_pred = _forward(prepared.model, prepared)
 
         # pi_old: the latest EMA, also when an async batch was sampled with the EMA before it.
         old_pred = None
         if self.args.loss_type == "nft":
             with torch.no_grad(), self.ema_optimizer.use_weights(prepared.model):
-                old_pred = _compute_noise_pred(prepared.model, prepared)
+                old_pred = _forward(prepared.model, prepared)
 
         # KL reference.
         ref_pred = None
         if self.args.ref_mode == "ref":
             with torch.no_grad():
-                ref_pred = _compute_noise_pred(self.reference_models[prepared.component_name], prepared)
+                ref_pred = _forward(self.reference_models[prepared.component_name], prepared)
         elif self.args.ref_mode == "lora_base":
             with torch.no_grad(), prepared.model.disable_adapter():
-                ref_pred = _compute_noise_pred(prepared.model, prepared)
+                ref_pred = _forward(prepared.model, prepared)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
                 reshard_model(prepared.model)
 

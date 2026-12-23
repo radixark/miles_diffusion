@@ -58,6 +58,7 @@ def _rebuild_pos_embed_freqs_on_cuda(model) -> None:
 class QwenImageTrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2i",)
     hf_ckpt_name_patterns = ("qwen-image",)
+    supports_skip_vae_decoder_load = True
     cfg_batching = False
     # prepare_cond_kwargs forwards the rollout's own img_shapes, so the train-side RoPE is
     # rebuilt from each sample's grid; nothing here reads --diffusion-height / --diffusion-width.

@@ -5,6 +5,7 @@ import ray
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from miles.utils.arguments import uses_trainer_rollout
 from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 
 from .actor_group import RayTrainGroup
@@ -155,6 +156,16 @@ def create_training_models(args, pgs, rollout_manager):
         args.start_rollout_id = start_rollout_ids.pop()
 
     train_groups["actor"].set_rollout_manager(rollout_manager)
+    if uses_trainer_rollout(args):
+        train_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
+        dp_size = train_world_size // args.sequence_parallel_size
+        ray.get(
+            rollout_manager.set_trainer_rollout_actors.remote(
+                train_groups["actor"]._actor_handlers,
+                dp_size=dp_size,
+                sp_size=args.sequence_parallel_size,
+            )
+        )
     if args.rollout_global_dataset:
         ray.get(rollout_manager.load.remote(args.start_rollout_id - 1))
 

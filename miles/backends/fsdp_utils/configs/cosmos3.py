@@ -39,6 +39,7 @@ def _is_gen_param(name: str) -> bool:
 class Cosmos3TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2i",)
     hf_ckpt_name_patterns = ("cosmos3", "cosmos-3")
+    supports_skip_vae_decoder_load = True
     # Timesteps stay fp32 (bf16 rounds the karras grid); conds pass through, the packed forward casts its own inputs.
     input_dtype_policy = {"latents": "default", "cond": None, "timestep": "fp32"}
     # The packed forward is single-sample; never batch the CFG branches.

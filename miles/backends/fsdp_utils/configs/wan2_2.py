@@ -15,6 +15,7 @@ from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_
 class Wan2_2TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2v",)
     hf_ckpt_name_patterns = ("wan2.2", "wan-2.2")
+    supports_skip_vae_decoder_load = True
     cfg_batching = False
     # High-noise expert ("transformer") handles t >= boundary, low-noise expert
     # ("transformer_2") the rest.
