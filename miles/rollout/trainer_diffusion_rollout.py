@@ -40,6 +40,7 @@ from miles.utils.hash_utils import stable_hash
 from miles.utils.http_utils import post
 from miles.utils.misc import load_function
 from miles.utils.output_store import record_dropped_samples
+from miles.utils.ray_utils import Box
 from miles.utils.tracking_utils import logs_rollout_media
 from miles.utils.trainer_config import compute_trainer_configs
 from miles.utils.types import Sample
@@ -388,14 +389,15 @@ def _dispatch_trainer_denoise(
         cost_fn=_task_cost_fn(args, train_pipeline_config_cls),
     )
     # Put shards once in Plasma so every rank in an SP group reads its DP shard without redundant copies.
+    # Box prevents Ray from auto-dereferencing fallback_ref on ranks whose local_tasks is non-empty.
     shard_refs = [ray.put(shard) for shard in dp_shards]
-    fallback_ref = ray.put(tasks[0]) if tasks else ray.put(None)
+    fallback_box = Box(ray.put(tasks[0]) if tasks else ray.put(None))
 
     raw_outputs = ray.get(
         [
             actor.rollout_denoise.remote(
                 shard_refs,
-                fallback_ref,
+                fallback_box,
                 offload_after=offload_after,
             )
             for actor in runtime.actors
