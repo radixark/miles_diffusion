@@ -22,6 +22,7 @@ from miles.backends.fsdp_utils.sde_step_backend import (
     FlowSdeStepBackend,
 )
 from miles.backends.fsdp_utils.trainer_rollout import (
+    TrainerRolloutResult,
     TrainerRolloutTask,
     run_trainer_rollout_denoise,
     shard_trainer_rollout_tasks,
@@ -545,3 +546,83 @@ def test_rollout_manager_offload_onload_are_idempotent(monkeypatch):
     mgr.onload()
     mgr.onload()  # second onload -> no-op
     assert rpc_calls == ["release", "resume"]
+
+
+def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
+    """fallback_box keeps the ObjectRef wrapped in Box so Ray does not dereference it before rollout_denoise."""
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.utils.ray_utils import Box
+    from miles.utils.types import DiTTrajectory, Sample
+
+    stored: dict[str, object] = {}
+
+    def _fake_put(obj):
+        key = f"ref_{len(stored)}"
+        stored[key] = obj
+        return key
+
+    def _fake_get(ref):
+        if isinstance(ref, list):
+            return list(ref)
+        return stored[ref]
+
+    captured_calls: list[tuple] = []
+
+    class _FakeActor:
+        def __init__(self, rank: int):
+            self.rank = rank
+            self.rollout_denoise = SimpleNamespace(remote=self._remote)
+
+        def _remote(self, shard_refs, fallback_box, *, offload_after):
+            captured_calls.append((self.rank, shard_refs, fallback_box, offload_after))
+            assert isinstance(fallback_box, Box)
+            local = _fake_get(shard_refs[self.rank])
+            if not local:
+                # Empty shard rank must unwrap Box.inner via ray.get without TypeError/ValueError.
+                fb = _fake_get(fallback_box.inner)
+                assert fb.sample_index == 0
+            return [TrainerRolloutResult(sample_index=t.sample_index) for t in local]
+
+    monkeypatch.setattr(tdr.ray, "put", _fake_put)
+    monkeypatch.setattr(tdr.ray, "get", _fake_get)
+    prev_runtime = tdr._RUNTIME
+    try:
+        tdr.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[_FakeActor(0), _FakeActor(1)],
+                dp_size=2,
+                sp_size=1,
+                offload_engines=lambda: None,
+                onload_engines=lambda: None,
+            )
+        )
+        sample = Sample(
+            index=0,
+            seed=7,
+            prompt="test",
+            denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+            dit_trajectory=DiTTrajectory(
+                latents=torch.zeros(1, 4),
+                uncut_sigmas=torch.tensor([1.0, 0.0]),
+                uncut_timesteps=torch.tensor([1000.0]),
+            ),
+        )
+        args = Namespace(
+            primary_stream="visual",
+            forward_extra_streams=[],
+            use_output_store=False,
+            diffusion_height=768,
+            diffusion_width=1344,
+            diffusion_output_num_frames=96,
+        )
+        tdr._dispatch_trainer_denoise(
+            args,
+            [(sample, None, None, None)],
+            evaluation=True,
+            decode_media=False,
+            offload_after=True,
+            train_pipeline_config_cls=None,
+        )
+        assert len(captured_calls) == 2
+    finally:
+        tdr._RUNTIME = prev_runtime

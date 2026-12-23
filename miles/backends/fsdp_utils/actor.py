@@ -354,7 +354,7 @@ class FSDPTrainRayActor(TrainRayActor):
     def rollout_denoise(
         self,
         dp_shard_refs: list[Any],
-        fallback_ref: Any,
+        fallback_box: Box,
         *,
         offload_after: bool = True,
     ) -> list[TrainerRolloutResult] | None:
@@ -362,7 +362,7 @@ class FSDPTrainRayActor(TrainRayActor):
         dp_rank = self.parallel_state.dp_rank
         sp_rank = self.parallel_state.sp_rank
         local_tasks = ray.get(dp_shard_refs[dp_rank])
-        fallback_task = ray.get(fallback_ref) if not local_tasks else None
+        fallback_task = ray.get(fallback_box.inner) if not local_tasks else None
         if self.args.use_output_store:
             materialize_stored_tensors(local_tasks, store=self._output_store)
             if fallback_task is not None:
