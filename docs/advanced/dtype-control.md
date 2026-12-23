@@ -55,7 +55,7 @@ input_dtype_policy = {"latents": ..., "cond": ..., "timestep": ...}
 
 
 The base class defaults to passthrough on all three, but the model family dtypes in the
-`TrainPipelineConfig` are aligned with sglang-d by default. LTX-2 and Cosmos3 declare their own
+`TrainPipelineConfig` are aligned with sglang-d by default. LTX-2, Cosmos3, and Wan2.2 declare their own
 policies; every other family inherits passthrough:
 
 ```python
@@ -64,6 +64,9 @@ input_dtype_policy = {"latents": "default", "cond": "default", "timestep": None}
 
 # miles/backends/fsdp_utils/configs/cosmos3.py
 input_dtype_policy = {"latents": "default", "cond": None, "timestep": "fp32"}
+
+# miles/backends/fsdp_utils/configs/wan2_2.py
+input_dtype_policy = {"latents": None, "cond": "fp32", "timestep": None}
 ```
 
 **Division of labour:** `input_dtype_policy` owns the boundary; autocast owns the interior. The
