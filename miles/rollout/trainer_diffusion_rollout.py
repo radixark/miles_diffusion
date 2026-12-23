@@ -8,6 +8,7 @@ Outputs standard ``Sample`` objects with the exact same fields as
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from argparse import Namespace
 from collections.abc import Callable
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import ray
+import torch
 from tqdm import tqdm
 
 from miles.backends.fsdp_utils.trainer_rollout import (
@@ -23,10 +25,11 @@ from miles.backends.fsdp_utils.trainer_rollout import (
     shard_trainer_rollout_tasks,
 )
 from miles.dashboard import hooks
-from miles.rollout.base_types import RolloutFnTrainOutput
+from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
 from miles.rollout.rm_hub import batched_async_rm
 from miles.rollout.sglang_diffusion_rollout import (
+    EVAL_PROMPT_DATASET,
     GenerateState,
     apply_shape_strategy,
     build_rollout_generate_payload,
@@ -36,10 +39,11 @@ from miles.rollout.sglang_diffusion_rollout import (
     release_generated_outputs,
 )
 from miles.utils.async_utils import run
+from miles.utils.diffusion_data import Dataset as DiffusionDataset
 from miles.utils.hash_utils import stable_hash
 from miles.utils.http_utils import post
 from miles.utils.misc import load_function
-from miles.utils.output_store import record_dropped_samples
+from miles.utils.output_store import record_dropped_samples, store_refs_of
 from miles.utils.ray_utils import Box
 from miles.utils.tracking_utils import logs_rollout_media
 from miles.utils.trainer_config import compute_trainer_configs
@@ -79,10 +83,39 @@ def _require_runtime() -> TrainerRolloutRuntime:
     return _RUNTIME
 
 
-def _needs_decoded_media(args: Namespace, *, evaluation: bool) -> bool:
+_AUDIO_RM_TYPES = frozenset({"clap", "audiobox", "custom_api"})
+
+
+def _sample_rm_type(args: Namespace, sample: Sample | None) -> str:
+    metadata = sample.metadata if sample is not None and isinstance(sample.metadata, dict) else {}
+    return (metadata.get("rm_type") or args.rm_type or "").strip()
+
+
+def _needs_decoded_media(args: Namespace, *, evaluation: bool, samples: list[Sample] | None = None) -> bool:
     if evaluation:
         return True
-    if args.rm_type != "none" or args.custom_rm_path is not None:
+    if args.custom_rm_path is not None or (args.rm_type or "none") != "none":
+        return True
+    if samples:
+        return any(_sample_rm_type(args, sample) not in ("", "none") for sample in samples)
+    return False
+
+
+def _needs_decoded_audio(
+    args: Namespace,
+    *,
+    evaluation: bool,
+    decode_media: bool,
+    log_media: bool,
+    sample: Sample | None = None,
+) -> bool:
+    if not decode_media or "audio" not in args.forward_extra_streams:
+        return False
+    if evaluation:
+        return True
+    if args.custom_rm_path is not None or _sample_rm_type(args, sample) in _AUDIO_RM_TYPES:
+        return True
+    if log_media:
         return True
     return False
 
@@ -346,6 +379,7 @@ def _dispatch_trainer_denoise(
     *,
     evaluation: bool,
     decode_media: bool,
+    audio_log_budget: int,
     offload_after: bool,
     train_pipeline_config_cls: type | None,
 ) -> None:
@@ -354,11 +388,21 @@ def _dispatch_trainer_denoise(
     runtime = _require_runtime()
     sample_by_index: dict[int, Sample] = {}
     tasks: list[TrainerRolloutTask] = []
+    remaining_audio_log_budget = max(0, int(audio_log_budget))
     for sample, sde_indices, return_indices, stop_index in controls:
         assert sample.index is not None
         assert sample.denoising_env is not None, f"sample {sample.index} missing denoising_env"
         initial_latents, uncut_sigmas, uncut_timesteps = _extract_stream_initial_state(sample, args)
         sample_by_index[sample.index] = sample
+        sample_decode_audio = _needs_decoded_audio(
+            args,
+            evaluation=evaluation,
+            decode_media=decode_media,
+            log_media=remaining_audio_log_budget > 0,
+            sample=sample,
+        )
+        if remaining_audio_log_budget > 0 and decode_media:
+            remaining_audio_log_budget -= 1
         tasks.append(
             TrainerRolloutTask(
                 sample_index=sample.index,
@@ -372,6 +416,7 @@ def _dispatch_trainer_denoise(
                 stop_step_index=stop_index,
                 evaluation=evaluation,
                 decode_media=decode_media,
+                decode_audio=sample_decode_audio,
                 height=sample.height if sample.height is not None else args.diffusion_height,
                 width=sample.width if sample.width is not None else args.diffusion_width,
                 num_frames=sample.num_frames if sample.num_frames is not None else args.diffusion_output_num_frames,
@@ -411,6 +456,22 @@ def _dispatch_trainer_denoise(
         raise RuntimeError(f"Trainer rollout returned {received} results for {len(tasks)} tasks")
 
 
+def _release_inline_generated_outputs(args: Namespace, state: GenerateState, samples: list[Sample]) -> None:
+    """Drop inline CPU media tensors after RM scoring except the first ``media_outputs_left`` kept for logging."""
+    if args.save_debug_rollout_data is not None:
+        return
+    for sample in samples:
+        if not isinstance(sample.generated_output, torch.Tensor) and not isinstance(
+            sample.generated_audio, torch.Tensor
+        ):
+            continue
+        if state.media_outputs_left > 0:
+            state.media_outputs_left -= 1
+            continue
+        sample.generated_output = None
+        sample.generated_audio = None
+
+
 async def _score_groups(
     args: Namespace,
     state: GenerateState,
@@ -418,7 +479,7 @@ async def _score_groups(
     *,
     evaluation: bool,
 ) -> None:
-    """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release stored media."""
+    """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release media."""
     for group in groups:
         check_generated_num_frames(group, state.train_pipeline_config_cls)
         if args.group_rm and not evaluation:
@@ -427,6 +488,7 @@ async def _score_groups(
                 sample.reward = reward
                 hooks.record_trajectory(sample)
             await release_generated_outputs(state, group)
+            _release_inline_generated_outputs(args, state, group)
         else:
             st = hooks.StageTimer()
             with st.stage("reward"):
@@ -440,6 +502,7 @@ async def _score_groups(
                     release_eval_sample_media(args, sample)
             else:
                 await release_generated_outputs(state, group)
+                _release_inline_generated_outputs(args, state, group)
 
 
 async def generate_rollout_async(
@@ -463,9 +526,8 @@ async def generate_rollout_async(
     ), "Now we don't support over sampling, please set --over_sampling_batch_size equal to --rollout_batch_size"
 
     encode_params = _build_encode_only_sampling_params(args, evaluation=False)
-    decode_media = _needs_decoded_media(args, evaluation=False)
     has_multiple_train_groups = len(compute_trainer_configs(args)) > 1
-    must_offload_trainer = dynamic_filter is not None or _has_colocated_rm(args) or has_multiple_train_groups
+    base_offload_trainer = dynamic_filter is not None or _has_colocated_rm(args) or has_multiple_train_groups
 
     kept_groups: list[list[Sample]] = []
     do_print = True
@@ -483,6 +545,10 @@ async def generate_rollout_async(
         )
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
+        round_samples = [ctrl[0] for ctrl in round_controls]
+        decode_media = _needs_decoded_media(args, evaluation=False, samples=round_samples)
+        # Sleep DiT before waking VAE so peak GPU memory stays max(DiT, VAE) rather than DiT + VAE.
+        must_offload_trainer = base_offload_trainer or decode_media
 
         # Free SGLang GPU memory before waking FSDP actor weights under --colocate.
         if args.offload_rollout:
@@ -495,6 +561,7 @@ async def generate_rollout_async(
             round_controls,
             evaluation=False,
             decode_media=decode_media,
+            audio_log_budget=state.media_outputs_left,
             offload_after=must_offload_trainer,
             train_pipeline_config_cls=state.train_pipeline_config_cls,
         )
@@ -534,16 +601,91 @@ async def generate_rollout_async(
     return RolloutFnTrainOutput(samples=kept_groups, metrics=metric_gatherer.collect())
 
 
+async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalOutput:
+    """Online evaluation routed through SGLang 0-step encode + FSDP trainer ODE denoise + decode + RM."""
+    assert not args.group_rm, "Group RM is not supported for eval rollout"
+    runtime = _require_runtime()
+    state = GenerateState(args)
+    encode_params = _build_encode_only_sampling_params(args, evaluation=True)
+
+    results: dict[str, dict[str, list[Any]]] = {}
+    for dataset_config in args.eval_datasets:
+        cache_key = dataset_config.cache_key + (args.hf_checkpoint,)
+        if cache_key not in EVAL_PROMPT_DATASET:
+            EVAL_PROMPT_DATASET[cache_key] = DiffusionDataset(
+                path=dataset_config.path,
+                prompt_key=dataset_config.input_key,
+                metadata_key=dataset_config.metadata_key,
+            )
+        dataset = EVAL_PROMPT_DATASET[cache_key]
+
+        eval_groups: list[list[Sample]] = []
+        sample_index = 0
+        for prompt_sample in dataset.samples:
+            for j in range(dataset_config.n_samples_per_eval_prompt):
+                sample = copy.deepcopy(prompt_sample)
+                sample.index = sample_index
+                sample.seed = int(args.rollout_seed) + j
+                sample_index += 1
+                sample.metadata = dataset_config.inject_metadata(sample.metadata)
+                eval_groups.append([sample])
+
+        if not eval_groups:
+            results[dataset_config.name] = {"rewards": [], "samples": []}
+            continue
+
+        if args.offload_rollout:
+            runtime.onload_engines()
+        encoded_pairs = await asyncio.gather(
+            *[_encode_group_via_sglang(args, group, encode_params, evaluation=True) for group in eval_groups]
+        )
+        round_groups = [pair[0] for pair in encoded_pairs]
+        round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
+
+        if args.offload_rollout:
+            runtime.offload_engines()
+
+        try:
+            await asyncio.to_thread(
+                _dispatch_trainer_denoise,
+                args,
+                round_controls,
+                evaluation=True,
+                decode_media=True,
+                audio_log_budget=len(round_controls),
+                offload_after=True,
+                train_pipeline_config_cls=state.train_pipeline_config_cls,
+            )
+        finally:
+            # Eval samples are never sent to train(); always release any 0-step encode output-store refs.
+            if args.use_output_store and state.output_store is not None:
+                eval_store_refs = list(store_refs_of(round_groups).values())
+                if eval_store_refs:
+                    await asyncio.to_thread(state.output_store.delete_many, eval_store_refs)
+            for group in round_groups:
+                for sample in group:
+                    sample.denoising_env = None
+                    sample.rollout_store_ref = None
+
+        await _score_groups(args, state, round_groups, evaluation=True)
+        samples = sorted((group[0] for group in round_groups), key=lambda s: s.index)
+        reward_key = args.eval_reward_key
+        results[dataset_config.name] = {
+            "rewards": [s.reward if not reward_key else s.reward[reward_key] for s in samples],
+            "samples": samples,
+        }
+
+    state.reset()
+    return RolloutFnEvalOutput(data=results)
+
+
 def generate_rollout(
     args: Namespace,
     rollout_id: int,
     data_source: Any,
     evaluation: bool = False,
-) -> RolloutFnTrainOutput:
+) -> RolloutFnTrainOutput | RolloutFnEvalOutput:
     assert args.rollout_global_dataset
     if evaluation:
-        raise ValueError(
-            "Online evaluation with --rollout-denoise-backend trainer is not yet supported "
-            "(requires trainer-side VAE decoding)"
-        )
+        return run(eval_rollout_async(args, rollout_id))
     return run(generate_rollout_async(args, rollout_id, data_source.get_samples))

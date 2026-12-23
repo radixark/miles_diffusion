@@ -44,7 +44,8 @@ class TrainerRolloutTask:
     stop_step_index: int | None = None
     evaluation: bool = False
     decode_media: bool = False
-    # Optional target media metadata for trainer-side VAE decoding.
+    decode_audio: bool = False
+    # Optional target media metadata for trainer-side VAE decode.
     height: int | None = None
     width: int | None = None
     num_frames: int | None = None
@@ -659,8 +660,8 @@ def run_trainer_rollout_denoise(
     compute_noise_pred_fn: Callable[[torch.nn.Module, PreparedBatch], dict[str, torch.Tensor]],
     device: torch.device,
     distributed: bool = True,
-    decode_fn: Callable[[TrainerRolloutTask, dict[str, torch.Tensor]], tuple[Any, Any, int | None]] | None = None,
-) -> list[TrainerRolloutResult]:
+    return_final_latents: bool = False,
+) -> list[TrainerRolloutResult] | tuple[list[TrainerRolloutResult], dict[int, dict[str, torch.Tensor]]]:
     """Denoise ``local_tasks`` on the FSDP actor model in strict cross-rank lockstep.
 
     Every FSDP rank executes the exact same sequence of component forward passes; ranks with
@@ -750,21 +751,14 @@ def run_trainer_rollout_denoise(
         for comp_name in touched_components:
             reshard_model(models[comp_name])
 
-    # Collect results and run optional trainer-side VAE decode after DiT is resharded.
+    # Collect results; optionally return final latents for post-sleep batched VAE decode on the actor.
     results: list[TrainerRolloutResult] = []
+    final_latents_by_sample: dict[int, dict[str, torch.Tensor]] = {}
     for state in group_states:
         for result, final_latents in state.build_results():
-            task = next(t for t in state.tasks if t.sample_index == result.sample_index)
-            if task.decode_media:
-                if decode_fn is None:
-                    raise NotImplementedError(
-                        "Trainer-side rollout requested media decode, but no decoder is configured for this family"
-                    )
-                t0 = time.perf_counter()
-                visual, audio, sample_rate = decode_fn(task, final_latents)
-                result.decode_time_s = time.perf_counter() - t0
-                result.generated_output = visual
-                result.generated_audio = audio
-                result.audio_sample_rate = sample_rate
+            if return_final_latents:
+                final_latents_by_sample[result.sample_index] = final_latents
             results.append(result)
+    if return_final_latents:
+        return results, final_latents_by_sample
     return results
