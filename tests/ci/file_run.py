@@ -154,6 +154,28 @@ def _read_snapshot_labels() -> dict[str, str]:
     return labels
 
 
+def _require_run_suite_test_file_support() -> None:
+    path = Path("tests/ci/run_suite.py")
+    if path.is_symlink():
+        raise FileRunError(f"CI test runner must not be a symlink: {path}")
+    try:
+        tree = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, SyntaxError, RecursionError, OverflowError) as error:
+        raise FileRunError(f"cannot read CI test runner {path}: {error}") from error
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and any(isinstance(arg, ast.Constant) and arg.value == "--test-file" for arg in node.args)
+        ):
+            return
+    raise FileRunError(
+        f"{path} in this PR does not support --test-file; "
+        "merge the default branch into the PR, then rerun."
+    )
+
+
 def collect_snapshot_tests(source_root: str | Path):
     """Parse a source snapshot as data, without importing its Python modules."""
     try:
@@ -166,6 +188,7 @@ def collect_snapshot_tests(source_root: str | Path):
     previous_directory = Path.cwd()
     try:
         os.chdir(root)
+        _require_run_suite_test_file_support()
         files = _discover_regular_ci_files()
         try:
             return collect_tests(files, sanity_check=False, known_labels=_read_snapshot_labels())

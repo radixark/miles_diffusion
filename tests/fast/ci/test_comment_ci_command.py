@@ -419,7 +419,7 @@ def test_announce_and_report_file_run_lifecycle(monkeypatch):
     fixed_now = datetime.datetime(2026, 12, 23, 10, 2, 5, tzinfo=datetime.timezone.utc)
     monkeypatch.setattr(cmd, "_utc_now", lambda: fixed_now)
 
-    api = FakeAPI(pull=_pull(head_repo_id=FORK_REPO_ID, head_owner="ext"), started_at="2026-12-23T10:00:00Z")
+    api = FakeAPI(pull=_pull(), started_at="2026-12-23T10:00:00Z")
     status = cmd.FileRunStatus(
         pull_number=501,
         test_file="tests/fast/ci/test_ci_register.py",
@@ -435,11 +435,18 @@ def test_announce_and_report_file_run_lifecycle(monkeypatch):
         overrides={"ci_image_tag": "pr-501", "ci_sglang_repo": "sgl-project/sglang", "ci_sglang_pr": "#42"},
     )
     assert announced["comment_id"] == 8888
-    assert announced["same_repo"] is False
+    assert announced["same_repo"] is True
     assert "⏳ `tests/fast/ci/test_ci_register.py` is **running**" in api.created_comments[0][1]
     assert "Overrides: `ci_image_tag=pr-501`, `ci_sglang_repo=sgl-project/sglang`, `ci_sglang_pr=#42`" in (
         api.created_comments[0][1]
     )
+
+    # Fork PR without overrides announces with same_repo=False; fork PR with overrides is rejected.
+    api_fork = FakeAPI(pull=_pull(head_repo_id=FORK_REPO_ID, head_owner="ext"), started_at="2026-12-23T10:00:00Z")
+    announced_fork = cmd.announce_file_run(api_fork, status, head_sha=SHA)
+    assert announced_fork["same_repo"] is False
+    with pytest.raises(cmd.CommentCommandError, match="Fork PRs cannot use CI dependency or image overrides"):
+        cmd.announce_file_run(api_fork, status, head_sha=SHA, overrides={"ci_sglang_pr": "#42"})
 
     reported = cmd.report_file_run(api, status, 8888)
     assert reported["decision"] == "FILE_RUN_PASSED"
@@ -486,6 +493,9 @@ def test_file_run_rejects_unregistered_disabled_symlinked_and_unbounded_timeout(
     (tmp_path / "tests/ci").mkdir(parents=True)
     (tmp_path / "tests/fast").mkdir(parents=True)
     (tmp_path / "tests/ci/labels.py").write_text('KNOWN_LABELS: dict[str, str] = {"basic": "b"}\n')
+    (tmp_path / "tests/ci/run_suite.py").write_text(
+        'import argparse\np = argparse.ArgumentParser()\np.add_argument("--test-file")\n'
+    )
     (tmp_path / "tests/fast/test_unreg.py").write_text("def test_x(): pass\n")
     (tmp_path / "tests/fast/test_disabled.py").write_text(
         "from tests.ci.ci_register import register_cpu_ci\n"
@@ -634,3 +644,133 @@ def test_workflow_contracts_pin_all_actions_and_gate_docker_login():
     resolve_steps = run_file["jobs"]["resolve-file-run"]["steps"]
     docker_login = next(step for step in resolve_steps if step.get("uses", "").startswith("docker/login-action@"))
     assert "same_repo == 'true'" in docker_login["if"]
+    assert "secrets." not in docker_login["if"]
+
+    # GitHub Actions forbids referencing secrets.* inside any job or step `if:` expression.
+    for path in WORKFLOWS.glob("*.y*ml"):
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        for job_name, job in (workflow.get("jobs") or {}).items():
+            job_if = str(job.get("if", ""))
+            assert "secrets." not in job_if, (path.name, job_name, job_if)
+            for step in job.get("steps", []):
+                step_if = str(step.get("if", ""))
+                assert "secrets." not in step_if, (path.name, job_name, step.get("name"), step_if)
+
+
+def test_rerun_test_rejects_fork_pr_body_dependency_overrides():
+    policy = cmd.load_policy(POLICY_PATH)
+    fork_pull = _pull(
+        head_repo_id=FORK_REPO_ID,
+        head_owner="ext",
+        head_sha=SHA,
+        body="ci-sglang-pr: #99999\n",
+    )
+    api = FakeAPI(
+        pull=fork_pull,
+        reviews=[_review(1, "APPROVED", commit_id=SHA)],
+        permissions={"maint": ("write", 42)},
+    )
+    with pytest.raises(cmd.CommentCommandError, match="fork PRs cannot override"):
+        cmd.process_event(_event("/rerun-test tests/fast/ci/test_ci_register.py"), policy, api)
+    assert api.dispatches == []
+
+
+def test_rerun_failed_ci_ignores_same_sha_runs_on_other_branches_or_forks():
+    policy = cmd.load_policy(POLICY_PATH)
+    api = FakeAPI(
+        runs_by_workflow={
+            "pr-test.yml": [
+                _run(31, 1, ".github/workflows/pr-test.yml", head_ref="other-branch", pull_numbers=[999]),
+                _run(32, 2, ".github/workflows/pr-test.yml", head_repo_id=FORK_REPO_ID, pull_numbers=[]),
+                _run(33, 3, ".github/workflows/pr-test.yml", conclusion="failure"),
+            ]
+        }
+    )
+    result = cmd.process_event(_event("/rerun-failed-ci"), policy, api)
+    assert result["workflow_run_ids"] == [33]
+    assert api.reran_run_ids == [33]
+
+
+def test_fork_branch_reuse_with_older_closed_pr_at_different_sha_is_allowed():
+    policy = cmd.load_policy(POLICY_PATH)
+    closed_older = _pull(pull_number=400, state="closed", head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=OTHER_SHA)
+    open_current = _pull(pull_number=501, state="open", head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=SHA)
+    api = FakeAPI(
+        pull=open_current,
+        head_pulls=[closed_older, open_current],
+        reviews=[_review(1, "APPROVED", commit_id=SHA)],
+        runs_by_workflow={
+            "pr-test.yml": [
+                _run(55, 1, ".github/workflows/pr-test.yml", head_repo_id=FORK_REPO_ID, pull_numbers=[])
+            ]
+        },
+    )
+    assert cmd.process_event(_event("/rerun-failed-ci"), policy, api)["workflow_run_ids"] == [55]
+    assert cmd.process_event(_event("/rerun-test tests/fast/ci/test_ci_register.py"), policy, api)["decision"] == (
+        "ALLOW_FILE_RUN_DISPATCHED"
+    )
+
+
+def test_file_run_rejects_legacy_run_suite_without_test_file_flag(tmp_path: Path):
+    (tmp_path / "tests/ci").mkdir(parents=True)
+    (tmp_path / "tests/fast").mkdir(parents=True)
+    (tmp_path / "tests/ci/labels.py").write_text('KNOWN_LABELS: dict[str, str] = {"basic": "b"}\n')
+    (tmp_path / "tests/ci/run_suite.py").write_text(
+        'import argparse\np = argparse.ArgumentParser()\np.add_argument("--suite")\n'
+    )
+    (tmp_path / "tests/fast/test_ok.py").write_text(
+        "from tests.ci.ci_register import register_cpu_ci\n" 'register_cpu_ci(est_time=1, suite="stage-a-cpu")\n'
+    )
+    with pytest.raises(file_run.FileRunError, match="does not support --test-file"):
+        file_run.resolve_file_run("tests/fast/test_ok.py", "latest", tmp_path)
+
+
+def test_cancel_closed_file_ci_rescans_when_active_list_shifts_across_pages():
+    target_run = {
+        "id": 9999,
+        "path": ".github/workflows/run-ci-file.yml",
+        "event": "workflow_dispatch",
+        "status": "queued",
+        "display_title": "/rerun-test tests/fast/ci/test_ci_register.py (PR #501)",
+    }
+    other_runs = [
+        {
+            "id": i,
+            "path": ".github/workflows/run-ci-file.yml",
+            "event": "workflow_dispatch",
+            "status": "queued",
+            "display_title": f"/rerun-test tests/fast/ci/test_ci_register.py (PR #{600 + i})",
+        }
+        for i in range(1, 101)
+    ]
+    queued_calls = {"n": 0}
+    cancelled_ids: list[int] = []
+
+    def fake_request(path: str, *, method: str = "GET"):
+        if method == "POST":
+            run_id = int(path.split("/")[-2])
+            cancelled_ids.append(run_id)
+            return None
+        if "status=queued" not in path:
+            return {"total_count": 0, "workflow_runs": []}
+        queued_calls["n"] += 1
+        # Call 1 (page 1): 100 other runs, total=101 (target is at index 100).
+        if queued_calls["n"] == 1:
+            return {"total_count": 101, "workflow_runs": other_runs}
+        # Call 2 (page 2): run #1 finished in the meantime, shifting target into page 1; total drops to 100.
+        if queued_calls["n"] == 2:
+            return {"total_count": 100, "workflow_runs": []}
+        # Call 3 (rescan page 1): target is now visible on page 1!
+        if queued_calls["n"] == 3:
+            return {"total_count": 100, "workflow_runs": other_runs[1:] + [target_run]}
+        # Subsequent verification calls: target already cancelled.
+        return {"total_count": 99, "workflow_runs": other_runs[1:]}
+
+    event = {
+        "action": "closed",
+        "number": 501,
+        "repository": {"full_name": cmd.REPOSITORY},
+        "pull_request": {"merged": True},
+    }
+    assert cancel_mod.cancel_closed_file_runs(event, request=fake_request) == [9999]
+    assert cancelled_ids == [9999]

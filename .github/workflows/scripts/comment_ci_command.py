@@ -579,11 +579,16 @@ def _latest_failed_run(
             raise CommentCommandError("GitHub API returned a workflow run from an unexpected path")
         if run.get("event") != "pull_request" or run.get("head_sha") != head_sha:
             raise CommentCommandError("GitHub API returned a workflow run from an unexpected event or SHA")
-        if run.get("head_branch") != head_ref:
-            raise CommentCommandError("GitHub API returned a workflow run from an unexpected head ref")
         run_head_repository = run.get("head_repository")
-        if not isinstance(run_head_repository, dict) or run_head_repository.get("id") != head_repository_id:
-            raise CommentCommandError("GitHub API returned a workflow run from an unexpected repository")
+        if run_head_repository is None:
+            continue
+        if not isinstance(run_head_repository, dict):
+            raise CommentCommandError("GitHub API returned an invalid workflow-run head repository")
+        run_head_repository_id = run_head_repository.get("id")
+        if type(run_head_repository_id) is not int or run_head_repository_id <= 0:
+            raise CommentCommandError("GitHub API returned an invalid workflow-run repository ID")
+        if run_head_repository_id != head_repository_id or run.get("head_branch") != head_ref:
+            continue
         pull_requests = run.get("pull_requests")
         if not isinstance(pull_requests, list):
             raise CommentCommandError("GitHub API returned invalid workflow-run pull requests")
@@ -612,28 +617,40 @@ def _require_unique_head_pull(
     head_ref,
 ):
     pulls = api.list_pulls_for_head(head_owner_login, head_ref)
-    if len(pulls) != 1:
+    matching = []
+    for pull in pulls:
+        if not isinstance(pull, dict):
+            raise CommentCommandError("GitHub API returned an invalid head pull request")
+        base = pull.get("base")
+        base_repository = base.get("repo") if isinstance(base, dict) else None
+        if (
+            not isinstance(base_repository, dict)
+            or base_repository.get("id") != REPOSITORY_ID
+            or base_repository.get("full_name") != REPOSITORY
+        ):
+            raise CommentCommandError("fork head pull-request base repository does not match")
+        head = pull.get("head")
+        head_repository = head.get("repo") if isinstance(head, dict) else None
+        if not isinstance(head, dict) or not isinstance(head_repository, dict):
+            continue
+        if (
+            head_repository.get("id") == head_repository_id
+            and head.get("ref") == head_ref
+            and head.get("sha") == head_sha
+        ):
+            matching.append(pull)
+
+    if len(matching) != 1:
         raise CommentCommandError("fork head does not identify exactly one pull request")
-    pull = pulls[0]
-    if not isinstance(pull, dict) or pull.get("number") != pull_number or pull.get("state") != "open":
-        raise CommentCommandError("fork head identifies an unexpected pull request")
-    base = pull.get("base")
-    base_repository = base.get("repo") if isinstance(base, dict) else None
-    head = pull.get("head")
-    head_repository = head.get("repo") if isinstance(head, dict) else None
-    head_repository_owner = head_repository.get("owner") if isinstance(head_repository, dict) else None
+    pull = matching[0]
+    head_repository_owner = pull["head"]["repo"].get("owner")
     if (
-        not isinstance(base_repository, dict)
-        or base_repository.get("id") != REPOSITORY_ID
-        or base_repository.get("full_name") != REPOSITORY
-        or not isinstance(head_repository, dict)
-        or head_repository.get("id") != head_repository_id
+        pull.get("number") != pull_number
+        or pull.get("state") != "open"
         or not isinstance(head_repository_owner, dict)
         or head_repository_owner.get("login") != head_owner_login
-        or head.get("ref") != head_ref
-        or head.get("sha") != head_sha
     ):
-        raise CommentCommandError("fork head pull-request identity does not match the live pull request")
+        raise CommentCommandError("fork head identifies an unexpected pull request")
 
 
 def _handle_rerun_failed_ci(context, request):
@@ -766,12 +783,17 @@ def _handle_run_test_file(context, request):
             context.head_sha,
             context.allowed_permissions,
         )
+    pins = _pr_body_pins(context.body)
+    if is_fork and pins:
+        raise CommentCommandError(
+            "fork PRs cannot override CI dependencies or image tags via PR body pins during /rerun-test"
+        )
     inputs = {
         "pull_number": str(context.pull_number),
         "head_sha": context.head_sha,
         "test_file": request.test_file,
     }
-    inputs.update(_pr_body_pins(context.body))
+    inputs.update(pins)
     workflow_run_url = context.api.create_workflow_dispatch(
         RUN_FILE_WORKFLOW,
         RUN_FILE_WORKFLOW_REF,
@@ -1011,6 +1033,9 @@ def announce_file_run(api, status, *, head_sha, overrides=None):
         reject("The PR is closed.")
     if head_sha != live_sha:
         reject("The requested commit is no longer the PR head. Request a new file run for the latest commit.")
+    same_repo = head_repository_id == REPOSITORY_ID
+    if not same_repo and override_items:
+        reject("Fork PRs cannot use CI dependency or image overrides in /rerun-test.")
 
     lines = [
         f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})",
@@ -1024,7 +1049,7 @@ def announce_file_run(api, status, *, head_sha, overrides=None):
     return {
         "comment_id": comment_id,
         "decision": "FILE_RUN_ANNOUNCED",
-        "same_repo": head_repository_id == REPOSITORY_ID,
+        "same_repo": same_repo,
         "pull_number": status.pull_number,
         "run_id": status.run_id,
         "test_file": status.test_file,

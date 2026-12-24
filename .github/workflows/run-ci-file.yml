@@ -145,8 +145,21 @@ jobs:
           path: pr-source
           persist-credentials: false
 
+      - name: Check Docker Hub credentials availability
+        id: dockerhub-creds
+        if: needs.announce-file-run.outputs.same_repo == 'true' && inputs.ci_image_tag == ''
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Login to Docker Hub
-        if: needs.announce-file-run.outputs.same_repo == 'true' && inputs.ci_image_tag == '' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != ''
+        if: needs.announce-file-run.outputs.same_repo == 'true' && inputs.ci_image_tag == '' && steps.dockerhub-creds.outputs.available == 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
