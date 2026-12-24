@@ -198,7 +198,8 @@ def run_a_suite(args):
     ]
     fast_files = [
         f
-        for f in glob.glob("tests/fast/**/*.py", recursive=True)
+        for pat in ("tests/fast/**/*.py", "tests/ci/**/*.py")
+        for f in glob.glob(pat, recursive=True)
         if "/test_" in f
         and not f.endswith("/conftest.py")
         and not f.endswith("/__init__.py")
@@ -217,6 +218,11 @@ def run_a_suite(args):
         match_all_labels=args.match_all_labels,
     )
 
+    if args.test_file:
+        ci_tests = [t for t in ci_tests if t.filename == args.test_file]
+        if len(ci_tests) != 1:
+            raise SystemExit(f"Selected test is not enabled in this suite: {args.test_file}")
+
     if auto_partition_size:
         ci_tests = auto_partition(ci_tests, auto_partition_id, auto_partition_size)
 
@@ -233,7 +239,11 @@ def run_a_suite(args):
     if hw == HWBackend.CPU:
         cmd = ["pytest"] + [t.filename for t in ci_tests] + ["-x", "-v"]
         print(f"Running: {' '.join(cmd)}", flush=True)
-        return subprocess.call(cmd)
+        try:
+            return subprocess.call(cmd, timeout=args.timeout_per_file if args.test_file else None)
+        except subprocess.TimeoutExpired:
+            print(f"Timed out after {args.timeout_per_file}s running {args.test_file}", flush=True)
+            return 124
 
     # Add extra timeout when retry is enabled
     timeout = args.timeout_per_file
@@ -339,6 +349,12 @@ def main():
             "workflow when the PR carries `run-ci-image` or `run-ci-all`, "
             "and equivalently on `workflow_dispatch`."
         ),
+    )
+    parser.add_argument(
+        "--test-file",
+        type=str,
+        default=None,
+        help="Run only this single registered test file in the selected suite.",
     )
     args = parser.parse_args()
 
