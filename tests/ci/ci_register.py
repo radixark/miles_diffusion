@@ -1,4 +1,5 @@
 import ast
+import math
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -9,6 +10,7 @@ __all__ = [
     "HWBackend",
     "CIRegistry",
     "collect_tests",
+    "file_timeout",
     "register_cpu_ci",
     "register_cuda_ci",
     "ut_parse_one_file",
@@ -43,6 +45,11 @@ class CIRegistry:
     labels: list[str] = field(default_factory=list)
     nightly: bool = False
     disabled: str | None = None  # None = enabled, string = disabled reason
+
+
+def file_timeout(est_time: float, timeout_per_file: float = 1800) -> int:
+    """Time limit of one test file: 1.25 x est_time, at least `timeout_per_file`."""
+    return max(int(timeout_per_file), int(est_time * 1.25))
 
 
 def register_cpu_ci(
@@ -132,8 +139,9 @@ def _is_main_guard(stmt: ast.stmt) -> bool:
 
 
 class RegistryVisitor(ast.NodeVisitor):
-    def __init__(self, filename: str):
+    def __init__(self, filename: str, *, known_labels: dict[str, str] | None = None):
         self.filename = filename
+        self.known_labels = KNOWN_LABELS if known_labels is None else known_labels
         self.registries: list[CIRegistry] = []
 
     def _parse_call_args(self, func_call: ast.Call, func_name: str) -> CIRegistry:
@@ -179,8 +187,13 @@ class RegistryVisitor(ast.NodeVisitor):
         if "suite" not in parsed:
             raise ValueError(f"{self.filename}: suite is required in {func_name}()")
 
-        if not isinstance(parsed["est_time"], (int, float)):
-            raise ValueError(f"{self.filename}: est_time must be a number in {func_name}()")
+        if (
+            isinstance(parsed["est_time"], bool)
+            or not isinstance(parsed["est_time"], (int, float))
+            or not math.isfinite(parsed["est_time"])
+            or parsed["est_time"] <= 0
+        ):
+            raise ValueError(f"{self.filename}: est_time must be a positive finite number in {func_name}()")
         if not isinstance(parsed["suite"], str):
             raise ValueError(f"{self.filename}: suite must be a string in {func_name}()")
 
@@ -198,9 +211,9 @@ class RegistryVisitor(ast.NodeVisitor):
         if disabled is not None and not isinstance(disabled, str):
             raise ValueError(f"{self.filename}: disabled must be a string or None in {func_name}()")
 
-        unknown = [label for label in labels if label not in KNOWN_LABELS]
+        unknown = [label for label in labels if label not in self.known_labels]
         if unknown:
-            valid_list = ", ".join(sorted(KNOWN_LABELS))
+            valid_list = ", ".join(sorted(self.known_labels))
             raise ValueError(
                 f"{self.filename}: unknown labels {unknown} in {func_name}(); "
                 f"valid labels: [{valid_list}]. "
@@ -242,19 +255,24 @@ class RegistryVisitor(ast.NodeVisitor):
             )
 
 
-def ut_parse_one_file(filename: str) -> list[CIRegistry]:
+def ut_parse_one_file(filename: str, *, known_labels: dict[str, str] | None = None) -> list[CIRegistry]:
     with open(filename) as f:
         file_content = f.read()
     tree = ast.parse(file_content, filename=filename)
-    visitor = RegistryVisitor(filename=filename)
+    visitor = RegistryVisitor(filename=filename, known_labels=known_labels)
     visitor.visit(tree)
     return visitor.registries
 
 
-def collect_tests(files: list[str], sanity_check: bool = True) -> list[CIRegistry]:
+def collect_tests(
+    files: list[str],
+    sanity_check: bool = True,
+    *,
+    known_labels: dict[str, str] | None = None,
+) -> list[CIRegistry]:
     ci_tests: list[CIRegistry] = []
     for file in files:
-        registries = ut_parse_one_file(file)
+        registries = ut_parse_one_file(file, known_labels=known_labels)
         if len(registries) == 0:
             msg = f"No CI registry found in {file}"
             if sanity_check:
