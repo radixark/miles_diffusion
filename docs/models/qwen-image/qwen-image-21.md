@@ -63,9 +63,9 @@ DiffusionART recipe: `scripts/run_diffusion_art_qwenimage21_pickscore_5gpu.py` �
 train GPUs colocated with four engines plus one PickScore GPU, 512×512, 16×16 group,
 ODE rollout with all 10 steps trained, lr 3e-4, 100 rollouts.
 
-**Status:** [○ NV — Not verified](../../user-guide/recipe-verification.md#nv) — 60 of its
-100 rollouts have run on one 8×H200 node. PickScore on the 2,048 test prompts: 0.837
-before training, 0.880 after 20 rollouts, 0.882 after 40.
+**Status:** [🛡️ FG — Fully gated](../../user-guide/recipe-verification.md#fg) — 100 rollouts on
+five H200s; `tests/e2e/short/test_qwenimage21_pickscore_art_5xGPU.py` runs this script for two
+rollouts. PickScore on the 2,048 test prompts rises from 0.837 to 0.885.
 
 ```bash
 # scores the test prompts before training and every 20 rollouts
@@ -98,6 +98,16 @@ Smoothed `rollout/reward/raw_mean` moves from about 0.82 to about 0.87.
 `train/log_prob_mean_abs_diff` stays near 2e-5 on the same run:
 
 ![Qwen-Image 2.1 log-prob mean abs diff](../../assets/images/qwen-image/log_prob_mean_abs_diff.png)
+
+The DiffusionART recipe over its 100 rollouts (512², 16×16, lr 3e-4, `--eval-interval 20`) on
+five H200s:
+
+![Qwen-Image 2.1 DiffusionART PickScore reward mean](../../assets/images/qwen-image/art_reward_mean.png)
+
+Held-out `eval/pickscore_test` (2,048 test prompts, 20 steps) is 0.837 before training and
+0.880 / 0.882 / 0.882 / 0.886 / 0.885 after 20 / 40 / 60 / 80 / 100 rollouts.
+`rollout/reward/raw_mean` averages 0.861 over the first 20 rollouts and 0.892 over the last 20.
+On the second optimizer step of a rollout `train/art_masked_frac` stays between 0.45 and 0.93.
 
 ## 7. Pairs well with
 
