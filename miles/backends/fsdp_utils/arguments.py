@@ -30,6 +30,7 @@ class FSDPArgs:
     # diffusion comparisons.
     adam_beta2: float = 0.999
     adam_eps: float = 1e-8
+    optimizer_offload: str = "none"  # "none" or "between-steps" (OffloadedAdamW)
 
     # A diffusers set_attention_backend value; None keeps the default. On the diffusers backend _flash_3 and _flash_4
     # are md's own names (see models/diffusers/installed_flash_attn.py). A rotating ring stage accepts the RING_KERNELS subset.
@@ -164,6 +165,13 @@ def validate_attention_output_cache_args(args, train_pipeline_config_cls) -> Non
         )
     if args.sequence_parallel_size > 1:
         raise ValueError(f"{flag} has not run under sequence parallelism: drop it or --sequence-parallel-size")
+
+
+def validate_optimizer_offload_args(args) -> None:
+    if args.optimizer_offload not in ("none", "between-steps"):
+        raise ValueError(f"--optimizer-offload must be none or between-steps, got {args.optimizer_offload!r}")
+    if args.optimizer_offload != "none" and args.fsdp_cpu_offload:
+        raise ValueError("--fsdp-cpu-offload already keeps the optimizer state on the host: drop --optimizer-offload")
 
 
 def validate_sp_config(world_size, sequence_parallel_size, ulysses_degree=0):
