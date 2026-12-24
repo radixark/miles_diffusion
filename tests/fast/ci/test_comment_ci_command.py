@@ -693,16 +693,16 @@ def test_rerun_failed_ci_ignores_same_sha_runs_on_other_branches_or_forks():
 
 def test_fork_branch_reuse_with_older_closed_pr_at_different_sha_is_allowed():
     policy = cmd.load_policy(POLICY_PATH)
-    closed_older = _pull(pull_number=400, state="closed", head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=OTHER_SHA)
+    closed_older = _pull(
+        pull_number=400, state="closed", head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=OTHER_SHA
+    )
     open_current = _pull(pull_number=501, state="open", head_repo_id=FORK_REPO_ID, head_owner="ext", head_sha=SHA)
     api = FakeAPI(
         pull=open_current,
         head_pulls=[closed_older, open_current],
         reviews=[_review(1, "APPROVED", commit_id=SHA)],
         runs_by_workflow={
-            "pr-test.yml": [
-                _run(55, 1, ".github/workflows/pr-test.yml", head_repo_id=FORK_REPO_ID, pull_numbers=[])
-            ]
+            "pr-test.yml": [_run(55, 1, ".github/workflows/pr-test.yml", head_repo_id=FORK_REPO_ID, pull_numbers=[])]
         },
     )
     assert cmd.process_event(_event("/rerun-failed-ci"), policy, api)["workflow_run_ids"] == [55]

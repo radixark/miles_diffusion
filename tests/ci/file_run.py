@@ -171,8 +171,7 @@ def _require_run_suite_test_file_support() -> None:
         ):
             return
     raise FileRunError(
-        f"{path} in this PR does not support --test-file; "
-        "merge the default branch into the PR, then rerun."
+        f"{path} in this PR does not support --test-file; merge the default branch into the PR, then rerun."
     )
 
 
