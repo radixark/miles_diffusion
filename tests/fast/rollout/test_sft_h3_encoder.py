@@ -130,3 +130,83 @@ def test_t2va_pair_carries_the_soundtrack_in_every_packed_audio_slot(monkeypatch
     assert pair["latent"]["audio"].shape[0] == layout["audio_pos"].shape[0] == 18
     assert layout["text_pos"].shape[0] == 3
     assert pair["cond_kwargs"]["h3_target_has_soundtrack"] is True
+
+
+# ---------------------------------------------------------------------------
+# sglang encoder pools: requests out, replies in
+# ---------------------------------------------------------------------------
+
+
+def _probed_clip(audio_sample_rate):
+    return {
+        "num_frames": 107,
+        "fps": 24.0,
+        "frame_times_seconds": tuple(0.5 + index / 24 for index in range(107)),
+        "audio_sample_rate": audio_sample_rate,
+    }
+
+
+def _sample():
+    from miles.utils.types import Sample
+
+    return Sample(prompt="a dog barks", target={"visual": "/data/clip.mp4"})
+
+
+def test_t2va_pool_requests_ask_for_audio_only_when_the_clip_has_a_soundtrack():
+    """The target pool decodes whatever "audio" names: asking it of a silent file fails the sample, and not asking
+    it of a sounding one would train zero rows as its soundtrack."""
+    args = _args()
+    silent = t2va.sglang_encoder_requests(_sample(), _probed_clip(None), args)
+    assert silent["text"] == {"prompt": "a dog barks"}
+    assert silent["target"]["extra"]["minimax_h3_sft_target_clip"] == {
+        "path": "/data/clip.mp4",
+        "num_frames": 107,
+        "width": 1344,
+        "height": 768,
+    }
+    sounding = t2va.sglang_encoder_requests(_sample(), _probed_clip(48000), args)
+    assert sounding["target"]["extra"]["minimax_h3_sft_target_clip"]["audio"] == {
+        "max_duration_seconds": 107 / 24,
+        "start_time_seconds": 0.5,
+        "source_sample_rate": 48000,
+    }
+
+
+def _pool_replies(text_len: int, audio_payload: dict | None) -> dict:
+    import torch
+
+    target = {
+        "target_visual_rows": torch.zeros(32 * 24 * 42, 96),
+        "target_latent_t": 32,
+        "target_latent_h": 48,
+        "target_latent_w": 84,
+    }
+    if audio_payload is not None:
+        target["target_audio_payload"] = audio_payload
+    text = {"positive": {"hidden_states": torch.zeros(text_len, 5120), "text_len": text_len}}
+    return {"text": {"extra.minimax_h3_text_embeddings": text}, "target": {"extra.minimax_h3_sft_target": target}}
+
+
+def test_t2va_pool_replies_become_the_outputs_the_pair_is_assembled_from():
+    """The engine's states come without a batch axis and its audio rows untrimmed; a pair packed from them as they
+    arrive would take 5120 for the text length and one audio token too many."""
+    import torch
+
+    audio_payload = {"rows": torch.ones(2 * 179, 32), "ref_audio_t": 179, "duration_seconds": 107 / 24}
+    encoder_outputs = t2va.encoder_outputs_from_sglang(_sample(), _probed_clip(48000), _pool_replies(7, audio_payload))
+    assert encoder_outputs.keys() == t2va.EncoderOutputs.__required_keys__
+    assert encoder_outputs["text_hidden_states"].shape == (1, 7, 5120)
+    assert encoder_outputs["target_audio_rows"].shape == (2 * 178, 32)
+    pair = t2va.assemble_train_pair(_sample(), encoder_outputs)
+    assert pair["cond_kwargs"]["h3_packed_layout"]["text_pos"].shape[0] == 7
+    assert pair["cond_kwargs"]["h3_packed_layout"]["audio_pos"].shape[0] == 2 * 178
+    assert pair["cond_kwargs"]["h3_target_has_soundtrack"] is True
+
+    silent = t2va.encoder_outputs_from_sglang(_sample(), _probed_clip(None), _pool_replies(7, None))
+    assert silent["target_has_soundtrack"] is False
+    assert not silent["target_audio_rows"].any() and silent["target_audio_rows"].shape == (2 * 178, 32)
+
+
+def test_t2va_pool_reply_without_the_soundtrack_it_was_asked_for_is_an_error():
+    with pytest.raises(KeyError, match="target_audio_payload"):
+        t2va.encoder_outputs_from_sglang(_sample(), _probed_clip(48000), _pool_replies(7, None))

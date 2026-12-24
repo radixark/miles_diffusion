@@ -249,54 +249,77 @@ def target_duration_seconds(media_clip: dict) -> float:
     return media_clip["video"].shape[1] / H3_FPS
 
 
-def encode_target_audio(encoder: dict, sample: Sample, media_clip: dict) -> torch.Tensor:
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding import (
-        minimax_h3_encode_reference_audio_rows,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
-        minimax_h3_audio_latent_t,
-    )
-
+def assert_target_audio_is_the_clips_own(sample: Sample, frame_times_seconds: tuple | None) -> None:
     if "audio" in sample.target:
         raise ValueError("H3 trains the target video's own soundtrack; mux the target audio into the video")
     # The target audio spans num_frames / 24 s from the first frame, so each frame must sit at its constant 24 fps
     # time; an average of 24 fps still lets variable-rate frames drift off the audio.
-    frame_times = media_clip["frame_times_seconds"]
-    if frame_times is None or any(
-        abs(frame_time - frame_times[0] - index / H3_FPS) > 2e-3 for index, frame_time in enumerate(frame_times)
+    if frame_times_seconds is None or any(
+        abs(frame_time - frame_times_seconds[0] - index / H3_FPS) > 2e-3
+        for index, frame_time in enumerate(frame_times_seconds)
     ):
         raise ValueError("H3 target requires constant 24 fps video")
-    path = sample.target["visual"]
-    duration = target_duration_seconds(media_clip)
-    audio_t = minimax_h3_audio_latent_t(duration)
+
+
+def target_audio_request(
+    *, frame_times_seconds: tuple, duration_seconds: float, audio_sample_rate: int | None
+) -> dict | None:
+    """The engine's audio encode arguments for the target's soundtrack; None for a silent target."""
+    if audio_sample_rate is None:
+        return None
+    # The soundtrack shares the frames' file timeline, so it is cropped from the first frame's time.
+    return {
+        "max_duration_seconds": duration_seconds,
+        "start_time_seconds": float(frame_times_seconds[0]),
+        "source_sample_rate": audio_sample_rate,
+    }
+
+
+def target_audio_rows(audio_payload: dict | None, *, duration_seconds: float, path: str) -> torch.Tensor:
+    """The target's audio x0 rows [2 * audio_t, 32] from the engine's audio encode of its soundtrack."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
+        minimax_h3_audio_latent_t,
+    )
+
+    audio_t = minimax_h3_audio_latent_t(duration_seconds)
     # A silent target gets zero latent rows: the trainer noises them like any stream, so the packed sequence stays
     # native, but supervises only the video (see h3_target_has_soundtrack).
-    if media_clip["audio_sample_rate"] is None:
+    if audio_payload is None:
         return torch.zeros(2 * audio_t, 32)
-    # The soundtrack shares the frames' file timeline, so it is cropped from the first frame's time. The "audio"
-    # chain decodes it at the native rate and resamples once onto the VAE's 32 kHz; the video_audio chain would pass
-    # through 44.1 kHz first.
-    payload = minimax_h3_encode_reference_audio_rows(
-        encoder["audio_vae"],
-        path,
-        encoder["audio_vae_arch"],
-        material_chain="audio",
-        max_duration_seconds=duration,
-        start_time_seconds=float(media_clip["frame_times_seconds"][0]),
-        source_sample_rate=media_clip["audio_sample_rate"],
-    )
     # The audio VAE pads to its 800-sample hop, so a soundtrack ending less than one hop before the last frame still
     # fills every latent frame; drop the one trailing padding token. Anything shorter is an error.
-    if float(payload["duration_seconds"]) + AUDIO_DURATION_TOLERANCE_SECONDS < duration:
+    if float(audio_payload["duration_seconds"]) + AUDIO_DURATION_TOLERANCE_SECONDS < duration_seconds:
         raise ValueError(
             f"H3 target audio is shorter than the selected video interval: "
-            f"{payload['duration_seconds']:.6f}s < {duration:.6f}s ({path})"
+            f"{audio_payload['duration_seconds']:.6f}s < {duration_seconds:.6f}s ({path})"
         )
-    actual_t = int(payload["ref_audio_t"])
-    rows = payload["rows"]
+    actual_t = int(audio_payload["ref_audio_t"])
     if actual_t not in {audio_t, audio_t + 1}:
         raise ValueError(f"H3 target audio has {actual_t} latent frames, not {audio_t}")
-    return rows.reshape(2, actual_t, 32)[:, :audio_t].reshape(2 * audio_t, 32).contiguous().cpu()
+    return audio_payload["rows"].reshape(2, actual_t, 32)[:, :audio_t].reshape(2 * audio_t, 32).contiguous().cpu()
+
+
+def encode_target_audio(encoder: dict, sample: Sample, media_clip: dict) -> torch.Tensor:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding import (
+        minimax_h3_encode_reference_audio_rows,
+    )
+
+    assert_target_audio_is_the_clips_own(sample, media_clip["frame_times_seconds"])
+    path = sample.target["visual"]
+    duration = target_duration_seconds(media_clip)
+    audio_request = target_audio_request(
+        frame_times_seconds=media_clip["frame_times_seconds"],
+        duration_seconds=duration,
+        audio_sample_rate=media_clip["audio_sample_rate"],
+    )
+    audio_payload = None
+    if audio_request is not None:
+        # The "audio" chain decodes the soundtrack at the native rate and resamples once onto the VAE's 32 kHz; the
+        # video_audio chain would pass through 44.1 kHz first.
+        audio_payload = minimax_h3_encode_reference_audio_rows(
+            encoder["audio_vae"], path, encoder["audio_vae_arch"], material_chain="audio", **audio_request
+        )
+    return target_audio_rows(audio_payload, duration_seconds=duration, path=path)
 
 
 # ---------------------------------------------------------------------------
