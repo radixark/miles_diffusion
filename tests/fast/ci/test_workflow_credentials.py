@@ -19,7 +19,15 @@ def test_only_gpu_callers_forward_test_secrets() -> None:
             if job.get("uses") not in {"./.github/workflows/pr-test.yml", "./.github/workflows/_run-ci.yml"}:
                 continue
             cpu = job["with"].get("cpu_runner") == "true"
-            expected = {} if cpu else {key: "${{ secrets." + key + " }}" for key in TEST_SECRETS}
+            if cpu:
+                expected = {}
+            elif path.name == "run-ci-file.yml":
+                expected = {
+                    key: "${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets." + key + " || '' }}"
+                    for key in TEST_SECRETS
+                }
+            else:
+                expected = {key: "${{ secrets." + key + " }}" for key in TEST_SECRETS}
             assert job.get("secrets", {}) == expected, (path.name, name)
 
 

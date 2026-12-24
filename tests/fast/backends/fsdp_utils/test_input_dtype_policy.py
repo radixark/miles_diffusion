@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
+from miles.backends.fsdp_utils.configs.wan2_2 import Wan2_2TrainPipelineConfig
 from miles.backends.fsdp_utils.input_dtype_policy import InputDtypes
 from miles.backends.fsdp_utils.loss_hub.types import PreparedBatch, PreparedBatches
 
@@ -104,3 +105,12 @@ def test_unknown_key_rejected():
 def test_unknown_dtype_name_rejected():
     with pytest.raises(ValueError, match="unknown dtype"):
         InputDtypes.resolve({"latents": "fp8"}, torch.bfloat16)
+
+
+def test_wan22_casts_cond_to_fp32_at_forward_boundary():
+    input_dtypes = InputDtypes.resolve(Wan2_2TrainPipelineConfig.input_dtype_policy, torch.bfloat16)
+    assert input_dtypes == InputDtypes(latents=None, timestep=None, cond=torch.float32)
+    prepared = _prepared(pos_cond={"encoder_hidden_states": torch.zeros(1, 512, 4096, dtype=torch.bfloat16)})
+    sent = prepared.model_inputs(input_dtypes)
+    assert sent["pos_cond"]["encoder_hidden_states"].dtype == torch.float32
+    assert prepared.pos_cond["encoder_hidden_states"].dtype == torch.bfloat16
