@@ -2,9 +2,9 @@
 
     TinyMoE in one process, all samples --------------------> outputs, gradients, norms, updated weights
                                                                     ==
-    load_fsdp_models at (sp, ep), each dp rank its sample --> the same, for every SP layout x ep
+    load_fsdp_models at (replicas, sp, ep), each dp rank its sample --> the same, for every SP layout x ep
 
-    one step --> save at (sp, ep) --> load at another --> sleep, wake --> the same next step
+    one step --> save at (replicas, sp, ep) --> load at another --> sleep, wake --> the same next step
 
 fp64, except the rotating ring, whose flash kernel runs in bf16: there only the first step is compared, before its
 update, loosely.
@@ -54,6 +54,9 @@ SP_LAYOUTS = [
     (4, 1, "rotate"),
     (4, 2, "rotate"),
 ]
+# (replicas, SP layout, ep): each EP group and each SP group stays inside one replica
+LAYOUTS = [(1, sp_layout, ep_size) for sp_layout in SP_LAYOUTS for ep_size in (1, 2, 4)]
+LAYOUTS += [(2, sp_layout, 2) for sp_layout in SP_LAYOUTS if sp_layout[0] <= 2]
 
 
 class TinyExperts(StackedExperts):
@@ -135,13 +138,13 @@ class TinyBackend:
             block.attention = functools.partial(usp_attention, ring_algorithm=parallel_state.ring_algorithm, **groups)
 
 
-def make_args(sp_layout, ep_size):
+def make_args(dp_replicate, sp_layout, ep_size):
     sp_size, ulysses_degree, ring_algorithm = sp_layout
     return Namespace(
         sequence_parallel_size=sp_size,
         ulysses_degree=ulysses_degree,
         ring_algorithm=ring_algorithm,
-        dp_replicate_size=1,
+        dp_replicate_size=dp_replicate,
         expert_parallel_size=ep_size,
         update_weight_target_modules=["transformer"],
         hf_checkpoint_components={"transformer": "transformer"},
@@ -159,15 +162,15 @@ def make_args(sp_layout, ep_size):
 
 
 @functools.cache
-def make_parallel_state(sp_layout, ep_size):
+def make_parallel_state(dp_replicate, sp_layout, ep_size):
     """One per layout: its process groups keep their GPU memory until the worker exits."""
-    return create_fsdp_parallel_state(make_args(sp_layout, ep_size))
+    return create_fsdp_parallel_state(make_args(dp_replicate, sp_layout, ep_size))
 
 
-def make_trainer(sp_layout, ep_size, attention_dtype=torch.float64, files=None):
+def make_trainer(dp_replicate, sp_layout, ep_size, attention_dtype=torch.float64, files=None):
     """What ``FSDPTrainRayActor._apply_step`` reads of the actor, and the parallel state."""
-    args = make_args(sp_layout, ep_size)
-    parallel_state = make_parallel_state(sp_layout, ep_size)
+    args = make_args(dp_replicate, sp_layout, ep_size)
+    parallel_state = make_parallel_state(dp_replicate, sp_layout, ep_size)
     pipeline_config = SimpleNamespace(postprocess_model_after_build=lambda model: None)
     models = load_fsdp_models(
         args, TinyBackend(attention_dtype, files), pipeline_config, parallel_state, checkpoint_path="", trainable=True
@@ -207,20 +210,20 @@ def assert_same(actual, expected, tolerance, what):
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance, msg=lambda diff: f"{what}: {diff}")
 
 
-def check_training_matches_one_process(sp_layout, ep_size, files):
+def check_training_matches_one_process(dp_replicate, sp_layout, ep_size, files):
     sp_size, _, ring_algorithm = sp_layout
     rotates = ring_algorithm == "rotate"
     attention_dtype = torch.bfloat16 if rotates else torch.float64
     lengths = (16, 32) if rotates else (10, 7)  # a rotating ring needs shards of one length
     tolerance = 3e-2 if rotates else 1e-9
-    label = f"sp={sp_layout} ep={ep_size}"
+    label = f"replicas={dp_replicate} sp={sp_layout} ep={ep_size}"
 
     whole = TinyBackend(attention_dtype).load_component(
         "", checkpoint_path="", master_dtype=torch.float64, materialize_weights=True
     )
     whole.cuda()
     whole_optimizer = torch.optim.AdamW(whole.parameters(), lr=1e-2)
-    trainer = make_trainer(sp_layout, ep_size, attention_dtype, files)
+    trainer = make_trainer(dp_replicate, sp_layout, ep_size, attention_dtype, files)
     model = trainer.model["transformer"]
     dp_rank, dp_size = trainer.parallel_state.dp_rank, trainer.parallel_state.dp_size
     # A model that is not split gives the same numbers.
@@ -258,8 +261,8 @@ def step_once(trainer, step):
 
 
 def check_checkpoint_loads_at_another_layout(folder):
-    """Save after a step at one (sp, ep); a trainer at another takes the same next step, also after a sleep."""
-    layouts = [((1, 1, "gather"), 4), ((4, 2, "gather"), 2), ((2, 2, "gather"), 1)]
+    """Save after a step at one (replicas, sp, ep); a trainer at another takes the same next step, also after a sleep."""
+    layouts = [(1, (1, 1, "gather"), 4), (1, (4, 2, "gather"), 2), (1, (2, 2, "gather"), 1), (2, (2, 2, "gather"), 2)]
     for index, (saved_at, loaded_at) in enumerate(itertools.permutations(layouts, 2)):
         trainer = make_trainer(*saved_at)
         step_once(trainer, step=0)
@@ -292,10 +295,10 @@ def main():
         save_file(TinyMoE().state_dict(), folder / "model.safetensors")
     dist.barrier()
 
-    for index, (sp_layout, ep_size) in enumerate(itertools.product(SP_LAYOUTS, (1, 2, 4))):
+    for index, layout in enumerate(LAYOUTS):
         # Alternate the two ways the loader fills a model.
         files = [folder / "model.safetensors"] if index % 2 else None
-        check_training_matches_one_process(sp_layout, ep_size, files)
+        check_training_matches_one_process(*layout, files)
     check_checkpoint_loads_at_another_layout(folder)
 
     dist.barrier()

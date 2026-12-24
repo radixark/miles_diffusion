@@ -2,7 +2,7 @@
 
 from tests.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=110, suite="stage-b-5-gpu-h200", labels=["fsdp"])
+register_cuda_ci(est_time=150, suite="stage-b-5-gpu-h200", labels=["fsdp"])
 
 import os
 import subprocess
