@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TypedDict
+
 import torch
 
 from miles.utils.types import Sample
@@ -33,14 +35,18 @@ def load_encoder(args, device: torch.device) -> dict:
     }
 
 
-def encode_sample(encoder: dict, sample: Sample, media_clip: dict, generator: torch.Generator, args) -> dict:
-    if sample.conditions or "audio" in sample.target:
-        raise ValueError("Wan2.2 SFT supports neither conditions nor target audio")
-    return _encode_t2v(encoder, media_clip, sample.prompt, generator)
+class EncoderOutputs(TypedDict):
+    target_visual_latent: torch.Tensor  # [1, z_dim, latent_t, latent_h, latent_w], mean/std normalized
+    text_hidden_states: torch.Tensor  # [1, 512, hidden_dim], zero past the prompt
 
 
 @torch.no_grad()
-def _encode_t2v(encoder: dict, media_clip: dict, prompt: str, generator: torch.Generator) -> dict:
+def compute_encoder_outputs(
+    encoder: dict, sample: Sample, media_clip: dict, generator: torch.Generator, args
+) -> EncoderOutputs:
+    if sample.conditions or "audio" in sample.target:
+        raise ValueError("Wan2.2 SFT supports neither conditions nor target audio")
+
     from diffusers.pipelines.wan.pipeline_wan import prompt_clean
 
     device = encoder["device"]
@@ -49,7 +55,7 @@ def _encode_t2v(encoder: dict, media_clip: dict, prompt: str, generator: torch.G
     latent = (latent - encoder["latents_mean"]) / encoder["latents_std"]
 
     inputs = encoder["tokenizer"](
-        [prompt_clean(prompt)],
+        [prompt_clean(sample.prompt)],
         padding="max_length",
         max_length=512,
         truncation=True,
@@ -59,9 +65,12 @@ def _encode_t2v(encoder: dict, media_clip: dict, prompt: str, generator: torch.G
     )
     embeds = encoder["text_encoder"](inputs.input_ids.to(device), inputs.attention_mask.to(device)).last_hidden_state
     embeds[:, int(inputs.attention_mask[0].sum()) :] = 0
+    return {"target_visual_latent": latent, "text_hidden_states": embeds}
 
+
+def assemble_train_pair(sample: Sample, encoder_outputs: EncoderOutputs) -> dict:
     return {
-        "latent": {"visual": latent[0].to(torch.bfloat16).cpu()},
-        "cond_kwargs": {"encoder_hidden_states": embeds.to(torch.bfloat16).cpu()},
-        "prompt": prompt,
+        "latent": {"visual": encoder_outputs["target_visual_latent"][0].to(torch.bfloat16).cpu()},
+        "cond_kwargs": {"encoder_hidden_states": encoder_outputs["text_hidden_states"].to(torch.bfloat16).cpu()},
+        "prompt": sample.prompt,
     }
