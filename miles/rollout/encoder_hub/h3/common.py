@@ -200,6 +200,22 @@ def load_encoders(args: Namespace, device: torch.device) -> dict:
     }
 
 
+def sglang_encoder_pools() -> dict[str, str]:
+    """Each encoder pool's sglang stage by role."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+        MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME,
+        MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME,
+    )
+
+    return {"text": MINIMAX_H3_SFT_TEXT_ENCODE_STAGE_NAME, "target": MINIMAX_H3_SFT_TARGET_ENCODE_STAGE_NAME}
+
+
+def sglang_stage_specs() -> tuple:
+    from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
+
+    return MiniMaxH3Pipeline.stage_specs
+
+
 # ---------------------------------------------------------------------------
 # Target: the clip's frames and soundtrack
 # ---------------------------------------------------------------------------
