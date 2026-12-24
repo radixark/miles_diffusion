@@ -59,6 +59,19 @@ python3 scripts/run_diffusion_grpo_qwenimage21_pickscore_1gpu.py \
   --hf-checkpoint /path/to/qwen-image-2.1
 ```
 
+DiffusionART recipe: `scripts/run_diffusion_art_qwenimage21_pickscore_5gpu.py` — four
+train GPUs colocated with four engines plus one PickScore GPU, 512×512, 16×16 group,
+ODE rollout with all 10 steps trained, lr 3e-4, 100 rollouts.
+
+**Status:** [○ NV — Not verified](../../user-guide/recipe-verification.md#nv) — 60 of its
+100 rollouts have run on one 8×H200 node. PickScore on the 2,048 test prompts: 0.837
+before training, 0.880 after 20 rollouts, 0.882 after 40.
+
+```bash
+# scores the test prompts before training and every 20 rollouts
+python3 scripts/run_diffusion_art_qwenimage21_pickscore_5gpu.py --eval-interval 20
+```
+
 ## 5. Recipe notes
 
 - Official sampling is 40 steps / CFG 1. This recipe uses 10 steps and the
@@ -68,6 +81,9 @@ python3 scripts/run_diffusion_grpo_qwenimage21_pickscore_1gpu.py \
   every SDE step recomputes the full joint sequence, matching the trainer, and keeps
   the RoPE layouts out of the rollout response.
 - `--sglang-lora-merge-mode dynamic` keeps PEFT unmerged on the engine, same as 1.0.
+- The DiffusionART recipe rolls out with the ODE sampler and trains every step, so it
+  sets no noise level, SDE window or clip range. See
+  [`--loss-type art`](../../user-guide/customization.md).
 - A 32 GB card will not hold the full 2.1 DiT + Qwen3-VL + VAE + PickScore at
   1024² without offload. Raise batch/resolution only after adding GPUs or
   component offload.

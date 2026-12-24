@@ -421,10 +421,17 @@ class TestValidateArgs:
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
     # NFT feeds the forward the video alone: the video-only model against an engine whose cross-attention is on.
-    # Audio-video DMD2 and SFT are not validated. The other family takes every loss.
+    # Audio-video DMD2, SFT and DiffusionART are not validated. The other family takes every loss.
     @pytest.mark.parametrize(
         ("loss_type", "accepted"),
-        [("policy_loss", True), ("custom_loss", True), ("nft", False), ("dmd2", False), ("sft_loss", False)],
+        [
+            ("policy_loss", True),
+            ("custom_loss", True),
+            ("nft", False),
+            ("dmd2", False),
+            ("sft_loss", False),
+            ("art", False),
+        ],
     )
     def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
         args = self._args([], loss_type=loss_type)
