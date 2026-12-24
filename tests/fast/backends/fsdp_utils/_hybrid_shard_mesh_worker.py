@@ -73,10 +73,18 @@ def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree)
 
 
 def check_expert_view(rank, world_size):
-    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate=1, sp_size=1, ep_size=2)
-    ep_start = rank // 2 * 2
-    assert mesh_group_ranks(meshes["experts"]["ep"]) == [ep_start, ep_start + 1]
-    assert mesh_group_ranks(meshes["experts"]["expert_fsdp"]) == [rank % 2, rank % 2 + 2]
+    ep_ranks, across_ep = [rank // 2 * 2, rank // 2 * 2 + 1], [rank % 2, rank % 2 + 2]
+    experts = build_fsdp_meshes("cpu", world_size, dp_replicate=1, sp_size=1, ep_size=2)["experts"]
+    assert experts.mesh_dim_names == ("expert_fsdp", "ep")
+    assert mesh_group_ranks(experts["ep"]) == ep_ranks
+    assert mesh_group_ranks(experts["expert_fsdp"]) == across_ep
+
+    # An EP group stays inside one replica, a contiguous rank run.
+    experts = build_fsdp_meshes("cpu", world_size, dp_replicate=2, sp_size=1, ep_size=2)["experts"]
+    assert experts.mesh_dim_names == ("expert_replicate", "expert_fsdp", "ep")
+    assert mesh_group_ranks(experts["ep"]) == ep_ranks
+    assert mesh_group_ranks(experts["expert_fsdp"]) == [rank]
+    assert mesh_group_ranks(experts["expert_replicate"]) == across_ep
 
 
 def main():

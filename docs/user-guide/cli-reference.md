@@ -145,7 +145,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
-| `--expert-parallel-size` | int | `1` | Splits each MoE layer's experts over this many ranks; tokens travel to their experts. Needs a model whose experts are a `StackedExperts`. Not with `--dp-replicate-size`. |
+| `--expert-parallel-size` | int | `1` | Splits each MoE layer's experts over this many ranks; tokens travel to their experts. Needs a model whose experts are a `StackedExperts`. Must divide the ranks of a replica (`--dp-replicate-size`). |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). The ring degree is SP ÷ this. |
 | `--ring-algorithm` | str | `rotate` | How a ring stage (ring degree > 1) attends, in every call of the run. `rotate`: torch's ring attention; needs torch ≥ 2.11, a ring-capable attention backend and a sequence length the SP size divides. `gather`: each member gathers the others' keys and values and attends once, on `--fsdp-attention-backend`, whatever the length. MiniMax H3 runs a ring stage only with `gather`. |

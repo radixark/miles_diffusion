@@ -54,7 +54,8 @@ def test_validate_hybrid_shard_args_accepts(world_size, dp_replicate_size, sp_si
     validate_hybrid_shard_args(hybrid_shard_args(world_size, dp_replicate_size, sp_size))
 
 
-@pytest.mark.parametrize("dp_replicate_size, ep_size", [(1, 0), (1, 3), (2, 2)])
+# 8 divides the world, but the experts of one replica split over 4 ranks at most.
+@pytest.mark.parametrize("dp_replicate_size, ep_size", [(1, 0), (1, 3), (2, 8)])
 def test_validate_expert_parallel_args_rejects(dp_replicate_size, ep_size):
     args = hybrid_shard_args(8, dp_replicate_size, sp_size=1)
     args.expert_parallel_size = ep_size

@@ -200,11 +200,11 @@ def validate_hybrid_shard_args(args) -> None:
 
 
 def validate_expert_parallel_args(args) -> None:
-    world_size = args.actor_num_gpus_per_node * args.actor_num_nodes
-    if args.expert_parallel_size < 1 or world_size % args.expert_parallel_size:
-        raise ValueError(f"--expert-parallel-size {args.expert_parallel_size} does not divide {world_size} ranks")
-    if args.expert_parallel_size > 1 and args.dp_replicate_size > 1:
-        raise ValueError("--expert-parallel-size has not run with --dp-replicate-size: drop one of them")
+    replica_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.dp_replicate_size
+    if args.expert_parallel_size < 1 or replica_size % args.expert_parallel_size:
+        raise ValueError(
+            f"--expert-parallel-size {args.expert_parallel_size} does not divide the {replica_size} ranks of a replica"
+        )
 
 
 def validate_sp_args(args) -> None:

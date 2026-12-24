@@ -31,9 +31,12 @@ def build_fsdp_meshes(
         meshes["dp"] = dp_sp_view["dp"]
         meshes["sp"] = dp_sp_view["sp"]
     if ep_size > 1:
-        meshes["experts"] = world_mesh._unflatten(0, (world_size // ep_size, ep_size), ("expert_fsdp", "ep"))
+        shape = (dp_replicate, world_size // dp_replicate // ep_size, ep_size)
+        expert_view = world_mesh._unflatten(0, shape, ("expert_replicate", "expert_fsdp", "ep"))
+        shard_view = expert_view["expert_fsdp", "ep"]
         # With a flat view of both axes, DTensor reduces an expert gradient norm in one step instead of two.
-        meshes["experts"]._flatten()
+        shard_view._flatten()
+        meshes["experts"] = expert_view if dp_replicate > 1 else shard_view
     return meshes
 
 

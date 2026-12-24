@@ -203,7 +203,8 @@ def apply_fsdp2(
     ``fully_shard`` call receives exact FQNs relative to that child module, while
     parameters managed by the root call retain their root-relative FQNs.
 
-    ``expert_mesh`` (expert_fsdp, ep) splits every StackedExperts over ``ep`` and shards it over ``expert_fsdp``.
+    ``expert_mesh`` ([expert_replicate,] expert_fsdp, ep) splits every StackedExperts over ``ep``, then shards it over
+    ``expert_fsdp`` as ``mesh`` shards the rest.
     """
     from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 
@@ -272,9 +273,9 @@ def apply_fsdp2(
         if module in experts:
             # Split right before the wrap: rank 0 may hold real weights, and a split puts its share on the GPU.
             split_experts(module, expert_mesh["ep"])
-            # ep has split dim 0, so FSDP shards dim 1, whose size world / ep must divide.
+            # ep has split dim 0, so FSDP shards dim 1, whose size the ranks of expert_fsdp must divide.
             wrap_kwargs = fsdp_kwargs | {
-                "mesh": expert_mesh["expert_fsdp"],
+                "mesh": expert_mesh[expert_mesh.mesh_dim_names[:-1]],
                 "shard_placement_fn": lambda parameter: Shard(1),
             }
         fully_shard(module, mp_policy=make_mp_policy(wrap_map), **wrap_kwargs)
