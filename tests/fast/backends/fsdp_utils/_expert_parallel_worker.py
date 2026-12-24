@@ -1,14 +1,22 @@
 """Four-rank gloo worker for test_expert_parallel; run under torch.distributed.run."""
 
+import copy
+from argparse import Namespace
+
 import pytest
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
+from miles.backends.fsdp_utils import mixed_precision
 from miles.backends.fsdp_utils.expert_parallel import StackedExperts, run_experts, split_experts
+from miles.backends.fsdp_utils.gradients import average_expert_grads
+from miles.backends.fsdp_utils.model_backend import FSDPParallelPlan
+from miles.backends.fsdp_utils.model_loader import apply_fsdp2
+from miles.backends.fsdp_utils.parallel import build_fsdp_meshes
 
-NUM_EXPERTS, DIM, HIDDEN = 8, 6, 5
+NUM_EXPERTS, DIM, HIDDEN = 8, 6, 4
 
 
 class ToyExperts(StackedExperts):
@@ -20,6 +28,17 @@ class ToyExperts(StackedExperts):
     def forward(self, rows, rows_per_expert):
         by_expert = zip(rows.split(rows_per_expert.tolist()), self.held(self.up), self.held(self.down), strict=True)
         return torch.cat([(expert_rows @ up).tanh() @ down for expert_rows, up, down in by_expert])
+
+
+class ToyLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.router = nn.Linear(DIM, NUM_EXPERTS)
+        self.experts = ToyExperts()
+
+    def forward(self, rows):
+        weights, expert_ids = self.router(rows).softmax(dim=-1).topk(2)
+        return rows + run_experts(rows, expert_ids, weights, self.experts)
 
 
 def run_without_routing(rows, expert_ids, weights, experts):
@@ -108,9 +127,33 @@ def check_split_keeps_meta_and_frozen(world):
     assert experts.up.is_meta and experts.up.shape == (NUM_EXPERTS, DIM, HIDDEN)
 
 
+def check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype):
+    """However the plan lists the experts, each gradient comes out as the mean over all ranks."""
+    torch.manual_seed(0)
+    whole = nn.Sequential(ToyLayer(), ToyLayer())
+    model = copy.deepcopy(whole)
+    meshes = build_fsdp_meshes("cpu", dist.get_world_size(), dp_replicate=1, sp_size=1, ep_size=ep_size)
+    args = Namespace(diffusion_forward_dtype="fp64", fsdp_reduce_dtype=reduce_dtype)
+    plan = FSDPParallelPlan(no_split_modules=no_split_modules)
+    apply_fsdp2(model, plan, mesh=meshes["fsdp"], expert_mesh=meshes["experts"], args=args)
+
+    for rank in range(dist.get_world_size()):
+        rows = make_rank_inputs("uneven", rank)[0].detach()
+        (whole(rows).square().sum() / dist.get_world_size()).backward()
+        if rank == dist.get_rank():
+            model(rows).square().sum().backward()
+    average_expert_grads(model)
+    tolerance = 1e-9 if reduce_dtype == "fp64" else 1e-5
+    for (name, parameter), expected in zip(model.named_parameters(), whole.parameters(), strict=True):
+        label = f"ep={ep_size} {no_split_modules} {reduce_dtype} {name}"
+        scale = expected.grad.abs().max()
+        assert (parameter.grad.full_tensor() - expected.grad).abs().max() < tolerance * scale, label
+
+
 def main():
     dist.init_process_group("gloo")
     torch.set_default_dtype(torch.float64)
+    mixed_precision._SUPPORTED_DTYPES["fp64"] = torch.float64
     world = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=("world",))
     for ep_size in (1, 2, 4):
         for case in ("uneven", "one_rank_empty", "one_expert"):
@@ -119,6 +162,10 @@ def main():
     check_low_precision_outputs_travel_and_sum_in_float32(world)
     check_split_rejects_what_it_cannot_split(world)
     check_split_keeps_meta_and_frozen(world)
+    for ep_size in (2, 4):
+        for no_split_modules in (("ToyLayer",), ("ToyLayer", "ToyExperts"), ("ToyExperts",)):
+            for reduce_dtype in ("fp64", "fp32"):
+                check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype)
     dist.barrier()
     if dist.get_rank() == 0:
         print("OK", flush=True)

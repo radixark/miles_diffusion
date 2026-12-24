@@ -220,7 +220,7 @@ def apply_fsdp2(
         if not experts:
             raise ValueError(f"--expert-parallel-size > 1, but {model.__class__.__name__} has no StackedExperts")
     # Innermost first: fully_shard leaves out the modules an earlier call wrapped.
-    wraps = experts + modules
+    wraps = experts + [module for module in modules if module not in experts]
 
     param_dtype = parse_dtype_from_str(args.diffusion_forward_dtype)
     reduce_dtype = parse_dtype_from_str(args.fsdp_reduce_dtype)
