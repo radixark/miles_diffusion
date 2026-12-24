@@ -16,6 +16,8 @@ class Wan2_2TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2v",)
     hf_ckpt_name_patterns = ("wan2.2", "wan-2.2")
     cfg_batching = False
+    # diffusers derives temb.dtype from cond; keep it fp32 to match rollout's head table.
+    input_dtype_policy = {"latents": None, "cond": "fp32", "timestep": None}
     # High-noise expert ("transformer") handles t >= boundary, low-noise expert
     # ("transformer_2") the rest.
     boundary_ratio = 0.875
