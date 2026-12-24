@@ -1354,6 +1354,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--diffusion-sde-noise-replay",
+                action="store_true",
+                help=(
+                    "Flow-GRPO only: request per-step RNG state snapshots from sglang-diffusion, replay the "
+                    "exact rollout SDE variance noise on the trainer, and re-anchor each transition at the "
+                    "trainer's pre-update mean so single-step train/rollout mismatch vanishes from both ratio "
+                    "and gradient. Requires --diffusion-recompute-old-log-prob."
+                ),
+            )
+            parser.add_argument(
                 "--diffusion-score-centering",
                 action="store_true",
                 help=(
@@ -2353,6 +2363,23 @@ def validate_score_centering_args(args) -> None:
         )
 
 
+def validate_sde_noise_replay_args(args) -> None:
+    """SDE noise replay re-anchors each scored Flow-GRPO transition at the trainer's pre-update mean."""
+    if not args.diffusion_sde_noise_replay:
+        return
+    if args.loss_type != "policy_loss":
+        raise ValueError("--diffusion-sde-noise-replay is only supported for policy_loss / Flow-GRPO")
+    if not args.diffusion_recompute_old_log_prob:
+        raise ValueError(
+            "--diffusion-sde-noise-replay requires --diffusion-recompute-old-log-prob "
+            "(to anchor each step's replayed transition at the trainer's pre-update mean)"
+        )
+    if args.diffusion_score_centering:
+        raise ValueError(
+            "--diffusion-sde-noise-replay cannot be combined with --diffusion-score-centering"
+        )
+
+
 def validate_actor_lora_adapter(args) -> None:
     if args.lora_adapter_paths is None:
         return
@@ -3076,6 +3103,7 @@ def miles_validate_args(args):
     args.diffusion_kl_beta = _resolve_per_stream("--diffusion-kl-beta", args.diffusion_kl_beta, streams)
     args.diffusion_log_prob_weight = resolve_log_prob_weights(args)
     validate_score_centering_args(args)
+    validate_sde_noise_replay_args(args)
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
     validate_train_balance_args(args, cfg_cls)

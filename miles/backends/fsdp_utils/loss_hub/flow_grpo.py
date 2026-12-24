@@ -15,6 +15,7 @@ from miles.backends.fsdp_utils.metrics import (
     record_rollout_train_abs_diff,
     shape_metric_keys,
 )
+from miles.backends.fsdp_utils.sde_step_backend import replay_sde_variance_noise
 from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
 
@@ -68,6 +69,29 @@ def flow_grpo_batch(
     log_prob_rollout = (
         stack_train_pair_field(batch, "log_prob_rollout", device) if "log_prob_rollout" in batch[0] else None
     )
+    replayed_variance_noise = None
+    sde_replay_prev_mean_old = None
+    if getattr(args, "diffusion_sde_noise_replay", False):
+        replayed_variance_noise = {}
+        for stream_name, stream_latents in latents.items():
+            if stream_name not in args.sde_step_backend_path:
+                continue
+            try:
+                rng_states = [pair["sde_rng_state"][stream_name] for pair in batch]
+                rng_devices = [pair["sde_rng_device"][stream_name] for pair in batch]
+            except KeyError as exc:
+                raise ValueError(
+                    f"--diffusion-sde-noise-replay requires sde_rng_state and sde_rng_device for scored stream "
+                    f"{stream_name!r}; ensure the rollout engine returned rollout_sde_rng_states"
+                ) from exc
+            replayed_variance_noise[stream_name] = replay_sde_variance_noise(
+                tuple(stream_latents.shape[1:]),
+                rng_states,
+                rng_devices,
+                device=device,
+            )
+        if "sde_replay_prev_mean_old" in batch[0]:
+            sde_replay_prev_mean_old = stack_train_pair_field(batch, "sde_replay_prev_mean_old", device)
     advantage = torch.tensor(
         [float(pair["advantage"]) for pair in batch],
         device=device,
@@ -140,6 +164,8 @@ def flow_grpo_batch(
             "sigma_max": sigma_max,
             "log_prob_old": log_prob_old,
             "log_prob_rollout": log_prob_rollout,
+            "replayed_variance_noise": replayed_variance_noise,
+            "sde_replay_prev_mean_old": sde_replay_prev_mean_old,
         },
     )
 
@@ -199,33 +225,90 @@ def flow_grpo_loss_formula(
         _stream_weights(scored_latents) if args.diffusion_log_prob_weight is None else args.diffusion_log_prob_weight
     )
 
+    use_noise_replay = bool(getattr(args, "diffusion_sde_noise_replay", False))
+    replayed_variance_noise = prepared.extras.get("replayed_variance_noise") if use_noise_replay else None
+    anchor_prev_means = prepared.extras.get("sde_replay_prev_mean_old") if use_noise_replay else None
+    if use_noise_replay:
+        if replayed_variance_noise is None:
+            raise ValueError(
+                "--diffusion-sde-noise-replay requires replayed_variance_noise in PreparedBatch.extras"
+            )
+        if not write_old_log_prob and not old_log_prob_from_new and anchor_prev_means is None:
+            raise ValueError(
+                "--diffusion-sde-noise-replay requires pre-update prev_mean anchors for optimizer steps > 0; "
+                "run with --diffusion-recompute-old-log-prob"
+            )
+
     def sde_step_logprob_by_stream(
-        pred: dict[str, torch.Tensor], stream_names: Iterable[str]
+        pred: dict[str, torch.Tensor], stream_names: Iterable[str], *, replay: bool = False
     ) -> dict[str, SdeStepOutput]:
-        return {
-            stream_name: ctx.sde_backends[stream_name].sde_step_logprob(
-                pred[stream_name].float(),
-                scored_latents[stream_name].float(),
+        outputs: dict[str, SdeStepOutput] = {}
+        for stream_name in stream_names:
+            kwargs: dict = dict(
                 prev_sample=next_latents[stream_name].float(),
                 noise_level=args.diffusion_noise_level[stream_name],
                 sigmas=prepared.extras["sigmas"][stream_name],
                 next_sigmas=prepared.extras["next_sigmas"][stream_name],
                 sigma_max=prepared.extras["sigma_max"][stream_name],
             )
-            for stream_name in stream_names
-        }
+            if replay:
+                kwargs["variance_noise"] = replayed_variance_noise[stream_name]
+                kwargs["anchor_prev_mean"] = (
+                    None if (write_old_log_prob or old_log_prob_from_new) else anchor_prev_means[stream_name]
+                )
+            outputs[stream_name] = ctx.sde_backends[stream_name].sde_step_logprob(
+                pred[stream_name].float(),
+                scored_latents[stream_name].float(),
+                **kwargs,
+            )
+        return outputs
 
-    step_outs = sde_step_logprob_by_stream(new_pred, scored_latents)
+    step_outs = sde_step_logprob_by_stream(new_pred, scored_latents, replay=use_noise_replay)
+    if use_noise_replay:
+        bsz_replay = len(batch)
+        rollout_log_probs_extra = prepared.extras.get("log_prob_rollout")
+        for stream_name, step_out in step_outs.items():
+            rollout_vn = stack_train_pair_rollout_debug(batch, "rollout_step_variance_noise", stream_name)
+            if rollout_vn is not None:
+                noise_diff = (
+                    replayed_variance_noise[stream_name]
+                    - rollout_vn.to(device=replayed_variance_noise[stream_name].device, dtype=torch.float32)
+                ).abs().max()
+                if not torch.isfinite(noise_diff) or noise_diff.item() > 1e-6:
+                    raise ValueError(
+                        f"SDE noise replay diverged from rollout_step_variance_noise on stream {stream_name!r} "
+                        f"(max |diff| {noise_diff.item():.3e}); RNG state replay is not bit-aligned with rollout"
+                    )
+                if not write_old_log_prob:
+                    metrics.emit_max("sde_noise_replay_noise_max_abs_diff", noise_diff)
+            if (write_old_log_prob or old_log_prob_from_new) and rollout_log_probs_extra is not None:
+                rollout_lp = rollout_log_probs_extra[stream_name]
+                lp_diff = (step_out.log_prob.detach() - rollout_lp).abs()
+                tol = 1e-4 + 1e-4 * rollout_lp.abs().max().item()
+                if not torch.isfinite(lp_diff).all() or lp_diff.max().item() > tol:
+                    raise ValueError(
+                        f"SDE noise replay log-prob mismatch on stream {stream_name!r} "
+                        f"(max |diff| {lp_diff.max().item():.3e} > {tol:.3e}); "
+                        "check that rollout and trainer share RNG device, latent shape, and SDE settings"
+                    )
+                if not write_old_log_prob:
+                    metrics.emit_mean("sde_noise_replay_log_prob_abs_diff", total=lp_diff.sum(), count=bsz_replay)
+
     log_prob_new_by_stream = {stream_name: step_out.log_prob for stream_name, step_out in step_outs.items()}
     log_prob_new = _combine_streams(log_prob_new_by_stream, stream_weights)
 
     if write_old_log_prob:
         per_pair_log_probs = zip(*log_prob_new_by_stream.values(), strict=True)
-        for pair, log_probs in zip(batch, per_pair_log_probs, strict=True):
+        for index, (pair, log_probs) in enumerate(zip(batch, per_pair_log_probs, strict=True)):
             pair["log_prob_old"] = {
                 stream_name: log_prob.cpu()
                 for stream_name, log_prob in zip(log_prob_new_by_stream, log_probs, strict=True)
             }
+            if use_noise_replay:
+                pair["sde_replay_prev_mean_old"] = {
+                    stream_name: step_out.prev_mean[index].detach().cpu()
+                    for stream_name, step_out in step_outs.items()
+                }
         return None
 
     log_prob_old_by_stream = (

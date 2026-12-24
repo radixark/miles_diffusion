@@ -75,12 +75,25 @@ class DiTTrajectory:
 
 
 @dataclass
+class RolloutSdeRngStates:
+    """Per-step generator state snapshots for exact trainer-side SDE variance noise replay."""
+
+    # [K, S] uint8 CPU tensor of generator.get_state() bytes (16B CUDA Philox, 5056B CPU MT19937).
+    states: torch.Tensor
+    # [K] int64 CPU tensor mapping each row in ``states`` to its original denoising step index.
+    step_indices: torch.Tensor
+    # Generator device type ("cuda" or "cpu") used to sample the noise during rollout.
+    generator_device: str
+
+
+@dataclass
 class RolloutStreamData:
-    """One latent stream's rollout data; the primary stream's is the same three fields at a response's top level."""
+    """One latent stream's rollout data; the primary stream's is the same fields at a response's top level."""
 
     rollout_log_probs: torch.Tensor | None = None
     rollout_debug_tensors: RolloutDebugTensors | None = None
     dit_trajectory: DiTTrajectory | None = None
+    rollout_sde_rng_states: RolloutSdeRngStates | None = None
     # An extra stream's rollout settings as the engine applied them, echoed in its response.
     rollout_sde_kernel: dict[str, Any] | None = None
 
@@ -137,8 +150,9 @@ class Sample:
     rollout_debug_tensors: RolloutDebugTensors | None = None
     denoising_env: DenoisingEnv | None = None
     dit_trajectory: DiTTrajectory | None = None
-    # The other latent streams the engine rolled out, by name; rollout_log_probs, rollout_debug_tensors and
-    # dit_trajectory above are the primary stream's.
+    rollout_sde_rng_states: RolloutSdeRngStates | None = None
+    # The other latent streams the engine rolled out, by name; rollout_log_probs, rollout_debug_tensors,
+    # dit_trajectory and rollout_sde_rng_states above are the primary stream's.
     extra_streams: dict[str, RolloutStreamData] = field(default_factory=dict)
     # The output store object holding this sample's stored tensors (a radix_transfer_plugins StoreRef).
     rollout_store_ref: Any | None = None
