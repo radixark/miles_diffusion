@@ -1,6 +1,18 @@
 /.github/ @guapisolo @Rockdu
 /.github/CODEOWNERS @Ying1123 @guapisolo @Rockdu
+/.github/workflows/framework-freeze.yml @Ying1123 @guapisolo @Rockdu
 /.pre-commit-config.yaml @guapisolo @Rockdu
 /docker/ @guapisolo @Rockdu
 /tests/ci/*.py @guapisolo @Rockdu
+/tests/fast/architecture/test_framework_freeze.py @Ying1123 @guapisolo @Rockdu
 /miles/ @guapisolo @Rockdu @zhihengy
+/miles/plugins/ @Ying1123 @guapisolo @Rockdu
+/miles/streams/ @Ying1123 @guapisolo @Rockdu
+/miles/backends/fsdp_utils/actor.py @Ying1123 @guapisolo @Rockdu
+/miles/ray/rollout.py @Ying1123 @guapisolo @Rockdu
+/miles/utils/trainer_config.py @Ying1123 @guapisolo @Rockdu
+/miles/backends/training_utils/weight_update/hf_weight_iterator/atomic_groups.py @Ying1123 @guapisolo @Rockdu
+/miles/backends/sglang_diffusion_utils/monkey_patches/__init__.py @Ying1123 @guapisolo @Rockdu
+/miles/rollout/encoder_hub/__init__.py @Ying1123 @guapisolo @Rockdu
+/miles/rollout/rm_hub/__init__.py @Ying1123 @guapisolo @Rockdu
+/train_diffusion_async.py @Ying1123 @guapisolo @Rockdu
