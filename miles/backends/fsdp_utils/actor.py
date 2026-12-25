@@ -406,7 +406,7 @@ class FSDPTrainRayActor(TrainRayActor):
             microbatch_schedule=microbatch_schedule,
             parallel_state=self.parallel_state,
         )
-        if self.args.loss_type == "nft":
+        if getattr(self.loss_hooks, "requires_sample_aligned_windows", False):
             validate_sample_aligned_windows(
                 train_pairs=train_pairs,
                 microbatch_schedule=microbatch_schedule,
@@ -455,6 +455,9 @@ class FSDPTrainRayActor(TrainRayActor):
                 # LEGACY 2D parity: pad cond to the whole-window width. TODO: remove with legacy 2D path.
                 legacy_pad_to_len = self._maybe_legacy_window_pad_len(train_pairs, microbatch_ranges)
 
+                from miles.plugins.registry import ALGORITHM_REGISTRY
+
+                algo_plugin = ALGORITHM_REGISTRY.maybe_get(self.args.loss_type)
                 metrics = new_metric_buffer(
                     self.parallel_state.dp_group,
                     device,
@@ -464,6 +467,10 @@ class FSDPTrainRayActor(TrainRayActor):
                     streams=(self.args.primary_stream, *self.args.forward_extra_streams),
                     resolutions=self.args.diffusion_resolution_bucket_list,
                     num_frames=self.args.diffusion_num_frames_bucket_list,
+                    algo_plugin=algo_plugin,
+                    args=self.args,
+                    role=getattr(self, "role", "actor"),
+                    stream_groups=getattr(self.args, "stream_groups", ()),
                 )
 
                 for pair_lo, pair_hi in microbatch_ranges:
@@ -600,7 +607,13 @@ class FSDPTrainRayActor(TrainRayActor):
 
         # pi_old: the latest EMA, also when an async batch was sampled with the EMA before it.
         old_pred = None
-        if self.args.loss_type == "nft":
+        needs_ema = getattr(self.loss_hooks, "needs_ema_pred", None)
+        if needs_ema is None:
+            from miles.plugins.registry import ALGORITHM_REGISTRY
+
+            plugin = ALGORITHM_REGISTRY.maybe_get(self.args.loss_type)
+            needs_ema = bool(plugin.get_loss_hooks(self.args, "actor").needs_ema_pred) if plugin is not None else False
+        if needs_ema:
             with torch.no_grad(), self.ema_optimizer.use_weights(prepared.model):
                 old_pred = _compute_noise_pred(prepared.model, prepared)
 

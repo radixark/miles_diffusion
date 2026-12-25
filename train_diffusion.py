@@ -8,6 +8,7 @@ from miles.utils.arguments import parse_args
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.tracking_utils import init_tracking
+from miles.utils.trainer_config import compute_trainer_configs
 
 
 def train(args):
@@ -27,14 +28,15 @@ def train(args):
 
     logger.info("train: creating training model")
     train_groups = create_training_models(args, pgs, rollout_manager)
-    actor_model = train_groups["actor"]
+    sync_roles = [config.role for config in compute_trainer_configs(args) if config.syncs_weights_to_rollout]
     logger.info("train: training model ready")
 
     if args.offload_rollout:
         ray.get(rollout_manager.onload_weights.remote())
 
     # always update weight first so that sglang has the loaded weights from training.
-    actor_model.update_weights()
+    for role in sync_roles:
+        train_groups[role].update_weights()
 
     # special case for eval-only
     if args.num_rollout == 0 and args.eval_interval is not None:
@@ -78,7 +80,8 @@ def train(args):
                 train_group.clear_memory()
         if args.offload_rollout:
             ray.get(rollout_manager.onload_weights.remote())
-        actor_model.update_weights()
+        for role in sync_roles:
+            train_groups[role].update_weights()
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))

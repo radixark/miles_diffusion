@@ -40,13 +40,17 @@ def select_component(
 
 
 def _build_stream_generators(
-    stream_names: list[str], device: torch.device, seed_parts: tuple
+    stream_names: list[str],
+    device: torch.device,
+    seed_parts: tuple,
+    *,
+    primary_stream: str = "visual",
 ) -> dict[str, torch.Generator]:
-    # The visual stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
+    # The primary stream keeps the single-stream seed, so single-stream runs draw as before; other streams add their
     # name, so adding a stream never changes another stream's noise.
     return {
         stream_name: torch.Generator(device=device).manual_seed(
-            stable_hash(*seed_parts) if stream_name == "visual" else stable_hash(*seed_parts, stream_name)
+            stable_hash(*seed_parts) if stream_name == primary_stream else stable_hash(*seed_parts, stream_name)
         )
         for stream_name in stream_names
     }
@@ -80,15 +84,16 @@ def sft_batch(
     if any(sorted(pair["latent"]) != stream_names for pair in batch):
         raise ValueError(f"Every sample in an SFT microbatch must have the latent streams {stream_names}")
 
+    primary_stream = getattr(config, "primary_stream", None) or getattr(ctx.args, "primary_stream", "visual")
     noise_schedules = {
         stream_name: FlowNoiseSchedule.shifted(ctx.args.fsdp_flow_shift[stream_name], config.num_train_timesteps)
         for stream_name in stream_names
     }
-    component_name, model, visual_pool = select_component(
-        ctx, noise_schedules["visual"], device, microbatch_id=microbatch_id
+    component_name, model, primary_pool = select_component(
+        ctx, noise_schedules[primary_stream], device, microbatch_id=microbatch_id
     )
     if grid_index_range is not None:
-        visual_pool = visual_pool[(visual_pool >= grid_index_range[0]) & (visual_pool <= grid_index_range[1])]
+        primary_pool = primary_pool[(primary_pool >= grid_index_range[0]) & (primary_pool <= grid_index_range[1])]
 
     x0_by_stream = {
         stream_name: torch.stack([pair["latent"][stream_name] for pair in batch]).to(
@@ -99,14 +104,17 @@ def sft_batch(
     if seed_by_sample:
         generators_by_pair = [
             _build_stream_generators(
-                stream_names, device, (draw, int(ctx.args.seed), ctx.rollout_id, "sample", pair["sample_index"])
+                stream_names,
+                device,
+                (draw, int(ctx.args.seed), ctx.rollout_id, "sample", pair["sample_index"]),
+                primary_stream=primary_stream,
             )
             for pair in batch
         ]
-        idx = visual_pool[
+        idx = primary_pool[
             torch.cat(
                 [
-                    torch.randint(len(visual_pool), (1,), device=device, generator=generators["visual"])
+                    torch.randint(len(primary_pool), (1,), device=device, generator=generators[primary_stream])
                     for generators in generators_by_pair
                 ]
             )
@@ -127,9 +135,12 @@ def sft_batch(
         }
     else:
         generators = _build_stream_generators(
-            stream_names, device, (draw, int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
+            stream_names,
+            device,
+            (draw, int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank),
+            primary_stream=primary_stream,
         )
-        idx = visual_pool[torch.randint(len(visual_pool), (bsz,), device=device, generator=generators["visual"])]
+        idx = primary_pool[torch.randint(len(primary_pool), (bsz,), device=device, generator=generators[primary_stream])]
         noise_by_stream = {
             stream_name: torch.randn(
                 x0_by_stream[stream_name].shape,

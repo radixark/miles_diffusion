@@ -116,6 +116,87 @@ def shape_metric_keys(
     return keys
 
 
+_BASE_SCHEMA = {
+    "loss": MetricReduce.MEAN,
+    "grad_norm": MetricReduce.REPLICATED,
+    "peak_memory_allocated_gb": MetricReduce.MAX,
+    "device_memory_used_gb": MetricReduce.MAX,
+}
+
+
+def _resolve_metric_schema(
+    *,
+    algo_plugin=None,
+    args=None,
+    role: str = "actor",
+    stream_groups: Collection = (),
+    components: Collection[str] = (),
+    sigma_buckets: int = 0,
+    num_rollout_steps: int = 0,
+    streams: Collection[str] = (),
+    resolutions: Collection[tuple[int, int]] = (),
+    num_frames: Collection[int] = (),
+) -> dict[str, MetricReduce]:
+    groups = tuple(stream_groups or ())
+    resolved_streams = tuple(
+        dict.fromkeys(
+            s
+            for s in (
+                *streams,
+                getattr(args, "primary_stream", None) if args is not None else None,
+                *(getattr(args, "forward_extra_streams", None) or () if args is not None else ()),
+                *(getattr(args, "fsdp_supervised_streams", None) or () if args is not None else ()),
+                *(s for g in groups for s in g.streams),
+            )
+            if s
+        )
+    )
+    if algo_plugin is None:
+        schema = dict(SCHEMA)
+        step_schema = STEP_SCHEMA
+        stream_schema = STREAM_SCHEMA
+    else:
+        if algo_plugin.metric_schema is None:
+            schema = dict(SCHEMA)
+        else:
+            schema = dict(_BASE_SCHEMA)
+            schema.update(algo_plugin.metric_schema)
+        step_schema = algo_plugin.step_metric_schema
+        stream_schema = algo_plugin.stream_metric_schema
+
+    for key, reduce in step_schema.items():
+        for step_index in range(num_rollout_steps):
+            schema[step_metric_key(key, step_index)] = reduce
+
+    if sigma_buckets > 0:
+        bucket_streams = resolved_streams if resolved_streams else ("visual", "audio")
+        for stream_name in bucket_streams:
+            for bucket in range(sigma_buckets):
+                schema[sigma_bucket_key(stream_name, bucket, sigma_buckets)] = MetricReduce.MEAN
+
+    if len(components) > 1:
+        for diff_key in ("log_prob_mean_abs_diff", "model_output_mean_abs_diff"):
+            if diff_key in schema:
+                for component in components:
+                    schema[f"{diff_key}_{component}"] = MetricReduce.MEAN
+
+    group_names = tuple(g.name for g in groups)
+    suffixes = tuple(dict.fromkeys((*resolved_streams, *group_names)))
+    if len(resolved_streams) > 1 or len(group_names) > 1:
+        for suffix in suffixes:
+            for key, reduce in stream_schema.items():
+                schema[f"{key}_{suffix}"] = reduce
+
+    active_drift_keys = tuple(k for k in SHAPE_DRIFT_KEYS if k in schema)
+    for resolution in resolutions:
+        for prefix in active_drift_keys:
+            schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN
+    for frames in num_frames:
+        for prefix in active_drift_keys:
+            schema[num_frames_metric_key(prefix, frames)] = MetricReduce.MEAN
+    return schema
+
+
 def new_metric_buffer(
     group,
     device: torch.device,
@@ -125,35 +206,29 @@ def new_metric_buffer(
     streams: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
     num_frames: Collection[int] = (),
+    *,
+    algo_plugin=None,
+    args=None,
+    role: str = "actor",
+    stream_groups: Collection = (),
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
-    A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
-    rollout ``streams`` also logs each one's own STREAM_SCHEMA keys.
+    Expands the active ``AlgorithmPlugin``'s declared metric, step, stream, sigma-bucket, and shape-drift
+    schemas; falls back to the built-in union schema when ``algo_plugin`` is None.
     """
-    schema = dict(SCHEMA)
-    for key, reduce in STEP_SCHEMA.items():
-        for step_index in range(num_rollout_steps):
-            schema[step_metric_key(key, step_index)] = reduce
-    # SFT loss by sigma bucket: velocity-MSE magnitude varies strongly with the
-    # corruption level, so only bucketed curves are comparable across steps.
-    for stream_name in ("visual", "audio"):
-        for bucket in range(sigma_buckets):
-            schema[sigma_bucket_key(stream_name, bucket, sigma_buckets)] = MetricReduce.MEAN
-    if len(components) > 1:
-        for component in components:
-            schema[f"log_prob_mean_abs_diff_{component}"] = MetricReduce.MEAN
-            schema[f"model_output_mean_abs_diff_{component}"] = MetricReduce.MEAN
-    if len(streams) > 1:
-        for stream_name in streams:
-            for key, reduce in STREAM_SCHEMA.items():
-                schema[f"{key}_{stream_name}"] = reduce
-    for resolution in resolutions:
-        for prefix in SHAPE_DRIFT_KEYS:
-            schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN
-    for frames in num_frames:
-        for prefix in SHAPE_DRIFT_KEYS:
-            schema[num_frames_metric_key(prefix, frames)] = MetricReduce.MEAN
+    schema = _resolve_metric_schema(
+        algo_plugin=algo_plugin,
+        args=args,
+        role=role,
+        stream_groups=stream_groups,
+        components=components,
+        sigma_buckets=sigma_buckets,
+        num_rollout_steps=num_rollout_steps,
+        streams=streams,
+        resolutions=resolutions,
+        num_frames=num_frames,
+    )
     return MetricBuffer(group=group, device=device, schema=schema)
 
 

@@ -141,14 +141,19 @@ class SftEncodeActor:
         encoder = self.encoder
         if args.sft_offload_encoder:
             encoder = _relocate(encoder, torch.device("cuda"))
+        primary_stream = getattr(args, "primary_stream", "visual")
+        read_target_media = getattr(self.encoder_module, "read_target_media", None)
         for sample in samples:
-            media_clip = read_media_clip(
-                sample.target["visual"],
-                height=args.diffusion_height,
-                width=args.diffusion_width,
-                num_frames=args.diffusion_output_num_frames,
-                frame_stride=args.sft_frame_stride,
-            )
+            if callable(read_target_media):
+                media_clip = read_target_media(sample, args)
+            else:
+                media_clip = read_media_clip(
+                    sample.target[primary_stream],
+                    height=args.diffusion_height,
+                    width=args.diffusion_width,
+                    num_frames=args.diffusion_output_num_frames,
+                    frame_stride=args.sft_frame_stride,
+                )
             generator = torch.Generator().manual_seed(sample.seed)
             pair = self.encoder_module.encode_sample(encoder, sample, media_clip, generator, args)
             out_path = Path(cache_dir) / sample.metadata["sft_cache_name"]

@@ -208,11 +208,28 @@ class DiffusersModelBackend(BaseModelBackend):
         model.enable_gradient_checkpointing()
 
     def fsdp_parallel_plan(self, model: torch.nn.Module) -> FSDPParallelPlan:
+        plan = None
         if self.config is not None and self.config.model_family is not None:
-            from .models.diffusers import load_fsdp_parallel_plan
+            from miles.plugins.registry import MODEL_REGISTRY
 
-            plan = load_fsdp_parallel_plan(self.config.model_family)
-        else:
+            fam = self.config.model_family
+            plugin = MODEL_REGISTRY.maybe_get(fam)
+            if plugin is not None:
+                plan = plugin.get_fsdp_parallel_plan()
+            else:
+                try:
+                    from .models.diffusers import load_fsdp_parallel_plan
+
+                    plan = load_fsdp_parallel_plan(fam)
+                except ModuleNotFoundError as exc:
+                    if exc.name in (
+                        f"miles.backends.fsdp_utils.models.diffusers.{fam}",
+                        f"miles.backends.fsdp_utils.models.diffusers.{fam}.parallel_plan",
+                    ):
+                        plan = None
+                    else:
+                        raise
+        if plan is None:
             plan = FSDPParallelPlan()
         if plan.no_split_modules is not None:
             return plan

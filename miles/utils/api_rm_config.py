@@ -72,9 +72,8 @@ def load_api_rm_config(value: str, *, flag_name: str = "--custom-api-rm-config")
 
 
 def resolve_api_rm_configs(args) -> None:
-    """Resolve each API config and its prompt before args cross the Ray node boundary."""
-    for rm_type in ("custom_api", "openai_api"):
-        name = f"{rm_type}_rm_config"
-        value = getattr(args, name)
-        config = load_api_rm_config(value, flag_name=f"--{name.replace('_', '-')}") if value else None
-        setattr(args, f"_{name}", config)
+    """Resolve each reward plugin's API config before args cross the Ray node boundary."""
+    from miles.plugins.registry import REWARD_REGISTRY
+
+    for plugin in REWARD_REGISTRY.all():
+        plugin.resolve_args(args)

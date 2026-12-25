@@ -1,33 +1,31 @@
-"""sgl-d numerical-parity monkey patches for miles training alignment.
+"""sgl-d numerical-parity monkey patches, discovered via lightweight model plugin manifests.
 
-Patch groups align sgl-d rollout ops/models with the training-side forward.
-The engine parent lists selected group names in ``MILES_ROLLOUT_PATCH_GROUPS``;
-the sglang scheduler grandchild (spawn: fresh imports) re-reads it and applies
-those groups before model construction.
-
-- ``qwen_image``: bitwise train<->rollout parity for the Qwen-Image DiT.
-- ``qwen_image21``: Qwen-Image 2.1 recomputes the text prefix every step instead of caching its K/V,
-  like the trainer.
-- ``ltx``:  LTX audio-video cross-attention off (parity with the video-only ``ltx`` family); the ``ltx_av`` family runs without it.
-
-Patch modules are imported inside ``apply_*`` only, so CPU-only Ray actors
-can import this package without pulling sglang triton kernels. Adding a
-group = one ``@register_rollout_patch_group("<name>")``-decorated apply fn.
+Delegates manifest discovery to :mod:`miles.plugins.registry` so spawned sglang-d
+scheduler grandchildren discover every model family's patch appliers without
+importing torch, diffusers, sglang, triton, or ray.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 
-# Comma-separated group names selected by the engine parent, e.g. "qwen_image".
+from miles.plugins.registry import all_rollout_patch_appliers
+
+logger = logging.getLogger(__name__)
+
 ROLLOUT_PATCH_GROUPS_ENV = "MILES_ROLLOUT_PATCH_GROUPS"
 
-_ROLLOUT_PATCH_APPLIERS: dict[str, Callable[[], None]] = {}
+# Baseline snapshot taken at import time so we can distinguish explicit mutations
+# on ``_ROLLOUT_PATCH_APPLIERS`` from post-import MODEL_REGISTRY registrations.
+_INITIAL_APPLIERS: dict[str, Callable[[], None]] = all_rollout_patch_appliers()
+_ROLLOUT_PATCH_APPLIERS: dict[str, Callable[[], None]] = dict(_INITIAL_APPLIERS)
+_DEFAULT_APPLIERS_DICT = _ROLLOUT_PATCH_APPLIERS
 
 
 def register_rollout_patch_group(name: str):
-    """Decorator: register a patch group's apply fn under a group name."""
+    """Register a patch-group applier under ``name``."""
 
     def wrapper(fn: Callable[[], None]) -> Callable[[], None]:
         _ROLLOUT_PATCH_APPLIERS[name] = fn
@@ -36,47 +34,51 @@ def register_rollout_patch_group(name: str):
     return wrapper
 
 
-@register_rollout_patch_group("qwen_image")
-def apply_qwen_image_rollout_patches() -> None:
-    from miles.backends.sglang_diffusion_utils.monkey_patches import patch_qwen_image
-
-    patch_qwen_image.apply()
-
-
-@register_rollout_patch_group("qwen_image21")
-def apply_qwen_image21_rollout_patches() -> None:
-    from miles.backends.sglang_diffusion_utils.monkey_patches import patch_qwen_image21
-
-    patch_qwen_image21.apply()
-
-
-@register_rollout_patch_group("wan")
-def apply_wan_rollout_patches() -> None:
-    from miles.backends.sglang_diffusion_utils.monkey_patches import patch_wan_norm_ops
-
-    patch_wan_norm_ops.apply()
-
-
-@register_rollout_patch_group("ltx")
-def apply_ltx2_rollout_patches() -> None:
-    from miles.backends.sglang_diffusion_utils.monkey_patches import patch_ltx2_disable_av_cross
-
-    patch_ltx2_disable_av_cross.apply()
+def _effective_appliers() -> dict[str, Callable[[], None]]:
+    # If a caller/test replaced ``_ROLLOUT_PATCH_APPLIERS`` via monkeypatch, honor
+    # that dict exclusively so removals and isolated registrations take full effect.
+    if _ROLLOUT_PATCH_APPLIERS is not _DEFAULT_APPLIERS_DICT:
+        return dict(_ROLLOUT_PATCH_APPLIERS)
+    merged = all_rollout_patch_appliers()
+    for name in _INITIAL_APPLIERS:
+        if name not in _ROLLOUT_PATCH_APPLIERS:
+            merged.pop(name, None)
+    for name, fn in _ROLLOUT_PATCH_APPLIERS.items():
+        if name not in _INITIAL_APPLIERS or _INITIAL_APPLIERS[name] is not fn:
+            merged[name] = fn
+    return merged
 
 
 def validate_rollout_patch_groups(names: list[str]) -> None:
-    """Reject group names with no registered applier; shared by arg validation and env selection."""
-    unknown = [name for name in names if name not in _ROLLOUT_PATCH_APPLIERS]
+    """Reject group names with no registered applier."""
+    appliers = _effective_appliers()
+    unknown = [name for name in names if name not in appliers]
     if unknown:
         raise ValueError(
-            f"Unknown rollout patch group(s) {unknown}; known: {list(_ROLLOUT_PATCH_APPLIERS)}. "
-            "Each group must be registered here via @register_rollout_patch_group."
+            f"Unknown rollout patch group(s) {unknown}; known: {sorted(appliers)}. "
+            "Each group must be registered via a model plugin manifest or @register_rollout_patch_group."
         )
 
 
 def apply_env_selected_rollout_patches() -> None:
-    """Apply every group named in the env list (runs in the scheduler grandchild)."""
+    """Apply every group named in ``MILES_ROLLOUT_PATCH_GROUPS`` (runs in scheduler grandchild)."""
     names = [name for name in os.environ.get(ROLLOUT_PATCH_GROUPS_ENV, "").split(",") if name]
-    validate_rollout_patch_groups(names)
+    if not names:
+        return
+    appliers = _effective_appliers()
+    unknown = [name for name in names if name not in appliers]
+    if unknown:
+        raise ValueError(f"Unknown rollout patch group(s) {unknown}; known: {sorted(appliers)}.")
     for name in names:
-        _ROLLOUT_PATCH_APPLIERS[name]()
+        appliers[name]()
+        logger.info("Applied rollout patch group %r (from %s)", name, ROLLOUT_PATCH_GROUPS_ENV)
+
+
+__all__ = [
+    "ROLLOUT_PATCH_GROUPS_ENV",
+    "_ROLLOUT_PATCH_APPLIERS",
+    "all_rollout_patch_appliers",
+    "apply_env_selected_rollout_patches",
+    "register_rollout_patch_group",
+    "validate_rollout_patch_groups",
+]

@@ -51,12 +51,20 @@ def resolve_diffusion_model_family(model_ref: str) -> str:
     if override:
         return override.strip().lower()
 
+    from miles.plugins.registry import MODEL_REGISTRY
+
     _populate_registry()
     ref = str(model_ref).lower()
     best_family = None
     best_len = -1
-    for family, config_cls in _REGISTRY.items():
-        for pattern in config_cls.hf_ckpt_name_patterns:
+    # Check both MODEL_REGISTRY manifests and dynamically registered @register_train_pipeline_config classes.
+    candidates: dict[str, tuple[str, ...]] = {
+        family: tuple(cfg.hf_ckpt_name_patterns) for family, cfg in _REGISTRY.items()
+    }
+    for plugin in MODEL_REGISTRY.all():
+        candidates.setdefault(plugin.model_family, tuple(plugin.hf_ckpt_name_patterns))
+    for family, patterns in candidates.items():
+        for pattern in patterns:
             if pattern and pattern in ref and len(pattern) > best_len:
                 best_family = family
                 best_len = len(pattern)
@@ -64,7 +72,7 @@ def resolve_diffusion_model_family(model_ref: str) -> str:
         return best_family
     raise ValueError(
         f"Cannot resolve diffusion model family for '{model_ref}' "
-        f"(known families: {list(_REGISTRY)}). "
+        f"(known families: {sorted(candidates)}). "
         "Name it with --diffusion-model-family, or point --train-pipeline-config-path at your own "
         "TrainPipelineConfig if the family is not one of these."
     )
@@ -72,11 +80,20 @@ def resolve_diffusion_model_family(model_ref: str) -> str:
 
 def get_train_pipeline_config_cls(family: str) -> type[TrainPipelineConfig]:
     """The TrainPipelineConfig class registered for a resolved family key."""
+    from miles.plugins.registry import MODEL_REGISTRY
+
+    key = family.lower()
+    if key in _REGISTRY:
+        return _REGISTRY[key]
+    plugin = MODEL_REGISTRY.maybe_get(key)
+    if plugin is not None:
+        return plugin.get_config_cls()
     _populate_registry()
-    cls = _REGISTRY.get(family.lower())
+    cls = _REGISTRY.get(key)
     if cls is None:
+        known = sorted(set(_REGISTRY) | set(MODEL_REGISTRY.names()))
         raise ValueError(
-            f"No TrainPipelineConfig registered for family '{family}'. " f"Known families: {list(_REGISTRY.keys())}"
+            f"No TrainPipelineConfig registered for family '{family}'. Known families: {known}"
         )
     return cls
 
@@ -220,9 +237,10 @@ class TrainPipelineConfig(abc.ABC):
         guidance_scale: float,
         true_cfg_scale: float | None,
     ) -> dict[str, torch.Tensor]:
-        """Default diffusers forward with CFG over the visual stream; families with a different forward override."""
-        latents = latents_input["visual"]
-        timesteps = timesteps_input["visual"]
+        """Default diffusers forward with CFG over ``self.primary_stream``; families with a different forward override."""
+        primary = self.primary_stream
+        latents = latents_input[primary]
+        timesteps = timesteps_input[primary]
 
         def _forward(cond: dict) -> torch.Tensor:
             return model(
@@ -233,7 +251,7 @@ class TrainPipelineConfig(abc.ABC):
             )[0]
 
         if not use_cfg:
-            return {"visual": _forward(pos_cond)}
+            return {primary: _forward(pos_cond)}
         if cfg_batching:
             # forward pos+neg as one joint batch to align with sglang-d
             joint_out = model(
@@ -247,7 +265,7 @@ class TrainPipelineConfig(abc.ABC):
             noise_pred_pos = _forward(pos_cond)
             noise_pred_neg = _forward(neg_cond)
         return {
-            "visual": self.cfg_combine(
+            primary: self.cfg_combine(
                 noise_pred_pos,
                 noise_pred_neg,
                 guidance_scale,

@@ -20,7 +20,6 @@ from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
 from miles.rollout.rm_hub import create_colocated_reward_pools
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
-from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
 from miles.utils.arguments import rollout_merges_lora
 from miles.utils.health_monitor import RolloutHealthMonitor
@@ -116,7 +115,14 @@ class RolloutManager:
         )
         self.reward_pools = create_colocated_reward_pools(args, pg, self.reward_slots)
         logger.info("RolloutManager colocated reward slots: %s", self.reward_slots)
-        self.encode_pool = SftEncodePool(args, pg) if args.loss_type == "sft_loss" else None
+        from miles.plugins.registry import ALGORITHM_REGISTRY
+
+        if ALGORITHM_REGISTRY.get(args.loss_type).uses_encode_pool:
+            from miles.rollout.sft_rollout import SftEncodePool
+
+            self.encode_pool = SftEncodePool(args, pg)
+        else:
+            self.encode_pool = None
         logger.info("RolloutManager: creating lock...")
         self.nodes_per_engine = max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()

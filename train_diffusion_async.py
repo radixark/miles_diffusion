@@ -69,13 +69,21 @@ def train(args):
     configure_logger()
     if args.colocate or args.offload_train or args.offload_rollout:
         raise ValueError("async training requires separate resident train/rollout GPU pools")
-    if args.loss_type not in ("nft", "policy_loss"):
-        raise ValueError("async training supports NFT and Flow-GRPO policy_loss")
+    from miles.plugins.registry import ALGORITHM_REGISTRY
+
+    algo_plugin = ALGORITHM_REGISTRY.get(args.loss_type)
+    trainer_configs = algo_plugin.get_trainer_configs(args)
+    sync_roles = [config.role for config in trainer_configs if config.syncs_weights_to_rollout]
+    if not algo_plugin.supports_async_overlap or len(trainer_configs) != 1 or len(sync_roles) != 1:
+        raise ValueError(
+            f"async training requires a single-role algorithm with supports_async_overlap=True and one rollout-syncing "
+            f"role; got --loss-type {args.loss_type!r}"
+        )
 
     pgs = create_placement_groups(args)
     init_tracking(args)
     rollout_manager, num_rollout_per_epoch = create_rollout_manager(args, pgs["rollout"])
-    actor_model = create_training_models(args, pgs, rollout_manager)["actor"]
+    actor_model = create_training_models(args, pgs, rollout_manager)[sync_roles[0]]
 
     eval_only = args.num_rollout == 0
     eval_before_training = args.start_rollout_id == 0 and not args.skip_eval_before_train

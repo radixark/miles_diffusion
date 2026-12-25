@@ -275,8 +275,8 @@ def test_empty_and_single_rollout(tmp_path, monkeypatch, count):
     [
         (dict(colocate=True), "separate resident"),
         (dict(offload_rollout=True), "separate resident"),
-        (dict(loss_type="sft_loss"), "supports NFT and Flow-GRPO policy_loss"),
-        (dict(loss_type="art"), "supports NFT and Flow-GRPO policy_loss"),
+        (dict(loss_type="sft_loss"), "supports_async_overlap=True"),
+        (dict(loss_type="art"), "supports_async_overlap=True"),
     ],
 )
 def test_train_rejects_unsupported_setups(overrides, message):
