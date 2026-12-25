@@ -12,39 +12,21 @@ from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import (
     INSTALLED_FLASH_ATTN,
 )
 
+from ..attention import resolve_native_attention_kernel
 from . import modeling
 
 
 def set_attention_backend(model: torch.nn.Module, backend: str) -> None:
-    attend_with_output_cache = None
-    if backend == "native":
-        attend = modeling.attend_with_sdpa
-    elif backend in INSTALLED_FLASH_ATTN:
-        attend = _attend_with_installed_flash(backend)
-        if backend in FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD:
-            attend_with_output_cache = _attend_with_installed_flash_and_output_cache(backend)
-    else:
-        raise ValueError(
-            f"H3 --fsdp-attention-backend {backend!r} is not supported: choose native "
-            f"or one of {sorted(INSTALLED_FLASH_ATTN)}"
-        )
+    attend = resolve_native_attention_kernel(backend, family="H3")
+    attend_with_output_cache = (
+        _attend_with_installed_flash_and_output_cache(backend)
+        if backend in FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD
+        else None
+    )
     for module in model.modules():
         if isinstance(module, modeling.Attention):
             module.attend = attend
             module.attend_with_output_cache = attend_with_output_cache
-
-
-def _attend_with_installed_flash(backend: str) -> Callable[..., torch.Tensor]:
-    """The installed flash-attn package ``backend`` names, as an ``Attention.attend`` kernel."""
-    package = importlib.import_module(INSTALLED_FLASH_ATTN[backend][0])
-
-    def attend(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        # read at each call: deterministic mode replaces the package's function
-        out = package.flash_attn_func(q=query, k=key, v=value)
-        # flash-attn 4 returns (out, lse)
-        return out[0] if isinstance(out, tuple) else out
-
-    return attend
 
 
 class _FlashAttentionFromCache(torch.autograd.Function):

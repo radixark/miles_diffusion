@@ -57,7 +57,7 @@ def _load_train_core(new_metric_buffer=lambda *args, **kwargs: SimpleNamespace(r
     return namespace["_train_core"]
 
 
-def _actor(train_input, train_output, forwarded, **args):
+def _actor(train_input, train_output, forwarded, recompute_old=False, **args):
     lists = []  # the train_output_inputs object each forward received
     return SimpleNamespace(
         lists=lists,
@@ -83,7 +83,7 @@ def _actor(train_input, train_output, forwarded, **args):
         ),
         _forward_dtype=torch.float32,
         parallel_state=SimpleNamespace(dp_rank=0, dp_group=None),
-        loss_hooks=SimpleNamespace(train_input=train_input, train_output=train_output),
+        loss_hooks=SimpleNamespace(train_input=train_input, train_output=train_output, recompute_old=recompute_old),
         optimizer=SimpleNamespace(zero_grad=lambda set_to_none: None),
         global_step=0,
         _maybe_legacy_window_pad_len=lambda train_pairs, microbatch_ranges: None,
@@ -151,10 +151,17 @@ def test_without_the_hook_the_converted_pairs_train():
     assert output_pairs == pairs
 
 
-def test_the_recompute_passes_the_numbers_of_the_training_forwards_of_windows_1_on():
+@pytest.mark.parametrize(
+    "asked_by",
+    [
+        pytest.param({"diffusion_recompute_old_log_prob": True}, id="--diffusion-recompute-old-log-prob"),
+        pytest.param({"recompute_old": True}, id="the loss hooks"),
+    ],
+)
+def test_the_recompute_passes_the_numbers_of_the_training_forwards_of_windows_1_on(asked_by):
     pairs = [{"sample_index": index} for index in range(4)]
     forwarded = []
-    actor = _actor(None, lambda ctx, train_pairs, inputs: None, forwarded, diffusion_recompute_old_log_prob=True)
+    actor = _actor(None, lambda ctx, train_pairs, inputs: None, forwarded, **asked_by)
 
     _load_train_core()(actor, rollout_id=0, rollout_data={"train_data": pairs}, external_data={})
 

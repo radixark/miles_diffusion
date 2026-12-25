@@ -45,7 +45,7 @@ LTX-2.3, Cosmos3-Nano, and MiniMax H3 also appear in the
 | ------------------------------------------------------- | --------- | ----------------------------------------- |
 | [Stable Diffusion 3.5](models/sd3/sd3.md)                 | T2I       | Flow-GRPO + OCR, Flow-GRPO + HPSv2.1, Flow-GRPO + OCR & PickScore, DiffusionNFT + PickScore |
 | [Qwen-Image](models/qwen-image/qwen-image.md)             | T2I       | Flow-GRPO + PickScore (flow_grpo-aligned) |
-| [Qwen-Image 2.1](models/qwen-image/qwen-image-21.md)      | T2I       | Flow-GRPO + PickScore                     |
+| [Qwen-Image 2.1](models/qwen-image/qwen-image-21.md)      | T2I       | Flow-GRPO + PickScore, DiffusionART + PickScore |
 | [Wan2.2-T2V-A14B](models/wan/wan2-2.md)                   | T2V       | Flow-GRPO + PickScore, LoRA SFT           |
 | [LTX-2.3](models/ltx/ltx2.md)                             | T2V       | Flow-GRPO + PickScore                     |
 | [Cosmos3-Nano](models/cosmos/cosmos3.md)                   | T2I       | Flow-GRPO + PickScore                     |

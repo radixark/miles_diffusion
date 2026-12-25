@@ -96,6 +96,7 @@ def test_colocated_dover_pool_uses_the_managers_shared_slots(monkeypatch):
         pickscore_reward_colocate=False,
         hps_reward_colocate=False,
         hpsv3_reward_colocate=False,
+        geneval_reward_colocate=False,
         clap_reward_colocate=False,
         dover_reward_colocate=True,
         audiobox_reward_colocate=False,
