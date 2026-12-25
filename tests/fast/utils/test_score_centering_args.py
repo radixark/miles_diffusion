@@ -39,7 +39,8 @@ def _args(**overrides):
         (dict(loss_type="sft_loss"), "policy_loss"),
         (dict(loss_type="custom_loss"), "policy_loss"),
         (dict(diffusion_sde_type={"visual": "cps"}), "--diffusion-sde-type sde"),
-        (dict(diffusion_sde_type={"visual": "sde", "audio": "sde"}), "one stream on"),
+        (dict(diffusion_sde_type={"visual": "sde", "audio": "cps"}), "--diffusion-sde-type sde"),
+        (dict(diffusion_log_prob_weight={"visual": 0.5, "audio": 0.5}), "--diffusion-log-prob-weight"),
         (dict(sde_step_backend_path="my.Backend"), "default SDE step backend"),
         (dict(diffusion_debug_mode=False), "--diffusion-debug-mode"),
         (dict(diffusion_recompute_old_log_prob=True), "--diffusion-recompute-old-log-prob"),
@@ -53,6 +54,11 @@ def test_rejects_setups_outside_the_gaussian_closed_form(overrides, match):
 
 def test_accepts_the_flow_grpo_sde_setup():
     validate_score_centering_args(_args())
+
+
+def test_accepts_multi_stream_flow_sde_setup():
+    """Exact joint Gaussian score centering supports multiple stock flow-SDE streams."""
+    validate_score_centering_args(_args(diffusion_sde_type={"visual": "sde", "audio": "sde"}))
 
 
 def test_accepts_an_ode_stream_next_to_the_sde_stream():

@@ -8,14 +8,19 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from miles.backends.fsdp_utils.loss_hub.score_centering import score_centering_term
+from miles.backends.fsdp_utils.loss_hub.score_centering import (
+    score_centering_term,
+    score_centering_term_multistream,
+)
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.backends.fsdp_utils.metrics import (
     record_prev_mean_diff_over_noise_std,
     record_rollout_train_abs_diff,
     shape_metric_keys,
 )
+from miles.streams.view import LogicalStreamView, active_stream_groups, iter_stream_views
 from miles.utils.metric_buffer import MetricBuffer
+from miles.streams.groups import StreamGroup
 from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
 
 if TYPE_CHECKING:
@@ -68,12 +73,22 @@ def flow_grpo_batch(
     log_prob_rollout = (
         stack_train_pair_field(batch, "log_prob_rollout", device) if "log_prob_rollout" in batch[0] else None
     )
-    advantage = torch.tensor(
-        [float(pair["advantage"]) for pair in batch],
-        device=device,
-        dtype=torch.float32,
-    )
-    advantage = torch.clamp(advantage, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+    if isinstance(batch[0]["advantage"], dict):
+        advantage: torch.Tensor | dict[str, torch.Tensor] = {
+            group_name: torch.clamp(
+                torch.tensor([float(pair["advantage"][group_name]) for pair in batch], device=device, dtype=torch.float32),
+                -args.diffusion_adv_clip_max,
+                args.diffusion_adv_clip_max,
+            )
+            for group_name in batch[0]["advantage"]
+        }
+    else:
+        advantage = torch.tensor(
+            [float(pair["advantage"]) for pair in batch],
+            device=device,
+            dtype=torch.float32,
+        )
+        advantage = torch.clamp(advantage, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
 
     guidance_scale = args.diffusion_guidance_scale
     true_cfg_scale = args.diffusion_true_cfg_scale
@@ -217,7 +232,6 @@ def flow_grpo_loss_formula(
 
     step_outs = sde_step_logprob_by_stream(new_pred, scored_latents)
     log_prob_new_by_stream = {stream_name: step_out.log_prob for stream_name, step_out in step_outs.items()}
-    log_prob_new = _combine_streams(log_prob_new_by_stream, stream_weights)
 
     if write_old_log_prob:
         per_pair_log_probs = zip(*log_prob_new_by_stream.values(), strict=True)
@@ -233,12 +247,6 @@ def flow_grpo_loss_formula(
         if old_log_prob_from_new
         else prepared.extras["log_prob_old"]
     )
-    log_prob_old = _combine_streams(log_prob_old_by_stream, stream_weights)
-    ratio = torch.exp(log_prob_new - log_prob_old)
-    unclipped = -prepared.advantage * ratio
-    clipped = -prepared.advantage * torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
-    per_pair_loss = torch.maximum(unclipped, clipped)
-
     rollout_prev_means = {}
     for stream_name, step_out in step_outs.items():
         rollout_prev_mean = stack_train_pair_rollout_debug(batch, "rollout_step_prev_sample_mean", stream_name)
@@ -246,71 +254,168 @@ def flow_grpo_loss_formula(
             rollout_prev_means[stream_name] = rollout_prev_mean.to(
                 device=step_out.prev_mean.device, dtype=torch.float32
             )
-    if args.diffusion_score_centering:
-        # The closed form is one stream's Gaussian.
-        ((stream_name, step_out),) = step_outs.items()
-        per_pair_loss = per_pair_loss + score_centering_term(
-            batch,
-            step_out,
-            rollout_prev_means.get(stream_name),
-            stream_name=stream_name,
-            next_latents=next_latents[stream_name],
-            log_ratio=log_prob_new - log_prob_old,
-            advantage=prepared.advantage,
-            clip_range=clip_range,
-            loss_dtype=per_pair_loss.dtype,
-            metrics=metrics,
-        )
-    loss_sum = per_pair_loss.sum()
-    bsz = len(batch)
 
-    kl_sum = loss_sum.new_zeros(())
-    kl_sum_by_stream = {}
+    ref_step_outs: dict[str, SdeStepOutput] = {}
     if positive_kl_betas:
         if ref_pred is None:
             raise ValueError("Flow-GRPO KL requires a reference DiT forward; set --ref-mode lora_base or ref")
         ref_step_outs = sde_step_logprob_by_stream(
             ref_pred, [stream_name for stream_name in positive_kl_betas if stream_name in scored_latents]
         )
-        for stream_name in positive_kl_betas:
-            step_out = step_outs.get(stream_name)
-            if step_out is not None:
-                kl_per_pair = ((step_out.prev_mean - ref_step_outs[stream_name].prev_mean) ** 2).mean(
-                    dim=tuple(range(1, step_out.prev_mean.ndim)),
-                    keepdim=True,
-                ) / (2 * step_out.std_dev_t**2)
+
+    groups = active_stream_groups(args, tuple(scored_latents), default_flatten=True)
+    bsz = len(batch)
+    total_loss_sum: torch.Tensor | None = None
+    total_policy_loss_sum: torch.Tensor | None = None
+    kl_sum_by_stream: dict[str, torch.Tensor] = {}
+    covered_kl_streams: set[str] = set()
+
+    def _stream_kl_sum(stream_name: str) -> torch.Tensor:
+        if stream_name in kl_sum_by_stream:
+            return kl_sum_by_stream[stream_name]
+        step_out = step_outs.get(stream_name)
+        if step_out is not None:
+            kl_per_pair = ((step_out.prev_mean - ref_step_outs[stream_name].prev_mean) ** 2).mean(
+                dim=tuple(range(1, step_out.prev_mean.ndim)),
+                keepdim=True,
+            ) / (2 * step_out.std_dev_t**2)
+        else:
+            velocity_diff = new_pred[stream_name].float() - ref_pred[stream_name].float()
+            kl_per_pair = (velocity_diff**2).mean(dim=tuple(range(1, velocity_diff.ndim)))
+        kl_sum_by_stream[stream_name] = kl_per_pair.sum()
+        return kl_sum_by_stream[stream_name]
+
+    log_prob_new_first: torch.Tensor | None = None
+    log_prob_old_first: torch.Tensor | None = None
+
+    for group, _view, group_adv, suffix in iter_stream_views(groups, prepared.advantage):
+        scored_in_group = tuple(s for s in group.streams if s in scored_latents)
+        if not scored_in_group:
+            continue
+        scored_view = LogicalStreamView(StreamGroup(group.name, scored_in_group))
+        if args.diffusion_log_prob_weight is not None:
+            if len(groups) > 1:
+                raise ValueError(
+                    "--diffusion-log-prob-weight is only valid when scored streams share one joint ratio "
+                    "(--stream-mode flatten); use --stream-loss-weight with --stream-mode separate"
+                )
+            g_weights = {s: args.diffusion_log_prob_weight[s] for s in scored_in_group}
+            log_prob_new = _combine_streams(log_prob_new_by_stream, g_weights)
+            log_prob_old = _combine_streams(log_prob_old_by_stream, g_weights)
+        elif len(scored_in_group) == 1:
+            s0 = scored_in_group[0]
+            log_prob_new = log_prob_new_by_stream[s0]
+            log_prob_old = log_prob_old_by_stream[s0]
+        else:
+            g_weights = _stream_weights({s: scored_latents[s] for s in scored_in_group})
+            log_prob_new = _combine_streams(log_prob_new_by_stream, g_weights)
+            log_prob_old = _combine_streams(log_prob_old_by_stream, g_weights)
+
+        if log_prob_new_first is None:
+            log_prob_new_first = log_prob_new
+            log_prob_old_first = log_prob_old
+
+        ratio = torch.exp(log_prob_new - log_prob_old)
+        unclipped = -group_adv * ratio
+        clipped = -group_adv * torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
+        per_pair_loss = torch.maximum(unclipped, clipped)
+
+        if args.diffusion_score_centering:
+            sc_suffix = suffix if getattr(args, "stream_groups", None) else None
+            if len(scored_in_group) == 1:
+                s0 = scored_in_group[0]
+                per_pair_loss = per_pair_loss + score_centering_term(
+                    batch,
+                    step_outs[s0],
+                    rollout_prev_means.get(s0),
+                    stream_name=s0,
+                    next_latents=next_latents[s0],
+                    log_ratio=log_prob_new - log_prob_old,
+                    advantage=group_adv,
+                    clip_range=clip_range,
+                    loss_dtype=per_pair_loss.dtype,
+                    metrics=metrics,
+                    metric_suffix=sc_suffix,
+                )
             else:
-                # An ode stream steps without noise, so its transition has no Gaussian to compare.
-                velocity_diff = new_pred[stream_name].float() - ref_pred[stream_name].float()
-                kl_per_pair = (velocity_diff**2).mean(dim=tuple(range(1, velocity_diff.ndim)))
-            kl_sum_by_stream[stream_name] = kl_per_pair.sum()
-        kl_sum = functools.reduce(torch.add, kl_sum_by_stream.values())
-        loss_sum = loss_sum + functools.reduce(
-            torch.add, (beta * kl_sum_by_stream[stream_name] for stream_name, beta in positive_kl_betas.items())
+                per_pair_loss = per_pair_loss + score_centering_term_multistream(
+                    batch,
+                    view=scored_view,
+                    step_outs=step_outs,
+                    rollout_prev_means=rollout_prev_means,
+                    next_latents=next_latents,
+                    log_ratio=log_prob_new - log_prob_old,
+                    advantage=group_adv,
+                    clip_range=clip_range,
+                    loss_dtype=per_pair_loss.dtype,
+                    metrics=metrics,
+                    metric_suffix=sc_suffix,
+                )
+
+        group_policy_sum = per_pair_loss.sum()
+        group_loss_sum = group_policy_sum
+        group_kl_sum = group_policy_sum.new_zeros(())
+        for s in group.streams:
+            if s in positive_kl_betas:
+                covered_kl_streams.add(s)
+                s_kl = _stream_kl_sum(s)
+                group_kl_sum = group_kl_sum + s_kl
+                group_loss_sum = group_loss_sum + positive_kl_betas[s] * s_kl
+
+        weighted_group_loss = group.loss_weight * group_loss_sum if group.loss_weight != 1.0 else group_loss_sum
+        total_loss_sum = weighted_group_loss if total_loss_sum is None else total_loss_sum + weighted_group_loss
+        total_policy_loss_sum = (
+            group_policy_sum if total_policy_loss_sum is None else total_policy_loss_sum + group_policy_sum
         )
+
+        with torch.no_grad():
+            metrics.emit_mean("loss_abs_mean", total=per_pair_loss.abs().sum(), count=bsz)
+            metrics.emit_mean("adv_abs_mean", total=group_adv.abs().sum(), count=bsz)
+            metrics.emit_mean("ratio_abs_minus_1", total=(ratio - 1.0).abs().sum(), count=bsz)
+            metrics.emit_mean("approx_kl", total=0.5 * ((log_prob_new - log_prob_old) ** 2).sum(), count=bsz)
+            metrics.emit_mean("clipfrac", total=(torch.abs(ratio - 1.0) > clip_range).float().sum(), count=bsz)
+            log_prob_abs_diff_sum = torch.abs(log_prob_new - log_prob_old).sum()
+            metrics.emit_mean("log_prob_mean_abs_diff", total=log_prob_abs_diff_sum, count=bsz)
+            if len(ctx.models) > 1:
+                metrics.emit_mean(
+                    f"log_prob_mean_abs_diff_{prepared.component_name}",
+                    total=log_prob_abs_diff_sum,
+                    count=bsz,
+                )
+            if suffix is not None and getattr(args, "stream_groups", None):
+                metrics.emit_mean(f"loss_{suffix}", total=group_loss_sum, count=bsz)
+                metrics.emit_mean(f"policy_loss_{suffix}", total=group_policy_sum, count=bsz)
+                metrics.emit_mean(f"adv_abs_mean_{suffix}", total=group_adv.abs().sum(), count=bsz)
+                metrics.emit_mean(f"ratio_abs_minus_1_{suffix}", total=(ratio - 1.0).abs().sum(), count=bsz)
+                metrics.emit_mean(f"approx_kl_{suffix}", total=0.5 * ((log_prob_new - log_prob_old) ** 2).sum(), count=bsz)
+                metrics.emit_mean(f"clipfrac_{suffix}", total=(torch.abs(ratio - 1.0) > clip_range).float().sum(), count=bsz)
+                if len(scored_in_group) > 1:
+                    metrics.emit_mean(f"log_prob_mean_abs_diff_{suffix}", total=log_prob_abs_diff_sum, count=bsz)
+                    if positive_kl_betas:
+                        metrics.emit_mean(f"kl_loss_{suffix}", total=group_kl_sum, count=bsz)
+
+    # Any ODE / non-group stream with positive KL beta (e.g. an audio stream regularized while visual is scored).
+    extra_kl_streams = [s for s in positive_kl_betas if s not in covered_kl_streams]
+    for s in extra_kl_streams:
+        s_kl = _stream_kl_sum(s)
+        total_loss_sum = total_loss_sum + positive_kl_betas[s] * s_kl
+
+    loss_sum = total_loss_sum
+    kl_sum = (
+        functools.reduce(torch.add, kl_sum_by_stream.values())
+        if kl_sum_by_stream
+        else loss_sum.new_zeros(())
+    )
 
     with torch.no_grad():
         metrics.emit_mean("loss", total=loss_sum, count=bsz)
-        metrics.emit_mean("policy_loss", total=per_pair_loss.sum(), count=bsz)
+        metrics.emit_mean("policy_loss", total=total_policy_loss_sum, count=bsz)
         metrics.emit_mean("kl_loss", total=kl_sum, count=bsz)
         if len(prepared.latents) > 1:
             for stream_name, stream_kl_sum in kl_sum_by_stream.items():
                 metrics.emit_mean(f"kl_loss_{stream_name}", total=stream_kl_sum, count=bsz)
-        metrics.emit_mean("loss_abs_mean", total=per_pair_loss.abs().sum(), count=bsz)
-        metrics.emit_mean("adv_abs_mean", total=prepared.advantage.abs().sum(), count=bsz)
-        metrics.emit_mean("ratio_abs_minus_1", total=(ratio - 1.0).abs().sum(), count=bsz)
-        metrics.emit_mean("approx_kl", total=0.5 * ((log_prob_new - log_prob_old) ** 2).sum(), count=bsz)
-        metrics.emit_mean("clipfrac", total=(torch.abs(ratio - 1.0) > clip_range).float().sum(), count=bsz)
-        metrics.emit_mean("log_prob_new_idx_0", total=log_prob_new[0], count=1)
-        metrics.emit_mean("log_prob_old_idx_0", total=log_prob_old[0], count=1)
-        log_prob_abs_diff_sum = torch.abs(log_prob_new - log_prob_old).sum()
-        metrics.emit_mean("log_prob_mean_abs_diff", total=log_prob_abs_diff_sum, count=bsz)
-        if len(ctx.models) > 1:
-            metrics.emit_mean(
-                f"log_prob_mean_abs_diff_{prepared.component_name}",
-                total=log_prob_abs_diff_sum,
-                count=bsz,
-            )
+        metrics.emit_mean("log_prob_new_idx_0", total=log_prob_new_first[0], count=1)
+        metrics.emit_mean("log_prob_old_idx_0", total=log_prob_old_first[0], count=1)
         # Compare against the original rollout log-prob because recompute can replace log_prob_old.
         shape_keys = shape_metric_keys(
             "log_prob_mean_abs_diff",
@@ -319,9 +424,10 @@ def flow_grpo_loss_formula(
             num_frames=args.diffusion_num_frames_bucket_list,
         )
         if shape_keys:
+            log_prob_new_all = _combine_streams(log_prob_new_by_stream, stream_weights)
             log_prob_rollout = _combine_streams(prepared.extras["log_prob_rollout"], stream_weights)
             for key in shape_keys:
-                metrics.emit_mean(key, total=torch.abs(log_prob_new - log_prob_rollout).sum(), count=bsz)
+                metrics.emit_mean(key, total=torch.abs(log_prob_new_all - log_prob_rollout).sum(), count=bsz)
 
         # Every stream reports under the same keys: a mean over the streams' pairs or elements, a max over all.
         multi_stream = len(prepared.latents) > 1

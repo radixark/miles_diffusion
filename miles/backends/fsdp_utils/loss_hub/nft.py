@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
+from miles.streams.view import active_stream_groups, iter_stream_views
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
 
@@ -35,23 +36,57 @@ def nft_batch(
     device = ctx.device
     config = ctx.train_pipeline_config
     bsz = len(batch)
-    x0 = torch.stack([pair["x0"] for pair in batch]).to(device=device, dtype=torch.float32)
-    t = torch.tensor([float(pair["timestep"]) for pair in batch], device=device, dtype=torch.float32)
-    advantage = torch.tensor([float(pair["advantage"]) for pair in batch], device=device, dtype=torch.float32)
+    primary_stream = getattr(ctx.args, "primary_stream", None) or getattr(config, "primary_stream", "visual")
+
+    if isinstance(batch[0]["x0"], dict):
+        stream_names = list(batch[0]["x0"].keys())
+        x0_by_stream = {
+            s: torch.stack([pair["x0"][s] for pair in batch]).to(device=device, dtype=torch.float32)
+            for s in stream_names
+        }
+        t_by_stream = {
+            s: torch.tensor([float(pair["timestep"][s]) for pair in batch], device=device, dtype=torch.float32)
+            for s in stream_names
+        }
+    else:
+        stream_names = [primary_stream]
+        x0_by_stream = {
+            primary_stream: torch.stack([pair["x0"] for pair in batch]).to(device=device, dtype=torch.float32)
+        }
+        t_by_stream = {
+            primary_stream: torch.tensor([float(pair["timestep"]) for pair in batch], device=device, dtype=torch.float32)
+        }
+
+    if isinstance(batch[0]["advantage"], dict):
+        advantage: torch.Tensor | dict[str, torch.Tensor] = {
+            group_name: torch.tensor(
+                [float(pair["advantage"][group_name]) for pair in batch], device=device, dtype=torch.float32
+            )
+            for group_name in batch[0]["advantage"]
+        }
+    else:
+        advantage = torch.tensor([float(pair["advantage"]) for pair in batch], device=device, dtype=torch.float32)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]
     pos_cond = config.collate_cond_for_sample_batch(pos_list, device, pad_to_len=pad_to_len)
 
-    noise_generator = torch.Generator(device=device).manual_seed(
-        stable_hash("nft_corrupt", int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
-    )
-    xt = corrupt(x0, t, sample_noise(x0, generator=noise_generator))
-    # NFT trains the visual stream alone, so the pair carries no other stream.
+    latents: dict[str, torch.Tensor] = {}
+    timesteps_for_model: dict[str, torch.Tensor] = {}
+    for s in stream_names:
+        seed_parts = (
+            ("nft_corrupt", int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank)
+            if s == primary_stream
+            else ("nft_corrupt", int(ctx.args.seed), ctx.rollout_id, microbatch_id, ctx.dp_rank, s)
+        )
+        noise_generator = torch.Generator(device=device).manual_seed(stable_hash(*seed_parts))
+        latents[s] = corrupt(x0_by_stream[s], t_by_stream[s], sample_noise(x0_by_stream[s], generator=noise_generator))
+        timesteps_for_model[s] = config.process_sigma_as_timesteps_input(t_by_stream[s])
+
     return PreparedBatch(
-        latents={"visual": xt},
-        timesteps={"visual": t},
-        timesteps_for_model={"visual": config.process_sigma_as_timesteps_input(t)},
+        latents=latents,
+        timesteps=t_by_stream,
+        timesteps_for_model=timesteps_for_model,
         model=model,
         component_name=component_name,
         guidance_scale=0.0,
@@ -62,7 +97,7 @@ def nft_batch(
         neg_cond=None,
         joint_cond=None,
         advantage=advantage,
-        extras={"x0": x0},
+        extras={"x0": x0_by_stream if len(stream_names) > 1 else x0_by_stream[primary_stream]},
     )
 
 
@@ -142,48 +177,87 @@ def nft_loss_formula(
     beta = args.diffusion_nft_beta
     adv_clip_max = args.diffusion_adv_clip_max
     use_adaptive = args.diffusion_nft_adaptive_weight
+    primary_stream = getattr(args, "primary_stream", "visual")
 
-    x0 = prepared.extras["x0"]
-    t = prepared.timesteps["visual"]
-    t_exp = t.view(len(batch), *([1] * (x0.ndim - 1)))
-    r = nft_r_from_advantages(prepared.advantage, adv_clip_max=adv_clip_max)
-    pos_loss, neg_loss = nft_branch_losses(
-        x0=x0,
-        xt=prepared.latents["visual"],
-        t_exp=t_exp,
-        new_pred=new_pred["visual"],
-        old_pred=old_pred["visual"],
-        beta=beta,
-        use_adaptive=use_adaptive,
-    )
-    r_b = r.to(dtype=pos_loss.dtype)
-    per_pair = (r_b * pos_loss / beta + (1.0 - r_b) * neg_loss / beta) * adv_clip_max
-    kl = None
-    kl_beta = args.diffusion_kl_beta[args.primary_stream]
-    if kl_beta > 0:
-        kl = ((new_pred[args.primary_stream] - ref_pred[args.primary_stream]) ** 2).mean(dim=tuple(range(1, x0.ndim)))
-        per_pair = per_pair + kl_beta * kl
-    loss_sum = per_pair.sum()
+    raw_x0 = prepared.extras["x0"]
+    x0_by_stream = raw_x0 if isinstance(raw_x0, dict) else {primary_stream: raw_x0}
+    groups = active_stream_groups(args, tuple(x0_by_stream))
+    bsz = len(batch)
+    num_timesteps = batch[0]["nft_num_timesteps"]
 
+    total_loss_sum: torch.Tensor | None = None
+    for group, view, group_adv, suffix in iter_stream_views(groups, prepared.advantage):
+        x0 = view.cat_tensor(x0_by_stream)
+        xt = view.cat_tensor(prepared.latents)
+        t_exp = view.cat_broadcast(prepared.timesteps, prepared.latents)
+        new_v = view.cat_tensor(new_pred)
+        old_v = view.cat_tensor(old_pred)
+        r = nft_r_from_advantages(group_adv, adv_clip_max=adv_clip_max)
+        pos_loss, neg_loss = nft_branch_losses(
+            x0=x0,
+            xt=xt,
+            t_exp=t_exp,
+            new_pred=new_v,
+            old_pred=old_v,
+            beta=beta,
+            use_adaptive=use_adaptive,
+        )
+        r_b = r.to(dtype=pos_loss.dtype)
+        per_pair = (r_b * pos_loss / beta + (1.0 - r_b) * neg_loss / beta) * adv_clip_max
+
+        kl = None
+        kl_betas = {s: float(args.diffusion_kl_beta.get(s, 0.0)) for s in group.streams}
+        if any(b > 0 for b in kl_betas.values()):
+            if ref_pred is None:
+                raise ValueError("DiffusionNFT KL requires a reference DiT forward; set --ref-mode lora_base or ref")
+            if view.is_singleton:
+                s0 = group.streams[0]
+                kl = ((new_pred[s0] - ref_pred[s0]) ** 2).mean(dim=tuple(range(1, x0.ndim)))
+                per_pair = per_pair + kl_betas[s0] * kl
+            else:
+                per_stream_kl = {
+                    s: ((new_pred[s] - ref_pred[s]) ** 2).reshape(bsz, -1).mean(dim=1) for s in group.streams
+                }
+                weighted_kl = {s: kl_betas[s] * per_stream_kl[s] for s in group.streams}
+                kl = view.combine_mean_scalar(per_stream_kl, x0_by_stream)
+                per_pair = per_pair + view.combine_mean_scalar(weighted_kl, x0_by_stream)
+
+        group_loss_sum = per_pair.sum()
+        weighted_group = group.loss_weight * group_loss_sum if group.loss_weight != 1.0 else group_loss_sum
+        total_loss_sum = weighted_group if total_loss_sum is None else total_loss_sum + weighted_group
+
+        with torch.no_grad():
+            t_mean_per_pair = view.combine_mean_scalar(prepared.timesteps, prepared.latents)
+            metrics.emit_mean("nft_r_mean", total=r.sum(), count=bsz)
+            metrics.emit_mean("nft_pos_loss", total=pos_loss.sum(), count=bsz)
+            metrics.emit_mean("nft_neg_loss", total=neg_loss.sum(), count=bsz)
+            metrics.emit_mean("nft_adv_mean", total=group_adv.sum(), count=bsz)
+            metrics.emit_mean("nft_t_mean", total=t_mean_per_pair.sum(), count=bsz)
+            metrics.emit_mean("adv_abs_mean", total=group_adv.abs().sum(), count=bsz)
+            if kl is not None:
+                metrics.emit_mean("kl_loss", total=kl.sum(), count=bsz)
+            if suffix is not None:
+                metrics.emit_mean(f"loss_{suffix}", total=group_loss_sum * num_timesteps, count=bsz)
+                metrics.emit_mean(f"nft_loss_{suffix}", total=group_loss_sum * num_timesteps, count=bsz)
+                metrics.emit_mean(f"nft_loss_per_pair_{suffix}", total=group_loss_sum, count=bsz)
+                metrics.emit_mean(f"nft_r_mean_{suffix}", total=r.sum(), count=bsz)
+                metrics.emit_mean(f"nft_pos_loss_{suffix}", total=pos_loss.sum(), count=bsz)
+                metrics.emit_mean(f"nft_neg_loss_{suffix}", total=neg_loss.sum(), count=bsz)
+                metrics.emit_mean(f"nft_adv_mean_{suffix}", total=group_adv.sum(), count=bsz)
+                metrics.emit_mean(f"nft_t_mean_{suffix}", total=t_mean_per_pair.sum(), count=bsz)
+                metrics.emit_mean(f"adv_abs_mean_{suffix}", total=group_adv.abs().sum(), count=bsz)
+                if kl is not None:
+                    metrics.emit_mean(f"kl_loss_{suffix}", total=kl.sum(), count=bsz)
+
+    assert total_loss_sum is not None
     with torch.no_grad():
-        num_timesteps = batch[0]["nft_num_timesteps"]
-        per_pair_total = per_pair.sum()
-        bsz = len(batch)
-        metrics.emit_mean("loss", total=per_pair_total * num_timesteps, count=bsz)
-        metrics.emit_mean("nft_loss", total=per_pair_total * num_timesteps, count=bsz)
-        metrics.emit_mean("nft_loss_per_pair", total=per_pair_total, count=bsz)
-        metrics.emit_mean("nft_r_mean", total=r.sum(), count=bsz)
-        metrics.emit_mean("nft_pos_loss", total=pos_loss.sum(), count=bsz)
-        metrics.emit_mean("nft_neg_loss", total=neg_loss.sum(), count=bsz)
-        metrics.emit_mean("nft_adv_mean", total=prepared.advantage.sum(), count=bsz)
-        metrics.emit_mean("nft_t_mean", total=t.sum(), count=bsz)
+        metrics.emit_mean("loss", total=total_loss_sum * num_timesteps, count=bsz)
+        metrics.emit_mean("nft_loss", total=total_loss_sum * num_timesteps, count=bsz)
+        metrics.emit_mean("nft_loss_per_pair", total=total_loss_sum, count=bsz)
         metrics.emit_mean(
             "nft_num_timesteps",
             total=torch.tensor(float(num_timesteps), device=ctx.device, dtype=torch.float32),
             count=1,
         )
-        metrics.emit_mean("adv_abs_mean", total=prepared.advantage.abs().sum(), count=bsz)
-        if kl is not None:
-            metrics.emit_mean("kl_loss", total=kl.sum(), count=bsz)
 
-    return loss_sum
+    return total_loss_sum

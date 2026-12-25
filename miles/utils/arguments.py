@@ -113,17 +113,7 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     supervised = args.fsdp_supervised_streams
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
-        if supervised is not None:
-            return supervised
-        if args.primary_stream == "visual" and not args.forward_extra_streams:
-            return ["visual", "audio"]
-        return list(streams)
-    primary_only = args.loss_type in ("nft", "art")
-    if primary_only and supervised is None and len(streams) > 1:
-        raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
-            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
-        )
+        return list(streams) if supervised is None else supervised
     if supervised is None:
         if len(streams) > 1:
             raise ValueError(
@@ -136,11 +126,6 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
         raise ValueError(
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
-        )
-    if primary_only and supervised != [args.primary_stream]:
-        raise ValueError(
-            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
-            f"{args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -1728,9 +1713,44 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / geneval / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
-                "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
-                "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
+                help=(
+                    "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
+                    "clap / dover / audiobox / custom_api / openai_api / none), a weighted sum "
+                    "(e.g. '0.6*pickscore+0.4*clap'), or per-group assignments for multi-stream separate/flatten RL "
+                    "(e.g. 'visual=pickscore,audio=clap' or 'joint=0.6*pickscore+0.4*clap'). Ignored when "
+                    "--custom-rm-path is set."
+                ),
+            )
+            parser.add_argument(
+                "--stream-mode",
+                type=str,
+                choices=["separate", "flatten"],
+                default=None,
+                help=(
+                    "Multi-stream RL / SFT / distillation grouping mode (required when --fsdp-supervised-streams "
+                    "has >1 stream): 'separate' treats each supervised stream as its own StreamGroup with its own "
+                    "reward/loss; 'flatten' concatenates all supervised streams into a single 'joint' StreamGroup."
+                ),
+            )
+            parser.add_argument(
+                "--stream-loss-weight",
+                type=str,
+                default=None,
+                help=(
+                    "Optional loss weight per StreamGroup: scalar float (e.g. '1.0') or comma-separated "
+                    "'group=weight' pairs (e.g. 'visual=1.0,audio=0.5' or 'joint=1.0'). Defaults to 1.0 per group."
+                ),
+            )
+            parser.add_argument(
+                "--stream-filter-policy",
+                type=str,
+                choices=["any", "all", "primary"],
+                default="any",
+                help=(
+                    "How check_reward_nonzero_std combines per-group variance checks when training multiple "
+                    "StreamGroups in separate mode: 'any' keeps a prompt group if any group has nonzero std "
+                    "(default), 'all' requires every group to have nonzero std, 'primary' checks only the primary stream."
+                ),
             )
             for rm_type in ("custom_api", "openai_api"):
                 parser.add_argument(
@@ -1747,8 +1767,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Some reward model may return a dict instead of a value, "
-                    "this is the key to extract the reward value from the dict. "
+                    "Key to extract from a dict-returning reward model: either a single key name (e.g. 'weighted') "
+                    "or per-group 'group=key' mappings (e.g. 'visual=aesthetic,audio=quality')."
                 ),
             )
             parser.add_argument(
@@ -2338,11 +2358,14 @@ def validate_score_centering_args(args) -> None:
     if args.loss_type != "policy_loss":
         raise ValueError("--diffusion-score-centering is only supported for policy_loss / Flow-GRPO")
     scored_sde_types = [sde_type for sde_type in args.diffusion_sde_type.values() if sde_type != "ode"]
-    if scored_sde_types != ["sde"] or args.sde_step_backend_path is not None:
+    if not scored_sde_types or any(t != "sde" for t in scored_sde_types) or args.sde_step_backend_path is not None:
         raise ValueError(
-            "--diffusion-score-centering closes one stream's Gaussian integral: it requires one stream on "
-            "--diffusion-sde-type sde with the default SDE step backend and any other stream on ode, got "
-            f"{args.diffusion_sde_type}"
+            "--diffusion-score-centering closes the Gaussian integral of flow-SDE steps: every scored stream must "
+            f"use --diffusion-sde-type sde with the default SDE step backend, got {args.diffusion_sde_type}"
+        )
+    if getattr(args, "diffusion_log_prob_weight", None) is not None:
+        raise ValueError(
+            "--diffusion-score-centering needs the unweighted joint Gaussian density; drop --diffusion-log-prob-weight"
         )
     if not args.diffusion_debug_mode:
         raise ValueError(
@@ -2482,15 +2505,16 @@ def _uses_nft_formula(args) -> bool:
 
 def validate_kl_beta_forms(args) -> None:
     """Reject a --diffusion-kl-beta the loss would not apply to the streams it is typed for."""
-    # NFT regularizes the primary stream alone: a beta named for another stream would be dropped, its reference
-    # forward still paid for.
+    supervised = set(args.fsdp_supervised_streams or (args.primary_stream,))
     unapplied = {
         stream_name: beta
         for stream_name, beta in args.diffusion_kl_beta.items()
-        if stream_name not in (None, args.primary_stream) and beta > 0
+        if stream_name is not None and stream_name not in supervised and beta > 0
     }
     if unapplied and _uses_nft_formula(args):
-        raise ValueError(f"the NFT loss regularizes the primary stream alone: got --diffusion-kl-beta {unapplied}")
+        raise ValueError(
+            f"the NFT loss regularizes supervised streams {sorted(supervised)}: got --diffusion-kl-beta {unapplied}"
+        )
     # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
     sde_types = set(args.diffusion_sde_type.values())
     if set(args.diffusion_kl_beta) != {None} or args.diffusion_kl_beta[None] <= 0:
@@ -2513,6 +2537,11 @@ def resolve_log_prob_weights(args) -> dict[str, float] | None:
         raise ValueError(
             f"--diffusion-log-prob-weight weighs the streams of the Flow-GRPO ratio; --loss-type {args.loss_type} "
             "has no Flow-GRPO ratio"
+        )
+    if getattr(args, "stream_mode", None) == "separate":
+        raise ValueError(
+            "--diffusion-log-prob-weight weighs streams inside a single joint Flow-GRPO ratio and cannot be used "
+            "with --stream-mode separate (each stream has its own independent ratio); use --stream-loss-weight instead"
         )
     # An ode stream has no log-prob, so the weights name the scored streams, each of them: one left out would not train.
     scored = tuple(stream_name for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode")
@@ -2948,7 +2977,7 @@ def miles_validate_args(args):
     if args.micro_batch_size_sample is not None:
         args.micro_batch_size = args.micro_batch_size_sample * args.micro_batch_size_tstep
 
-    if args.eval_reward_key is None:
+    if args.eval_reward_key is None and args.reward_key is not None and "=" not in args.reward_key:
         args.eval_reward_key = args.reward_key
 
     args.update_weight_target_modules = [
@@ -3385,11 +3414,13 @@ def miles_validate_args(args):
             "num_epoch is not set, but num_rollout is not set, " "please set --num-rollout or --num-epoch"
         )
 
+    from miles.streams.groups import active_reward_names, resolve_stream_groups
     from miles.plugins.registry import ALGORITHM_REGISTRY, REWARD_REGISTRY
 
+    args.stream_groups = resolve_stream_groups(args)
     ALGORITHM_REGISTRY.get(args.loss_type).validate_args(args)
-    if not getattr(args, "custom_rm_path", None) and getattr(args, "rm_type", None):
-        rm_plugin = REWARD_REGISTRY.maybe_get(str(args.rm_type).strip())
+    for rm_type in sorted(active_reward_names(args.stream_groups)):
+        rm_plugin = REWARD_REGISTRY.maybe_get(rm_type)
         if rm_plugin is not None:
             rm_plugin.validate_args(args)
     validate_plugin_arg_ownership(args)
@@ -3403,6 +3434,7 @@ def validate_plugin_arg_ownership(args) -> None:
     defaults = getattr(args, "_parser_defaults", None)
     if defaults is None:
         return
+    from miles.streams.groups import active_reward_names, parse_per_group_rm_type
     from miles.plugins.registry import (
         ALGORITHM_REGISTRY,
         MODEL_REGISTRY,
@@ -3414,12 +3446,17 @@ def validate_plugin_arg_ownership(args) -> None:
     is_weighted_mixture = bool(custom_rm_path and custom_rm_path.endswith("weighted_mixture_rm"))
 
     active_rewards: set[str] = set()
-    if not custom_rm_path and getattr(args, "rm_type", None):
-        active_rewards.add(str(args.rm_type).strip())
+    stream_groups = getattr(args, "stream_groups", None) or ()
+    if not custom_rm_path:
+        active_rewards.update(active_reward_names(stream_groups))
+        if not stream_groups and getattr(args, "rm_type", None):
+            for terms in parse_per_group_rm_type(args.rm_type).values():
+                active_rewards.update(name for name, _ in terms if name != "none")
     for ds in getattr(args, "eval_datasets", None) or ():
         ds_rm = getattr(ds, "rm_type", None)
         if ds_rm:
-            active_rewards.add(str(ds_rm).strip())
+            for terms in parse_per_group_rm_type(ds_rm).values():
+                active_rewards.update(name for name, _ in terms if name != "none")
     if is_weighted_mixture and getattr(args, "custom_rm_args", None):
         for term in str(args.custom_rm_args).split(","):
             name = term.strip().partition("=")[0].strip()
@@ -3428,7 +3465,7 @@ def validate_plugin_arg_ownership(args) -> None:
 
     exempt_rewards = bool(
         (custom_rm_path and not is_weighted_mixture)
-        or (not is_weighted_mixture and not getattr(args, "rm_type", None))
+        or (not is_weighted_mixture and not getattr(args, "rm_type", None) and not active_rewards)
     )
     active_algo = None if getattr(args, "loss_type", None) == "custom_loss" else getattr(args, "loss_type", None)
     _validate_ownership(

@@ -43,7 +43,7 @@ def prepare(args: ScriptArgs) -> str:
 def execute(args: ScriptArgs, data_dir: str) -> None:
     run_name = f"diffusion_grpo_ltx23{'_av' if args.audio else ''}_pickscore_{U.create_run_id()}"
     stream_args = (
-        "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio "
+        "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --stream-mode flatten "
         if args.audio
         else "--rollout-patch-group ltx "
     )

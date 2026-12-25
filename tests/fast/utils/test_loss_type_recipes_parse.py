@@ -139,7 +139,10 @@ def test_the_models_primary_stream_is_resolved_into_args(parse):
 def test_the_streams_the_models_forward_reads_are_resolved_into_args(parse, loss_type):
     """Rejecting custom_loss would lock out custom converters, which read the streams from Sample.extra_streams."""
     argv = ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", f"--loss-type {loss_type}")
-    assert parse(argv + ECHO_MODEL + " --fsdp-supervised-streams main,echo").forward_extra_streams == ["echo"]
+    assert (
+        parse(argv + ECHO_MODEL + " --fsdp-supervised-streams main,echo --stream-mode flatten").forward_extra_streams
+        == ["echo"]
+    )
     assert parse(argv).forward_extra_streams == []
 
 
@@ -209,7 +212,8 @@ def test_h3_names_the_checkpoint_component_of_the_tasks_dit(parse, monkeypatch):
 
     monkeypatch.setattr(train_pipeline_config, "get_train_pipeline_config_cls", lambda family: H3TrainPipelineConfig)
     sft = ARGV_BY_LOSS_TYPE["sft_loss"].replace(
-        "--fsdp-flow-shift 5", "--fsdp-flow-shift visual=8,audio=3 --diffusion-guidance-scale 1.0"
+        "--fsdp-flow-shift 5",
+        "--fsdp-flow-shift visual=8,audio=3 --stream-mode separate --diffusion-guidance-scale 1.0",
     )
     ref2va = sft.replace("--diffusion-task t2v", "--diffusion-task ref2va")
     t2va = sft.replace("--diffusion-task t2v", "--diffusion-task t2va")
@@ -324,7 +328,7 @@ def test_every_stream_of_the_run_gets_the_sde_settings(parse):
     """A stream missing from these maps raises a KeyError on the first rollout request or training step."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --diffusion-noise-level 0.4 --diffusion-model-family echo_model --fsdp-supervised-streams main,echo"
+        + " --diffusion-noise-level 0.4 --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --stream-mode flatten"
     )
     assert args.diffusion_sde_type == {"main": "sde", "echo": "sde"}
     assert args.diffusion_noise_level == {"main": 0.4, "echo": 0.4}
@@ -340,7 +344,7 @@ def test_an_extra_stream_differing_only_in_noise_level_is_sent_its_own(parse):
     level while the loss scores it at its own, and with no override nothing checks the echo."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --diffusion-noise-level main=0.7,echo=0.3"
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --stream-mode flatten --diffusion-noise-level main=0.7,echo=0.3"
     )
     assert args.rollout_extra_stream_sde_args == {
         "echo": {"rollout_sde_type": "sde", "rollout_noise_level": 0.3, "rollout_log_prob_no_const": False}
@@ -357,7 +361,8 @@ def test_the_sde_defaults_hold_for_every_stream(parse):
 def test_no_kl_beta_means_no_kl_on_any_stream_and_no_reference(parse):
     """A default that left a stream unresolved, or turned the reference on, would change every recipe without KL."""
     args = parse(
-        ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo"
+        ARGV_BY_LOSS_TYPE["policy_loss"]
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --stream-mode flatten"
     )
     assert args.diffusion_kl_beta == {"main": 0.0, "echo": 0.0}
     assert args.ref_mode == "none"
@@ -398,7 +403,7 @@ def test_one_kl_beta_covers_every_scored_stream(parse):
     """The recipes pass one positive beta; a rule against one beta over mixed forms must not catch scored streams."""
     args = parse(
         ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --diffusion-kl-beta 0.04 --use-lora"
+        + " --diffusion-model-family echo_model --fsdp-supervised-streams main,echo --stream-mode flatten --diffusion-kl-beta 0.04 --use-lora"
     )
     assert args.diffusion_kl_beta == {"main": 0.04, "echo": 0.04}
     assert args.ref_mode == "lora_base"
@@ -449,7 +454,7 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     monkeypatch.setattr(parse.config, "forward_extra_streams", ("echo",))
     if loss_type == "sft_loss":
         # SFT sends no rollout request, and supervises the streams of its dataset pairs.
-        assert parse(ARGV_BY_LOSS_TYPE[loss_type]).forward_extra_streams == ["echo"]
+        assert parse(ARGV_BY_LOSS_TYPE[loss_type] + " --stream-mode separate").forward_extra_streams == ["echo"]
         return
     args = parse(
         ARGV_BY_LOSS_TYPE[loss_type]
@@ -463,20 +468,28 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
 
 
 @pytest.mark.parametrize("loss_type", ["nft", "art"])
-def test_nft_and_art_train_the_primary_stream_alone(parse, loss_type):
-    """Their losses read the primary stream; a second supervised stream would be named, not trained."""
-    with pytest.raises(ValueError, match=f"--loss-type {loss_type} trains the primary stream alone"):
+@pytest.mark.parametrize("mode", ["separate", "flatten"])
+def test_nft_and_art_support_multi_stream_with_explicit_stream_mode(parse, loss_type, mode):
+    """NFT and DiffusionART support multi-stream training in separate and flatten modes with --stream-mode."""
+    args = parse(
+        ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + f" --fsdp-supervised-streams main,echo --stream-mode {mode}"
+    )
+    assert args.fsdp_supervised_streams == ["main", "echo"]
+    assert [g.streams for g in args.stream_groups] == (
+        [("main",), ("echo",)] if mode == "separate" else [("main", "echo")]
+    )
+    with pytest.raises(ValueError, match="requires explicit --stream-mode"):
         parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
-    with pytest.raises(
-        ValueError,
-        match=f"--loss-type {loss_type} trains the primary one alone: pass --fsdp-supervised-streams main",
-    ):
+    with pytest.raises(ValueError, match="name the ones the main objective trains"):
         parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
 
 
 @pytest.mark.parametrize("supervised", ["main", "main,echo"])
 def test_dmd2_distills_the_named_streams(parse, supervised):
-    argv = ARGV_BY_LOSS_TYPE["dmd2"] + ECHO_MODEL + ECHO_FLOW_SHIFT + f" --fsdp-supervised-streams {supervised}"
+    mode_flag = " --stream-mode separate" if "," in supervised else ""
+    argv = (
+        ARGV_BY_LOSS_TYPE["dmd2"] + ECHO_MODEL + ECHO_FLOW_SHIFT + f" --fsdp-supervised-streams {supervised}{mode_flag}"
+    )
     assert parse(argv).fsdp_supervised_streams == supervised.split(",")
 
 
@@ -498,7 +511,7 @@ def test_nft_rejects_a_kl_beta_named_for_a_stream_it_does_not_regularize(parse, 
         + ECHO_MODEL
         + " --fsdp-supervised-streams main --use-lora --diffusion-kl-beta "
     )
-    with pytest.raises(ValueError, match=r"NFT loss regularizes the primary stream alone: got .*\{'echo': 0.5\}"):
+    with pytest.raises(ValueError, match=r"NFT loss regularizes supervised streams .*\{'echo': 0.5\}"):
         parse(argv + "main=0,echo=0.5")
     assert parse(argv + "main=0.5,echo=0").diffusion_kl_beta == {"main": 0.5, "echo": 0.0}
 
@@ -548,8 +561,8 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
         ),
         pytest.param(
             "--diffusion-score-centering --diffusion-debug-mode --diffusion-model-family echo_model "
-            "--fsdp-supervised-streams main,echo",
-            "closes one stream's Gaussian integral",
+            "--fsdp-supervised-streams main,echo --stream-mode flatten --diffusion-sde-type main=sde,echo=cps",
+            "--diffusion-sde-type sde",
             id="the score-centering rules",
         ),
         pytest.param(

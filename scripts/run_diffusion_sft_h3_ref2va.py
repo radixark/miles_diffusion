@@ -85,6 +85,7 @@ def execute(args: ScriptArgs) -> None:
         "--diffusion-forward-dtype bf16 "
         # Each target stream samples sigmas on its own serving schedule: video shift 12, audio shift 3.
         "--fsdp-flow-shift visual=12,audio=3 "
+        "--stream-mode separate "
     )
 
     # The packed joint forward takes one sample per micro-batch.
