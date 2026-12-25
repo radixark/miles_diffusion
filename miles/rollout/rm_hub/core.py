@@ -110,6 +110,29 @@ class _StoredOutputRewardActor:
                 replace(output, audio=next(audios)) if isinstance(output.audio, StoredTensor) else output
                 for output in outputs
             ]
+        extra_stream_names = sorted(
+            {
+                name
+                for output in outputs
+                for name, val in output.extra_media.items()
+                if isinstance(val, StoredTensor)
+            }
+        )
+        for name in extra_stream_names:
+            stored_vals = [
+                output.extra_media[name]
+                for output in outputs
+                if isinstance(output.extra_media.get(name), StoredTensor)
+            ]
+            if not stored_vals:
+                continue
+            loaded = iter(self._reader.read(stored_vals))
+            outputs = [
+                replace(output, extra_media={**output.extra_media, name: next(loaded)})
+                if isinstance(output.extra_media.get(name), StoredTensor)
+                else output
+                for output in outputs
+            ]
         return self._scorer.score_batch(outputs, prompts)
 
 
@@ -150,13 +173,16 @@ class AsyncRewardActorPool:
             num_gpus_per_worker = COLOCATED_REWARD_GPU
         else:
             strategies = ["DEFAULT"] * num_workers
-        required_media = actor_cls.required_media
-        if not required_media or not required_media <= {"visual", "audio"}:
+        required_media = frozenset(actor_cls.required_media)
+        if not required_media or not all(isinstance(s, str) and s for s in required_media):
             raise TypeError(
-                f"{actor_cls.__name__}.required_media must name visual, audio or both; got {set(required_media)}"
+                f"{actor_cls.__name__}.required_media must be a non-empty set of stream names; "
+                f"got {set(required_media)}"
             )
+        self._required_media = required_media
         self._requires_visual = "visual" in required_media
         self._requires_audio = "audio" in required_media
+        self._required_extra = required_media - {"visual", "audio"}
         self._name = name
         if args.use_output_store:
             actor_kwargs = {"scorer_cls": actor_cls, "scorer_kwargs": actor_kwargs, "args": args}
@@ -212,12 +238,17 @@ class AsyncRewardActorPool:
     def _only_required_fields(self, output: GeneratedMedia) -> GeneratedMedia:
         """``output`` without the fields this pool's scorer does not require, so they neither cross Ray nor are read
         from the store."""
-        if self._requires_visual and output.visual is None:
-            raise ValueError(f"the {self._name} reward requires visual, but a sample generated none")
-        if self._requires_audio and output.audio is None:
-            raise ValueError(f"the {self._name} reward requires audio, but a sample generated none")
+        for stream_name in sorted(self._required_media):
+            if output.get_stream(stream_name) is None:
+                raise ValueError(f"the {self._name} reward requires {stream_name}, but a sample generated none")
+        extra_media = {k: output.extra_media[k] for k in self._required_extra if k in output.extra_media}
+        extra_media_metadata = {
+            k: output.extra_media_metadata[k] for k in self._required_extra if k in output.extra_media_metadata
+        }
         return replace(
             output,
             visual=output.visual if self._requires_visual else None,
             audio=output.audio if self._requires_audio else None,
+            extra_media=extra_media,
+            extra_media_metadata=extra_media_metadata,
         )

@@ -134,6 +134,45 @@ def _parse_tensor_or_list(
     return [deserialize_func(x) for x in value]
 
 
+_KNOWN_COND_KEYS = frozenset(
+    {
+        "txt_seq_lens",
+        "freqs_cis",
+        "img_shapes",
+        "encoder_hidden_states",
+        "context",
+        "audio_encoder_hidden_states",
+        "encoder_attention_mask",
+        "encoder_hidden_states_mask",
+        "audio_encoder_attention_mask",
+        "pooled_projections",
+        "h3_packed_layout",
+        "h3_token_tags",
+        "h3_reference_visual",
+        "h3_reference_audio",
+        "h3_reference_visual_timestep",
+        "h3_reference_audio_timestep",
+        "pos",
+        "mask",
+        "text_ids",
+        "text_mask",
+        "fps",
+    }
+)
+
+
+def _deserialize_tree(value: Any, *, deserialize_func: Callable[[Any], torch.Tensor | None]) -> Any:
+    if value is None:
+        return None
+    if _is_serialized_tensor(value):
+        return deserialize_func(value)
+    if isinstance(value, dict):
+        return {k: _deserialize_tree(v, deserialize_func=deserialize_func) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deserialize_tree(v, deserialize_func=deserialize_func) for v in value]
+    return value
+
+
 def _parse_cond_kwargs(
     data: dict[str, Any] | None,
     *,
@@ -141,6 +180,11 @@ def _parse_cond_kwargs(
 ) -> CondKwargs | None:
     if not data:
         return None
+    extra = {
+        k: _deserialize_tree(v, deserialize_func=deserialize_func)
+        for k, v in data.items()
+        if k not in _KNOWN_COND_KEYS
+    }
     return CondKwargs(
         txt_seq_lens=data.get("txt_seq_lens"),
         freqs_cis=[deserialize_func(x) for x in data.get("freqs_cis", [])],
@@ -177,6 +221,7 @@ def _parse_cond_kwargs(
         text_ids=deserialize_func(data.get("text_ids")),
         text_mask=deserialize_func(data.get("text_mask")),
         fps=data.get("fps"),
+        extra=extra,
     )
 
 
@@ -286,11 +331,23 @@ def _parse_extra_streams(
     }
 
 
+_EXTRA_STREAM_RESERVED_KEYS = frozenset(
+    {
+        "generated_output",
+        "rollout_log_probs",
+        "rollout_debug_tensors",
+        "dit_trajectory",
+        "rollout_sde_kernel",
+    }
+)
+
+
 def apply_rollout_image_response(
     sample: Sample,
     body: dict[str, Any],
     *,
     deserialize_func: Callable[[Any], torch.Tensor | None] = _default_deserialize_func,
+    primary_stream: str = "visual",
 ) -> Sample:
     """Fill ``sample`` fields from one ``RolloutImageResponse``-shaped dict (per-sample tensors, no batch dim)."""
     sample.request_id = body.get("request_id") or sample.request_id
@@ -305,17 +362,37 @@ def apply_rollout_image_response(
         deserialize_func = _store_deserialize_func(sample.rollout_store_ref, deserialize_func)
 
     generated_output = deserialize_func(body.get("generated_output"))
-    # a stored output gets its layout where it is read (read_generated_outputs)
-    sample.generated_output = (
-        generated_output
-        if isinstance(generated_output, StoredTensor)
-        else _normalize_generated_output(generated_output)
-    )
-    check_generated_resolution(sample)
-    # The waveform is the audio stream's decoded output; a pipeline without audio sends no such stream.
-    audio_stream = (body.get("extra_streams") or {}).get("audio") or {}
+    if isinstance(generated_output, StoredTensor):
+        normalized_primary = generated_output
+    elif primary_stream == "visual":
+        normalized_primary = _normalize_generated_output(generated_output)
+    else:
+        normalized_primary = generated_output
+
+    if primary_stream == "visual":
+        sample.generated_output = normalized_primary
+        check_generated_resolution(sample)
+    else:
+        sample.generated_output = None
+        if normalized_primary is not None:
+            sample.extra_generated_media[primary_stream] = normalized_primary
+
+    # Parse decoded outputs for every extra stream: "audio" into legacy fields, any other stream into extra_generated_media.
+    raw_extra = body.get("extra_streams") or {}
+    audio_stream = raw_extra.get("audio") or {}
     sample.generated_audio = deserialize_func(audio_stream.get("generated_output"))
     sample.audio_sample_rate = audio_stream.get("sample_rate")
+    for stream_name, stream_body in raw_extra.items():
+        if stream_name == "audio" or not isinstance(stream_body, dict):
+            continue
+        decoded = deserialize_func(stream_body.get("generated_output"))
+        if decoded is None:
+            continue
+        sample.extra_generated_media[stream_name] = decoded
+        meta = {k: v for k, v in stream_body.items() if k not in _EXTRA_STREAM_RESERVED_KEYS and v is not None}
+        if meta:
+            sample.extra_media_metadata[stream_name] = meta
+
     # Eval-mode rollout (rollout=False) sends no log_probs; train-mode always does.
     sample.rollout_log_probs = deserialize_func(body.get("rollout_log_probs"))
     sample.rollout_debug_tensors = _parse_rollout_debug_tensors(
@@ -324,7 +401,7 @@ def apply_rollout_image_response(
     )
     sample.denoising_env = _parse_denoising_env(body.get("denoising_env"), deserialize_func=deserialize_func)
     sample.dit_trajectory = _parse_dit_trajectory(body.get("dit_trajectory"), deserialize_func=deserialize_func)
-    sample.extra_streams = _parse_extra_streams(body.get("extra_streams"), deserialize_func=deserialize_func)
+    sample.extra_streams = _parse_extra_streams(raw_extra, deserialize_func=deserialize_func)
 
     if "inference_time_s" in body and body["inference_time_s"] is not None:
         sample.inference_time_s = float(body["inference_time_s"])
@@ -335,15 +412,19 @@ def apply_rollout_image_response(
 
 @ray.remote(num_cpus=1)
 class RolloutImageResponseParserActor:
-    def __init__(self) -> None:
+    def __init__(self, primary_stream: str = "visual") -> None:
         import httpx
 
+        self._primary_stream = primary_stream
         # Keep-alive off: a pooled connection reused as the server's 5s idle timeout fires dies mid-read
         self._client = httpx.Client(limits=httpx.Limits(max_keepalive_connections=0), timeout=httpx.Timeout(None))
 
     def apply_raw(self, samples: list[Sample], raw: bytes) -> list[Sample]:
         bodies = msgpack.unpackb(raw, raw=False)
-        return [apply_rollout_image_response(s, b) for s, b in zip(samples, bodies, strict=True)]
+        return [
+            apply_rollout_image_response(s, b, primary_stream=self._primary_stream)
+            for s, b in zip(samples, bodies, strict=True)
+        ]
 
     def fetch_and_apply(
         self, samples: list[Sample], router_url: str, payload: dict, max_retries: int = 60
@@ -378,4 +459,7 @@ class RolloutImageResponseParserActor:
                     raise
                 time.sleep(1)
         bodies = msgpack.unpackb(response.content, raw=False)
-        return [apply_rollout_image_response(s, b) for s, b in zip(samples, bodies, strict=True)]
+        return [
+            apply_rollout_image_response(s, b, primary_stream=self._primary_stream)
+            for s, b in zip(samples, bodies, strict=True)
+        ]
