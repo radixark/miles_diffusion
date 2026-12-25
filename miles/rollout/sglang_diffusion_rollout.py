@@ -81,7 +81,9 @@ def build_rollout_sampling_params(
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
         if args.use_output_store:
             sampling_params["rollout_return_outputs_via_store"] = True
-        if args.rm_type == "none" and args.custom_rm_path is None:
+        from miles.streams.groups import requires_decoded_media
+
+        if not requires_decoded_media(args, getattr(args, "stream_groups", None)):
             # No reward reads the decoded media, so the engine skips the VAE decode of training rollouts.
             sampling_params["rollout_return_generated_output"] = False
 
@@ -408,7 +410,15 @@ async def generate_and_rm_microgroup(
     # calculate the reward for the microgroup
     st = hooks.StageTimer()
     with st.stage("reward"):
-        rewards = await batched_async_rm(args, microgroup)
+        from miles.streams.reward_router import route_rewards
+
+        rewards = await route_rewards(
+            args,
+            microgroup,
+            getattr(args, "stream_groups", None),
+            evaluation=evaluation,
+            batched_rm_fn=batched_async_rm,
+        )
     st.attach(microgroup)
     for sample, reward in zip(microgroup, rewards, strict=True):
         sample.reward = reward
@@ -524,7 +534,15 @@ async def generate_and_rm_group(
 
     # for the rm that need the whole group, we will do the rm here
     if args.group_rm:
-        rewards = await batched_async_rm(args, group)
+        from miles.streams.reward_router import route_rewards
+
+        rewards = await route_rewards(
+            args,
+            group,
+            getattr(args, "stream_groups", None),
+            evaluation=evaluation,
+            batched_rm_fn=batched_async_rm,
+        )
         for sample, reward in zip(group, rewards, strict=False):
             sample.reward = reward
         await release_generated_outputs(state, group)
@@ -729,7 +747,12 @@ async def eval_rollout_single_dataset(
     reward_key = args.eval_reward_key
     return {
         dataset_config.name: {
-            "rewards": [sample.reward if not reward_key else sample.reward[reward_key] for sample in data],
+            "rewards": [
+                sample.reward[reward_key]
+                if (reward_key and isinstance(sample.reward, dict) and reward_key in sample.reward)
+                else sample.reward
+                for sample in data
+            ],
             "samples": data,
         }
     }

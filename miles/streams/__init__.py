@@ -1,4 +1,4 @@
-"""Multi-stream grouping primitive (stdlib-only)."""
+"""Multi-stream grouping, LogicalStreamView projection, and union reward routing."""
 
 from miles.streams.groups import StreamGroup
 

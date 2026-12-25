@@ -73,6 +73,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-train-iter-order sample_major "
         "--diffusion-model-family ltx_av "
         "--fsdp-supervised-streams visual,audio "
+        "--stream-mode flatten "
         "--diffusion-num-steps 24 "
         "--diffusion-output-num-frames 57 "
         "--diffusion-fps 24 "

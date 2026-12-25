@@ -192,6 +192,7 @@ def score_centering_term(
     clip_range: float,
     loss_dtype: torch.dtype,
     metrics: MetricBuffer,
+    metric_suffix: str | None = None,
 ) -> torch.Tensor:
     """Per-pair term to add to the clipped PPO loss for --diffusion-score-centering.
 
@@ -219,4 +220,77 @@ def score_centering_term(
     with torch.no_grad():
         for key, values in centering_metrics.items():
             metrics.emit_mean(key, total=values.sum(), count=len(batch))
+            if metric_suffix is not None:
+                metrics.emit_mean(f"{key}_{metric_suffix}", total=values.sum(), count=len(batch))
+    return advantage * (center - center.detach()).to(loss_dtype)
+
+
+def score_centering_term_multistream(
+    batch: list[dict],
+    *,
+    view,
+    step_outs: dict[str, SdeStepOutput],
+    rollout_prev_means: dict[str, torch.Tensor],
+    next_latents: dict[str, torch.Tensor],
+    log_ratio: torch.Tensor,
+    advantage: torch.Tensor,
+    clip_range: float,
+    loss_dtype: torch.dtype,
+    metrics: MetricBuffer,
+    metric_suffix: str | None = None,
+) -> torch.Tensor:
+    """Closed-form score centering over a flattened multi-stream joint Gaussian transition."""
+    prev_mean_parts = {}
+    rollout_prev_parts = {}
+    next_latent_parts = {}
+    rollout_noise_std_parts = {}
+    for s in view.streams:
+        step_out = step_outs[s]
+        rpm = rollout_prev_means.get(s)
+        rns = stack_train_pair_rollout_debug(batch, "rollout_step_noise_std_dev", s)
+        if rpm is None or rns is None:
+            raise ValueError(
+                f"--diffusion-score-centering needs rollout prev-sample means and noise stds for stream {s!r} "
+                "(run with --diffusion-debug-mode)"
+            )
+        if rpm.shape != step_out.prev_mean.shape:
+            raise ValueError(
+                f"Rollout prev-sample mean shape {tuple(rpm.shape)} does not match trainer prev-sample mean shape "
+                f"{tuple(step_out.prev_mean.shape)} for stream {s!r}"
+            )
+        prev_mean_parts[s] = step_out.prev_mean
+        rollout_prev_parts[s] = rpm
+        next_latent_parts[s] = next_latents[s]
+        device = step_out.prev_mean.device
+        bsz = step_out.prev_mean.shape[0]
+        ns = step_out.noise_std.float()
+        rns_dev = rns.to(device=device, dtype=torch.float32)
+        if not torch.allclose(ns, rns_dev.reshape(bsz, *([1] * (step_out.prev_mean.ndim - 1))), rtol=2e-5, atol=1e-8):
+            raise ValueError(
+                f"Score centering needs trainer and rollout SDE steps for stream {s!r} to share one transition covariance"
+            )
+        rollout_noise_std_parts[s] = rns_dev.reshape(bsz, 1).expand(bsz, step_out.prev_mean.reshape(bsz, -1).shape[1])
+
+    prev_mean = view.cat_tensor(prev_mean_parts, dtype=torch.float32)
+    rollout_prev_mean = view.cat_tensor(rollout_prev_parts, dtype=torch.float32)
+    joint_next = view.cat_tensor(next_latent_parts, dtype=torch.float32)
+    variance = view.cat_tensor(rollout_noise_std_parts, dtype=torch.float64).square()
+    dimension = prev_mean[0].numel()
+    kappa = gaussian_kappa(prev_mean, rollout_prev_mean, variance)
+    center = clipped_ratio_center(kappa, dimension, advantage, clip_range)
+    analytic_log_ratio = gaussian_mean_log_ratio(joint_next, prev_mean, rollout_prev_mean, variance)
+    density_abs_diff = (analytic_log_ratio.detach() - log_ratio.detach().double()).abs()
+    if not torch.isfinite(density_abs_diff).all() or density_abs_diff.max() > 5e-5:
+        raise ValueError(
+            "Rollout log-probs are not the Gaussian density of the rollout prev-sample means at the sampled "
+            f"latents (max |diff| {density_abs_diff.max().item():.3e}); score centering cannot use them"
+        )
+    with torch.no_grad():
+        for key, values in (
+            ("score_center_expected_clipped_ratio", center.detach()),
+            ("score_center_density_abs_diff", density_abs_diff),
+        ):
+            metrics.emit_mean(key, total=values.sum(), count=len(batch))
+            if metric_suffix is not None:
+                metrics.emit_mean(f"{key}_{metric_suffix}", total=values.sum(), count=len(batch))
     return advantage * (center - center.detach()).to(loss_dtype)

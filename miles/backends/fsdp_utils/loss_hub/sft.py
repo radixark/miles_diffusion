@@ -12,6 +12,7 @@ from miles.backends.fsdp_utils.loss_hub.types import (
     PreparedBatches,
 )
 from miles.backends.fsdp_utils.metrics import sigma_bucket_key
+from miles.streams.view import active_stream_groups, iter_stream_views
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
 
@@ -229,21 +230,44 @@ def sft_loss_formula(
     A stream is supervised when the config predicts it and --fsdp-supervised-streams names it; any other stream is
     still noised and fed to the DiT.
     """
-    loss_sum = 0.0
-    per_pair_losses = {}
-    for stream_name, target in prepared.extras["target"].items():
-        if stream_name not in new_pred or stream_name not in ctx.args.fsdp_supervised_streams:
-            continue
+    targets = prepared.extras["target"]
+    available = [
+        s for s in targets if s in new_pred and s in ctx.args.fsdp_supervised_streams
+    ]
+    for stream_name in available:
         # Shapes must match exactly: broadcasting would silently average the wrong rows.
-        if new_pred[stream_name].shape != target.shape:
+        if new_pred[stream_name].shape != targets[stream_name].shape:
             raise ValueError(
                 f"Stream {stream_name!r} prediction shape {tuple(new_pred[stream_name].shape)} "
-                f"does not match target shape {tuple(target.shape)}"
+                f"does not match target shape {tuple(targets[stream_name].shape)}"
             )
-        per_pair_losses[stream_name] = (
-            (new_pred[stream_name].float() - target).square().reshape(len(batch), -1).mean(dim=1)
-        )
-        loss_sum = loss_sum + per_pair_losses[stream_name].sum()
+
+    raw_groups = active_stream_groups(ctx.args, tuple(available))
+    available_set = set(available)
+    active_groups = []
+    for group in raw_groups:
+        kept = tuple(s for s in group.streams if s in available_set)
+        if kept:
+            active_groups.append(
+                group if kept == group.streams else type(group)(name=group.name, streams=kept, loss_weight=group.loss_weight)
+            )
+
+    loss_sum: torch.Tensor | float = 0.0
+    per_pair_losses = {
+        stream_name: (new_pred[stream_name].float() - targets[stream_name]).square().reshape(len(batch), -1).mean(dim=1)
+        for stream_name in available
+    }
+    group_losses: dict[str, torch.Tensor] = {}
+    for group, view, _, suffix in iter_stream_views(active_groups):
+        if view.is_singleton:
+            g_loss = per_pair_losses[group.streams[0]]
+        else:
+            pred_g = view.cat_tensor(new_pred, dtype=torch.float32)
+            tgt_g = view.cat_tensor(targets, dtype=torch.float32)
+            g_loss = (pred_g - tgt_g).square().reshape(len(batch), -1).mean(dim=1)
+        group_losses[group.name] = g_loss
+        weighted_sum = group.loss_weight * g_loss.sum() if group.loss_weight != 1.0 else g_loss.sum()
+        loss_sum = loss_sum + weighted_sum
 
     with torch.no_grad():
         metrics.emit_mean("loss", total=loss_sum, count=len(batch))
@@ -257,4 +281,7 @@ def sft_loss_formula(
                 for pair_loss, sigma in zip(stream_losses, prepared.extras["sigmas"][stream_name], strict=True):
                     bucket = min(int(float(sigma) * num_buckets), num_buckets - 1)
                     metrics.emit_mean(sigma_bucket_key(stream_name, bucket, num_buckets), total=pair_loss, count=1)
+        for group_name, g_loss in group_losses.items():
+            if group_name not in per_pair_losses:
+                metrics.emit_mean(f"loss_{group_name}", total=g_loss.sum(), count=len(batch))
     return loss_sum

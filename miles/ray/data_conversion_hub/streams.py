@@ -10,6 +10,39 @@ def own_row(row):
     return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
 
 
+def resolve_sample_rewards(
+    n_samples: int,
+    rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
+    *,
+    label: str = "convert",
+) -> tuple[list[float | dict[str, float]], list[float | dict[str, float]]]:
+    """Normalize scalar-list (single group) or group-dict (multi-group) rewards into per-sample values.
+
+    Single-group runs keep ``float`` per sample; multi-group runs produce ``dict[str, float]`` per sample.
+    """
+    if isinstance(rewards, dict):
+        group_names = list(rewards.keys())
+        for g in group_names:
+            if len(rewards[g]) != n_samples or len(raw_rewards[g]) != n_samples:
+                raise ValueError(
+                    f"{label} length mismatch for group {g!r}: samples={n_samples}, "
+                    f"rewards={len(rewards[g])}, raw_rewards={len(raw_rewards[g])}"
+                )
+        if len(group_names) == 1:
+            g0 = group_names[0]
+            return [float(r) for r in rewards[g0]], [float(r) for r in raw_rewards[g0]]
+        return (
+            [{g: float(rewards[g][i]) for g in group_names} for i in range(n_samples)],
+            [{g: float(raw_rewards[g][i]) for g in group_names} for i in range(n_samples)],
+        )
+    if len(rewards) != n_samples or len(raw_rewards) != n_samples:
+        raise ValueError(
+            f"{label} length mismatch: samples={n_samples}, rewards={len(rewards)}, raw_rewards={len(raw_rewards)}"
+        )
+    return [float(r) for r in rewards], [float(r) for r in raw_rewards]
+
+
 def stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
     """The rollout data of every stream the forward reads; the primary stream's is the sample's top-level fields."""
     missing = [stream_name for stream_name in args.forward_extra_streams if stream_name not in sample.extra_streams]

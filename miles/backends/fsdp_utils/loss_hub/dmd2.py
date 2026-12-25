@@ -14,6 +14,7 @@ import torch
 
 from miles.backends.fsdp_utils.loss_hub.sft import sft_batch, sft_loss_formula
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
+from miles.streams.view import active_stream_groups, iter_stream_views
 from miles.backends.fsdp_utils.metrics import (
     STEP_SCHEMA,
     record_rollout_train_abs_diff,
@@ -349,20 +350,29 @@ def dmd2_loss_formula(
     """
     scores = ctx.external_data["critic"]
     supervised_streams = ctx.args.fsdp_supervised_streams
+    groups = active_stream_groups(ctx.args, tuple(supervised_streams))
     x0_by_stream = _x0_from_velocity(prepared, new_pred)
     rollout_x0_by_stream = stack_train_pair_field(batch, "x0", ctx.device)
-    loss_sum = 0.0
-    for stream_name in supervised_streams:
-        x0 = x0_by_stream[stream_name]
-        x0_real = torch.stack([scores[pair["sample_index"]]["x0_real"][stream_name] for pair in batch]).to(x0.device)
-        x0_fake = torch.stack([scores[pair["sample_index"]]["x0_fake"][stream_name] for pair in batch]).to(x0.device)
+    loss_sum: torch.Tensor | float = 0.0
+    for group, view, _, suffix in iter_stream_views(groups):
+        x0 = view.cat_tensor(x0_by_stream)
+        x0_real_map = {
+            s: torch.stack([scores[pair["sample_index"]]["x0_real"][s] for pair in batch]).to(x0.device)
+            for s in group.streams
+        }
+        x0_fake_map = {
+            s: torch.stack([scores[pair["sample_index"]]["x0_fake"][s] for pair in batch]).to(x0.device)
+            for s in group.streams
+        }
+        x0_real = view.cat_tensor(x0_real_map)
+        x0_fake = view.cat_tensor(x0_fake_map)
         reduce_dims = tuple(range(1, x0.ndim))
         with torch.no_grad():
             grad = torch.nan_to_num((x0_fake - x0_real) / (x0 - x0_real).abs().mean(dim=reduce_dims, keepdim=True))
             kept_norm_ratio = None
             if ctx.args.dmd2_pdmd:
                 # The critic's x0 minus the sample it was scored on estimates the critic's own error.
-                residual = x0_fake - rollout_x0_by_stream[stream_name]
+                residual = x0_fake - view.cat_tensor(rollout_x0_by_stream)
                 coefficient = (grad * residual).sum(dim=reduce_dims, keepdim=True) / residual.square().sum(
                     dim=reduce_dims, keepdim=True
                 )
@@ -372,7 +382,8 @@ def dmd2_loss_formula(
                 kept_norm_ratio = torch.where(grad_norm > 0, projected.flatten(1).norm(dim=1) / grad_norm, 1.0)
                 grad = projected
         stream_loss = 0.5 * (x0 - (x0 - grad).detach()).square().mean(dim=reduce_dims)
-        loss_sum = loss_sum + stream_loss.sum()
+        weighted_sum = group.loss_weight * stream_loss.sum() if group.loss_weight != 1.0 else stream_loss.sum()
+        loss_sum = loss_sum + weighted_sum
         _record_distillation_health(
             metrics,
             batch,
@@ -382,7 +393,7 @@ def dmd2_loss_formula(
             x0_real=x0_real,
             x0_fake=x0_fake,
             kept_norm_ratio=kept_norm_ratio,
-            stream=stream_name if len(supervised_streams) > 1 else None,
+            stream=suffix,
         )
     with torch.no_grad():
         metrics.emit_mean("loss", total=loss_sum, count=len(batch))

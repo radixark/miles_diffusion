@@ -116,7 +116,9 @@ def test_duplicate_rollout_patch_group_raises():
     dup = ModelFamilyPlugin(
         model_family="_dup_patch_test",
         config_cls_path="miles.backends.fsdp_utils.configs.ltx.LTXTrainPipelineConfig",
-        rollout_patch_modules={"ltx": "miles.backends.sglang_diffusion_utils.monkey_patches.patch_ltx2_disable_av_cross"},
+        rollout_patch_modules={
+            "ltx": "miles.backends.sglang_diffusion_utils.monkey_patches.patch_ltx2_disable_av_cross"
+        },
     )
     MODEL_REGISTRY.register(dup.model_family, dup)
     try:

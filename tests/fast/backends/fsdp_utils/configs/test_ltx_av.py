@@ -10,7 +10,7 @@
     an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
                                      streams it trains, and can train the video alone with the audio written as ode
     audio-video streams on ltx    --> the error names the config the checkpoint name resolved
-    ltx_av under nft / dmd2 / sft --> rejected by its validate_args; Flow-GRPO and a custom loss are taken
+    ltx_av multi-stream losses    --> Flow-GRPO, NFT, DMD2, SFT, ART, and custom_loss are supported under explicit --stream-mode
     ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
@@ -34,7 +34,7 @@ from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXT
 from miles.backends.fsdp_utils.models.native.ltx.positions import prepare_audio_positions, prepare_video_positions
 
 # The command line of an audio-video run: the family, and the streams the main objective trains.
-AUDIO_VIDEO = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio"
+AUDIO_VIDEO = "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --stream-mode flatten"
 HEIGHT, WIDTH, NUM_FRAMES, FPS = 64, 96, 9, 24  # 2 x 2 x 3 latent grid -> 12 video tokens
 NUM_AUDIO_FRAMES = 7
 
@@ -402,7 +402,10 @@ class TestValidateArgs:
 
     def test_the_audio_video_config_named_by_path_reads_the_same_streams(self, monkeypatch):
         path = "miles.backends.fsdp_utils.configs.ltx.LTXAVTrainPipelineConfig"
-        args = _parse(monkeypatch, f"--train-pipeline-config-path {path} --fsdp-supervised-streams visual,audio")
+        args = _parse(
+            monkeypatch,
+            f"--train-pipeline-config-path {path} --fsdp-supervised-streams visual,audio --stream-mode flatten",
+        )
         assert args.diffusion_model_family is None
         assert args.forward_extra_streams == ["audio"]
 
@@ -420,26 +423,9 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
-    # NFT feeds the forward the video alone: the video-only model against an engine whose cross-attention is on.
-    # Audio-video DMD2, SFT and DiffusionART are not validated. The other family takes every loss.
-    @pytest.mark.parametrize(
-        ("loss_type", "accepted"),
-        [
-            ("policy_loss", True),
-            ("custom_loss", True),
-            ("nft", False),
-            ("dmd2", False),
-            ("sft_loss", False),
-            ("art", False),
-        ],
-    )
-    def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
-        args = self._args([], loss_type=loss_type)
-        if accepted:
-            LTXAVTrainPipelineConfig.validate_args(args)
-        else:
-            with pytest.raises(ValueError, match=f"LTX audio-video trains under .*, got {loss_type}"):
-                LTXAVTrainPipelineConfig.validate_args(args)
+    @pytest.mark.parametrize("loss_type", ["policy_loss", "custom_loss", "nft", "dmd2", "sft_loss", "art"])
+    def test_the_audio_video_family_accepts_registered_loss_types(self, loss_type):
+        LTXAVTrainPipelineConfig.validate_args(self._args([], loss_type=loss_type))
         LTXTrainPipelineConfig.validate_args(self._args(["ltx"], loss_type=loss_type))
 
     def test_a_parsed_command_line_reaches_the_ltx_checks(self, monkeypatch):
@@ -449,6 +435,3 @@ class TestValidateArgs:
             _parse(monkeypatch, AUDIO_VIDEO, "ltx")
         with pytest.raises(ValueError, match="needs --rollout-patch-group ltx.*ltx_av"):
             _parse(monkeypatch)
-        nft = "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema"
-        with pytest.raises(ValueError, match="LTX audio-video trains under"):
-            _parse(monkeypatch, f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual {nft}")

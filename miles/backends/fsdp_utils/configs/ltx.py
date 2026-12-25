@@ -215,12 +215,6 @@ class LTXAVTrainPipelineConfig(_LTXForwardConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
-        if args.loss_type not in ("policy_loss", "custom_loss"):
-            raise ValueError(
-                f"LTX audio-video trains under --loss-type policy_loss or custom_loss, got {args.loss_type}: NFT feeds "
-                "the forward the video alone, which is the ltx family's model, and audio-video DMD2, SFT and DiffusionART "
-                "are not validated"
-            )
         # The joint forward needs the engine's audio-video cross-attention on, which patch group ltx turns off.
         if "ltx" in args.rollout_patch_groups:
             raise ValueError(

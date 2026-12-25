@@ -5,7 +5,7 @@ from typing import Any
 import torch
 
 from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
-from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
+from miles.ray.data_conversion_hub.streams import own_row, resolve_sample_rewards, stream_rollouts
 from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
@@ -13,15 +13,18 @@ from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 def expand_samples_to_train_pairs(
     args,
     samples: list[Sample],
-    rewards: list[float],
-    raw_rewards: list[float],
+    rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
 ) -> dict[str, Any]:
     """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...).
 
     A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
     """
+    adv_per_sample, raw_per_sample = resolve_sample_rewards(
+        len(samples), rewards, raw_rewards, label="Flow-GRPO convert"
+    )
     train_data: list[dict[str, Any]] = []
-    for sample, rew, raw_r in zip(samples, rewards, raw_rewards, strict=True):
+    for sample, rew, raw_r in zip(samples, adv_per_sample, raw_per_sample, strict=True):
         if sample.denoising_env is None:
             raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
@@ -81,17 +84,17 @@ def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> li
 def _build_per_sample_features(
     sample: Sample,
     *,
-    reward: float,
-    raw_reward: float,
+    reward: float | dict[str, float],
+    raw_reward: float | dict[str, float],
     denoising_env,
 ) -> dict[str, Any]:
     """Fields shared by every train pair produced from one sample."""
     features = {
-        "advantage": float(reward),
+        "advantage": dict(reward) if isinstance(reward, dict) else float(reward),
         "denoising_env": denoising_env,
         "sample_index": sample.index,
         "prompt": sample.prompt,
-        "raw_reward": float(raw_reward),
+        "raw_reward": dict(raw_reward) if isinstance(raw_reward, dict) else float(raw_reward),
     }
     features.update(rollout_shape_labels(sample))
     return features

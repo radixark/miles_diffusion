@@ -324,6 +324,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             "--dmd2-critic-loss-space x0 "
             "--fsdp-flow-shift visual=5.0,audio=1.25 "
             "--fsdp-supervised-streams visual,audio "
+            "--stream-mode separate "
             "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
             "--diffusion-sde-type ode "
             f"{params_args}"
