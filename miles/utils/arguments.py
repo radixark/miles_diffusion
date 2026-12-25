@@ -114,10 +114,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    if args.loss_type == "nft" and supervised is None and len(streams) > 1:
+    primary_only = args.loss_type in ("nft", "art")
+    if primary_only and supervised is None and len(streams) > 1:
         raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type nft trains the primary one "
-            f"alone: pass --fsdp-supervised-streams {args.primary_stream}"
+            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
+            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
         )
     if supervised is None:
         if len(streams) > 1:
@@ -132,10 +133,10 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
         )
-    if args.loss_type == "nft" and supervised != [args.primary_stream]:
+    if primary_only and supervised != [args.primary_stream]:
         raise ValueError(
-            f"--loss-type nft trains the primary stream alone: --fsdp-supervised-streams {args.primary_stream}, "
-            f"got {supervised}"
+            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
+            f"{args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -1151,13 +1152,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--loss-type",
                 type=str,
-                choices=["policy_loss", "sft_loss", "custom_loss", "nft", "dmd2"],
+                choices=["policy_loss", "sft_loss", "custom_loss", "nft", "dmd2", "art"],
                 default="policy_loss",
                 help=(
                     "Train objective. Each loss type selects its prepare / loss-formula / train-input / train-output "
                     "hooks from the loss hub by (loss_type, trainer role): policy_loss is Flow-GRPO; nft and dmd2 "
-                    "also pick their default --custom-expand-samples-to-train-pairs-path, and dmd2 trains a critic "
-                    "group before the actor. Only custom_loss reads the --custom-*-path hook flags. "
+                    "also pick their default --custom-expand-samples-to-train-pairs-path, dmd2 trains a critic "
+                    "group before the actor, and art (DiffusionART) trains Flow-GRPO's pairs of an ode rollout. "
+                    "Only custom_loss reads the --custom-*-path hook flags. "
                     "DiT forward always stays in the FSDP actor."
                 ),
             )
@@ -1233,6 +1235,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=0,
                 help="Sampling steps the built-in NFT timestep strategies drop: random ones per sample for "
                 "drop_random_steps, the final (lowest-noise) ones for drop_final_steps.",
+            )
+            parser.add_argument(
+                "--diffusion-art-mask-threshold",
+                type=float,
+                default=1e-5,
+                help="DiffusionART (arXiv:2610.12572) trust region: a pair whose velocity has moved from v_old by "
+                "this much, as the per-element KL between their Flow-GRPO SDE steps at noise level 0.8, is left out "
+                "of the loss while the update would push it further out. Logs the KL as train/art_step_kl and the "
+                "share of pairs left out as train/art_masked_frac.",
             )
             parser.add_argument(
                 "--dmd2-critic-steps-per-rollout",
@@ -1733,7 +1744,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
+                help="Built-in reward (pickscore / hps / hpsv3 / geneval / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
                 "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
                 "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
             )
@@ -1909,6 +1920,37 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Optional local HPSv3.safetensors; otherwise download it from MizzenAI/HPSv3.",
+            )
+            parser.add_argument(
+                "--geneval-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray GenEval actors used when --rm-type geneval.",
+            )
+            parser.add_argument(
+                "--geneval-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per GenEval actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--geneval-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat GenEval actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--geneval-batch-size",
+                type=int,
+                default=8,
+                help="Batch size per GenEval actor call.",
+            )
+            parser.add_argument(
+                "--geneval-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local copy of GenEval's mmdet Mask2Former checkpoint (.pth); otherwise download it "
+                "from download.openmmlab.com.",
             )
             parser.add_argument(
                 "--clap-num-workers",
@@ -2431,8 +2473,8 @@ def validate_train_sde_backend(args) -> None:
         )
     if not scored and _uses_flow_grpo_formula(args):
         raise ValueError(
-            "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DMD2 or a custom loss formula; "
-            "the Flow-GRPO loss needs an sde or cps rollout of at least one stream"
+            "--diffusion-sde-type ode is for DiffusionNFT (--loss-type nft), DiffusionART (--loss-type art), DMD2 "
+            "or a custom loss formula; the Flow-GRPO loss needs an sde or cps rollout of at least one stream"
         )
     supervised = args.fsdp_supervised_streams
     unscored = [stream_name for stream_name in supervised if stream_name not in scored]
@@ -2617,6 +2659,71 @@ def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
         raise ValueError(
             f"--loss-type dmd2 noises every stream on the critic's sigma grid: --fsdp-flow-shift takes a shift for "
             f"each of {list(streams)}, got {args.fsdp_flow_shift}"
+        )
+
+
+def validate_art_args(args) -> None:
+    """DiffusionART's v_old and per-prompt aggregation hold only for the rollout and train layout checked here."""
+    if args.loss_type != "art" or args.debug_rollout_only:
+        return
+    from miles.rollout.step_strategy_hub import sde_window
+    from miles.utils.misc import load_function
+
+    if set(args.diffusion_sde_type.values()) != {"ode"}:
+        raise ValueError(
+            f"--loss-type art trains on a deterministic rollout: set --diffusion-sde-type ode, got "
+            f"{args.diffusion_sde_type}"
+        )
+    if (
+        load_function(args.diffusion_step_strategy_path) is not sde_window
+        or args.diffusion_num_sde_steps != args.diffusion_num_steps
+        or args.diffusion_sde_window_range is not None
+    ):
+        raise ValueError(
+            "--loss-type art trains every rollout step: pass --diffusion-step-strategy-path "
+            f"miles.rollout.step_strategy_hub.sde_window --diffusion-num-sde-steps {args.diffusion_num_steps}, "
+            "without --diffusion-sde-window-range"
+        )
+    if args.rollout_weights != "actor":
+        raise ValueError(
+            "--loss-type art takes v_old from the actor's weights; drop --use-ema and --rollout-weights ema"
+        )
+    if args.ref_mode != "none":
+        raise ValueError("--loss-type art uses no reference model; drop --ref-mode and --diffusion-kl-beta")
+    if args.diffusion_recompute_old_log_prob:
+        raise ValueError(
+            "--loss-type art always runs the pass that stores v_old; drop --diffusion-recompute-old-log-prob"
+        )
+    if args.micro_batch_size_sample is not None or args.diffusion_shape_strategy_path is not None:
+        raise ValueError(
+            "--loss-type art deals each prompt's samples to the optimizer steps: use --micro-batch-size, without "
+            "--micro-batch-size-sample / --micro-batch-size-tstep and without --diffusion-shape-strategy-path"
+        )
+    if args.num_steps_per_rollout > 2:
+        raise ValueError(
+            "--loss-type art takes the reference's 2 optimizer steps per rollout (1 is its ablation without the "
+            f"restoring second step), got {args.num_steps_per_rollout}: pass --num-steps-per-rollout 2"
+        )
+    dp_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.sequence_parallel_size
+    num_samples = args.rollout_batch_size * args.n_samples_per_prompt
+    if (
+        args.train_dp_split_mode != "contiguous"
+        or args.rollout_batch_size % dp_size != 0
+        or args.n_samples_per_prompt < 2
+        or args.n_samples_per_prompt % args.num_steps_per_rollout != 0
+        or num_samples != args.global_batch_size * args.num_steps_per_rollout
+    ):
+        raise ValueError(
+            "--loss-type art takes each prompt's direction from all of its samples on one DP rank and splits them "
+            "evenly over the optimizer steps: it needs --train-dp-split-mode contiguous, --rollout-batch-size "
+            f"{args.rollout_batch_size} divisible by the {dp_size} DP ranks, --n-samples-per-prompt "
+            f"{args.n_samples_per_prompt} >= 2 and divisible by --num-steps-per-rollout "
+            f"{args.num_steps_per_rollout}, and a rollout's {num_samples} samples equal to --global-batch-size "
+            f"{args.global_batch_size} x --num-steps-per-rollout"
+        )
+    if not (math.isfinite(args.diffusion_art_mask_threshold) and args.diffusion_art_mask_threshold > 0):
+        raise ValueError(
+            f"--diffusion-art-mask-threshold must be finite and positive, got {args.diffusion_art_mask_threshold}"
         )
 
 
@@ -3244,6 +3351,12 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-batch-size must be positive, got {args.hpsv3_batch_size}")
     if args.hpsv3_num_gpus_per_worker < 0:
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
+    if args.geneval_num_workers <= 0:
+        raise ValueError(f"--geneval-num-workers must be positive, got {args.geneval_num_workers}")
+    if args.geneval_batch_size <= 0:
+        raise ValueError(f"--geneval-batch-size must be positive, got {args.geneval_batch_size}")
+    if args.geneval_num_gpus_per_worker < 0:
+        raise ValueError(f"--geneval-num-gpus-per-worker must be non-negative, got {args.geneval_num_gpus_per_worker}")
     if args.clap_num_workers <= 0:
         raise ValueError(f"--clap-num-workers must be positive, got {args.clap_num_workers}")
     if args.clap_batch_size <= 0:
@@ -3271,6 +3384,7 @@ def miles_validate_args(args):
             ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
             ("hps", args.hps_reward_colocate, args.hps_num_workers),
             ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
+            ("geneval", args.geneval_reward_colocate, args.geneval_num_workers),
             ("clap", args.clap_reward_colocate, args.clap_num_workers),
             ("dover", args.dover_reward_colocate, args.dover_num_workers),
             ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
@@ -3368,6 +3482,7 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
+    validate_art_args(args)
     validate_trainer_rollout_args(args, cfg_cls)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights

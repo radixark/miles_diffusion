@@ -9,7 +9,7 @@ FLUX 3 Image Klein is a flow-matching DiT for text-to-image generation and image
 image and text tokens, then joint single-stream blocks over `[image | text]`, with 4-axis RoPE and per-token AdaLN
 modulation. Miles supports RL on the text-to-image task only (`--diffusion-task t2i`); image-conditioned requests are
 not supported. Rollouts run on sglang-diffusion's native FLUX 3 Image Klein pipeline (`Flux3ImagePipeline`) at
-1024×1024 in bf16; the trainer runs the `MilesModelBackend` package `miles/backends/fsdp_utils/models/flux3_image/`,
+1024×1024 in bf16; the trainer runs the `MilesModelBackend` package `miles/backends/fsdp_utils/models/native/flux3_image/`,
 which builds only the text-to-image path.
 
 ## 2. Supported variants
@@ -27,10 +27,10 @@ From `miles/backends/fsdp_utils/configs/flux3_image.py`:
 
 | Property | Value | Why |
 | --- | --- | --- |
-| Rollout microgroup | 1 (validated) | The engine's rollout path accepts one batch with one output per request |
+| Rollout microgroup | 1 in recipes (engine supports ≥ 1) | Recipes set `--rollout-microgroup-size 1` |
 | Micro-batch | 1 (validated) | Text length varies per prompt and the DiT takes no padding mask |
-| Attention | `--fsdp-attention-backend _flash_3` on Hopper (SM9x), `_flash_4` on SM10x Blackwell; the trainer rejects other GPUs | The engine's default flash kernel on each GPU; its backward is deterministic under `--deterministic-mode` (the Flow-GRPO recipe sets it, the DiffusionNFT recipe does not) |
-| CFG off | `--diffusion-guidance-scale 1` requires `--rollout-patch-group flux3_image` | Unpatched, the engine runs the whole CFG pair even at a scale of 1, packed into one forward over both branches: not bitwise the conditional velocity |
+| Attention | `native` (SDPA), `_flash_3` (Hopper SM9x), or `_flash_4` (Blackwell SM10x) | Recipes select `--fsdp-attention-backend _flash_3` / `_flash_4` to match the engine's flash kernel; its backward is deterministic under `--deterministic-mode` (the Flow-GRPO recipe sets it, the DiffusionNFT recipe does not) |
+| CFG off | A CFG scale ≤ 1 (`--diffusion-true-cfg-scale`, else `--diffusion-guidance-scale`) requires `--rollout-patch-group flux3_image` | Unpatched, the engine runs the whole CFG pair even at a scale of 1, packed into one forward over both branches: not bitwise the conditional velocity |
 | CFG combine | `neg + scale · (pos − neg)`, two batch-1 forwards; `true_cfg_scale` wins when set | Same formula as the engine |
 | Full-weight sync | Weight bridge renames `*.{query,key}_norm.scale` to `.weight` | The engine's tensor-update path skips names its module lacks |
 

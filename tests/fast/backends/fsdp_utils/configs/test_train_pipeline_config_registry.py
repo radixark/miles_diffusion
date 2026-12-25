@@ -10,8 +10,8 @@ What each test pins:
                       fail; the env var wins; an LTX name is the video-only family, never ltx_av
   compute_noise_pred  no CFG is one pos pass; joint-batch CFG equals two-pass CFG
   timestep input      each family reproduces the arithmetic its sglang-d DiT runs
-  sigma input         sd3 / wan2_2 scale by num_train_timesteps = 1000; qwen_image / qwen_image21 / krea2 pass
-                      sigma through
+  sigma input         sd3 / wan2_2 scale by num_train_timesteps = 1000; qwen_image / qwen_image21 / krea2 /
+                      flux3_image pass sigma through
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -21,6 +21,7 @@ register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 import pytest
 import torch
 
+from miles.backends.fsdp_utils.configs.flux3_image import Flux3ImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.krea2 import Krea2TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.qwen_image import QwenImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.qwen_image21 import QwenImage21TrainPipelineConfig
@@ -46,6 +47,7 @@ class TestFamilyResolution:
             ("Lightricks/LTX-2.3", "ltx"),
             # ltx_av trains the same checkpoint and has no name pattern: a name never picks the joint model.
             ("/data/ckpts/ltx_av-finetune", "ltx"),
+            ("black-forest-labs/flux-3-image-klein-base", "flux3_image"),
         ],
     )
     def test_known_patterns(self, ref, family):
@@ -134,6 +136,7 @@ class TestProcessTimestepAsInput:
     #
     #   sd3, wan2_2, krea2   t         the DiT takes the trajectory timestep unchanged
     #   qwen_image           t / 1000  the model's own normalizer, which Timesteps(scale=1000) undoes
+    #   flux3_image          t / 1000  the DiT takes sigma in [0, 1]
     TIMESTEPS = torch.tensor([978.2581787109375, 500.0])
 
     @pytest.mark.parametrize(
@@ -143,8 +146,10 @@ class TestProcessTimestepAsInput:
         out = config_cls.process_timestep_as_input(config_cls, self.TIMESTEPS)
         assert torch.equal(out, self.TIMESTEPS)
 
-    @pytest.mark.parametrize("config_cls", [QwenImageTrainPipelineConfig, QwenImage21TrainPipelineConfig])
-    def test_qwen_image_divides_by_the_model_normalizer(self, config_cls):
+    @pytest.mark.parametrize(
+        "config_cls", [QwenImageTrainPipelineConfig, QwenImage21TrainPipelineConfig, Flux3ImageTrainPipelineConfig]
+    )
+    def test_divides_by_the_model_normalizer(self, config_cls):
         out = config_cls.process_timestep_as_input(config_cls, self.TIMESTEPS)
         # One division, like the rollout: any rewrite of the expression drifts ULPs.
         assert torch.equal(out, self.TIMESTEPS / 1000.0)
@@ -163,7 +168,13 @@ class TestProcessSigmaAsTimestepsInput:
         assert torch.equal(out, self.SIGMAS * float(self.NUM_TRAIN_TIMESTEPS))
 
     @pytest.mark.parametrize(
-        "config_cls", [QwenImageTrainPipelineConfig, QwenImage21TrainPipelineConfig, Krea2TrainPipelineConfig]
+        "config_cls",
+        [
+            QwenImageTrainPipelineConfig,
+            QwenImage21TrainPipelineConfig,
+            Krea2TrainPipelineConfig,
+            Flux3ImageTrainPipelineConfig,
+        ],
     )
     def test_passes_the_sigma_through(self, config_cls):
         out = config_cls.process_sigma_as_timesteps_input(config_cls, self.SIGMAS)
@@ -190,7 +201,7 @@ class TestCfgCombinePrefersTrueCfgScale:
         # so its output legitimately isn't `neg + true_cfg_scale * (pos - neg)`; it has its own
         # dedicated coverage in this repo's cfg_combine tests for that rescale branch.
         "config_cls",
-        [SD3TrainPipelineConfig, Wan2_2TrainPipelineConfig, Krea2TrainPipelineConfig],
+        [SD3TrainPipelineConfig, Wan2_2TrainPipelineConfig, Krea2TrainPipelineConfig, Flux3ImageTrainPipelineConfig],
     )
     def test_true_cfg_scale_overrides_guidance_scale(self, config_cls):
         out = config_cls().cfg_combine(self.POS, self.NEG, self.GUIDANCE_SCALE, true_cfg_scale=self.TRUE_CFG_SCALE)

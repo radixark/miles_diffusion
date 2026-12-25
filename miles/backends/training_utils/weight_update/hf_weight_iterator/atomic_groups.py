@@ -16,12 +16,20 @@ _ADDED_QKV_LORA_GROUPS = [
     ),
 ]
 
+_FLUX3_IMAGE_QKV_GROUPS = [
+    AtomicUpdateGroup("to_qkv_lora", (".q_proj.lora_A", ".k_proj.lora_A", ".v_proj.lora_A"), optional=True),
+    AtomicUpdateGroup("to_qkv", (".q_proj.weight", ".k_proj.weight", ".v_proj.weight"), optional=True),
+]
+
 
 def get_hf_atomic_update_groups(diffusion_model_family: str | None) -> list[AtomicUpdateGroup]:
     """Atomic groups for a diffusion model family. H3 fuses to_q/k/v into qkv_proj; Qwen-Image and Cosmos3
-    fuse add_q/k/v_proj (into to_added_qkv / cross_attention.to_qkv)."""
+    fuse add_q/k/v_proj (into to_added_qkv / cross_attention.to_qkv); FLUX 3 image fuses q/k/v_proj (weights
+    and LoRA) into to_qkv."""
     if diffusion_model_family == "h3":
         return list(_H3_LORA_GROUPS)
     if diffusion_model_family in ("qwen_image", "cosmos3"):
         return list(_ADDED_QKV_LORA_GROUPS)
+    if diffusion_model_family == "flux3_image":
+        return list(_FLUX3_IMAGE_QKV_GROUPS)
     return []
