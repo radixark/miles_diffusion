@@ -15,9 +15,9 @@ class Conversion(NamedTuple):
 
 
 def resolve_conversion(args: Any) -> Conversion:
-    """Resolve the active train-pair converter; a full override takes precedence over the expand hook."""
-    from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+    """Resolve the active train-pair converter; explicit overrides take precedence over ALGORITHM_REGISTRY."""
     from miles.utils.misc import load_function
+    from miles.plugins.registry import ALGORITHM_REGISTRY
 
     if args.custom_convert_samples_to_train_data_path:
         path = args.custom_convert_samples_to_train_data_path
@@ -25,6 +25,16 @@ def resolve_conversion(args: Any) -> Conversion:
     if args.custom_expand_samples_to_train_pairs_path:
         path = args.custom_expand_samples_to_train_pairs_path
         return Conversion("pairs", path, load_function(path))
+
+    loss_type = getattr(args, "loss_type", None)
+    plugin = ALGORITHM_REGISTRY.maybe_get(loss_type) if loss_type else None
+    if plugin is not None:
+        conversion = plugin.get_conversion(args)
+        if conversion is not None:
+            return conversion
+
+    from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+
     return Conversion("pairs", "the Flow-GRPO conversion", expand_samples_to_train_pairs)
 
 

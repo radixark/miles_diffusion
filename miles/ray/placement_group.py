@@ -154,7 +154,9 @@ def create_training_models(args, pgs, rollout_manager):
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids.pop()
 
-    train_groups["actor"].set_rollout_manager(rollout_manager)
+    for config in trainer_configs:
+        if config.syncs_weights_to_rollout:
+            train_groups[config.role].set_rollout_manager(rollout_manager)
     if args.rollout_global_dataset:
         ray.get(rollout_manager.load.remote(args.start_rollout_id - 1))
 

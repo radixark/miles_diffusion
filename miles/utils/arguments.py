@@ -113,7 +113,11 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     supervised = args.fsdp_supervised_streams
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
-        return ["visual", "audio"] if supervised is None else supervised
+        if supervised is not None:
+            return supervised
+        if args.primary_stream == "visual" and not args.forward_extra_streams:
+            return ["visual", "audio"]
+        return list(streams)
     primary_only = args.loss_type in ("nft", "art")
     if primary_only and supervised is None and len(streams) > 1:
         raise ValueError(
@@ -1128,20 +1132,21 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--seed", type=int, default=1234)
             reset_arg(parser, "--clip-grad", type=float, default=1.0)
             reset_arg(parser, "--lr", type=float, default=1e-6)
+            from miles.plugins.registry import ALGORITHM_REGISTRY, MODEL_REGISTRY, REWARD_REGISTRY
+
             parser.add_argument(
                 "--loss-type",
                 type=str,
-                choices=["policy_loss", "sft_loss", "custom_loss", "nft", "dmd2", "art"],
+                choices=list(ALGORITHM_REGISTRY.names()),
                 default="policy_loss",
                 help=(
-                    "Train objective. Each loss type selects its prepare / loss-formula / train-input / train-output "
-                    "hooks from the loss hub by (loss_type, trainer role): policy_loss is Flow-GRPO; nft and dmd2 "
-                    "also pick their default --custom-expand-samples-to-train-pairs-path, dmd2 trains a critic "
-                    "group before the actor, and art (DiffusionART) trains Flow-GRPO's pairs of an ode rollout. "
-                    "Only custom_loss reads the --custom-*-path hook flags. "
-                    "DiT forward always stays in the FSDP actor."
+                    "Train objective selected from ALGORITHM_REGISTRY. Each plugin provides its trainer roles, "
+                    "prepare / loss-formula / train-input / train-output hooks, and rollout conversion. "
+                    "Only custom_loss reads the --custom-*-path hook flags. DiT forward stays in the FSDP actor."
                 ),
             )
+            for _plugin in (*ALGORITHM_REGISTRY.all(), *MODEL_REGISTRY.all(), *REWARD_REGISTRY.all()):
+                _plugin.add_arguments(parser)
             parser.add_argument(
                 "--custom-prepare-train-batch-path",
                 type=str,
@@ -2566,68 +2571,10 @@ def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
 
 
 def validate_art_args(args) -> None:
-    """DiffusionART's v_old and per-prompt aggregation hold only for the rollout and train layout checked here."""
-    if args.loss_type != "art" or args.debug_rollout_only:
-        return
-    from miles.rollout.step_strategy_hub import sde_window
-    from miles.utils.misc import load_function
+    """Delegate DiffusionART argument validation to the registered art plugin (kept importable for tests)."""
+    from miles.plugins.registry import ALGORITHM_REGISTRY
 
-    if set(args.diffusion_sde_type.values()) != {"ode"}:
-        raise ValueError(
-            f"--loss-type art trains on a deterministic rollout: set --diffusion-sde-type ode, got "
-            f"{args.diffusion_sde_type}"
-        )
-    if (
-        load_function(args.diffusion_step_strategy_path) is not sde_window
-        or args.diffusion_num_sde_steps != args.diffusion_num_steps
-        or args.diffusion_sde_window_range is not None
-    ):
-        raise ValueError(
-            "--loss-type art trains every rollout step: pass --diffusion-step-strategy-path "
-            f"miles.rollout.step_strategy_hub.sde_window --diffusion-num-sde-steps {args.diffusion_num_steps}, "
-            "without --diffusion-sde-window-range"
-        )
-    if args.rollout_weights != "actor":
-        raise ValueError(
-            "--loss-type art takes v_old from the actor's weights; drop --use-ema and --rollout-weights ema"
-        )
-    if args.ref_mode != "none":
-        raise ValueError("--loss-type art uses no reference model; drop --ref-mode and --diffusion-kl-beta")
-    if args.diffusion_recompute_old_log_prob:
-        raise ValueError(
-            "--loss-type art always runs the pass that stores v_old; drop --diffusion-recompute-old-log-prob"
-        )
-    if args.micro_batch_size_sample is not None or args.diffusion_shape_strategy_path is not None:
-        raise ValueError(
-            "--loss-type art deals each prompt's samples to the optimizer steps: use --micro-batch-size, without "
-            "--micro-batch-size-sample / --micro-batch-size-tstep and without --diffusion-shape-strategy-path"
-        )
-    if args.num_steps_per_rollout > 2:
-        raise ValueError(
-            "--loss-type art takes the reference's 2 optimizer steps per rollout (1 is its ablation without the "
-            f"restoring second step), got {args.num_steps_per_rollout}: pass --num-steps-per-rollout 2"
-        )
-    dp_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.sequence_parallel_size
-    num_samples = args.rollout_batch_size * args.n_samples_per_prompt
-    if (
-        args.train_dp_split_mode != "contiguous"
-        or args.rollout_batch_size % dp_size != 0
-        or args.n_samples_per_prompt < 2
-        or args.n_samples_per_prompt % args.num_steps_per_rollout != 0
-        or num_samples != args.global_batch_size * args.num_steps_per_rollout
-    ):
-        raise ValueError(
-            "--loss-type art takes each prompt's direction from all of its samples on one DP rank and splits them "
-            "evenly over the optimizer steps: it needs --train-dp-split-mode contiguous, --rollout-batch-size "
-            f"{args.rollout_batch_size} divisible by the {dp_size} DP ranks, --n-samples-per-prompt "
-            f"{args.n_samples_per_prompt} >= 2 and divisible by --num-steps-per-rollout "
-            f"{args.num_steps_per_rollout}, and a rollout's {num_samples} samples equal to --global-batch-size "
-            f"{args.global_batch_size} x --num-steps-per-rollout"
-        )
-    if not (math.isfinite(args.diffusion_art_mask_threshold) and args.diffusion_art_mask_threshold > 0):
-        raise ValueError(
-            f"--diffusion-art-mask-threshold must be finite and positive, got {args.diffusion_art_mask_threshold}"
-        )
+    ALGORITHM_REGISTRY.get("art").validate_args(args)
 
 
 def validate_dmd2_args(args) -> None:
@@ -2686,11 +2633,13 @@ def validate_train_balance_args(args, cfg_cls) -> None:
     if not args.train_balance_microbatches_by_length:
         return
     from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
+    from miles.plugins.registry import ALGORITHM_REGISTRY
 
-    if args.loss_type != "dmd2":
+    if not ALGORITHM_REGISTRY.get(args.loss_type).supports_length_balanced_microbatches:
         raise ValueError(
-            "--train-balance-microbatches-by-length deals the one train pair per sample of --loss-type dmd2; it is "
-            f"untested with --loss-type {args.loss_type}"
+            "--train-balance-microbatches-by-length deals the one train pair per sample of an algorithm declaring "
+            f"supports_length_balanced_microbatches=True (e.g. --loss-type dmd2); it is untested with --loss-type "
+            f"{args.loss_type}"
         )
     if args.micro_batch_size_sample is not None:
         raise ValueError(
@@ -2961,6 +2910,20 @@ def _validate_builtin_shape_strategy(args, strategy) -> None:
 
 
 def miles_validate_args(args):
+    # Merge --custom-config-path BEFORE validation so YAML-provided flags go through every validator.
+    if args.custom_config_path:
+        with open(args.custom_config_path) as f:
+            data = yaml.safe_load(f) or {}
+        explicit = getattr(args, "_explicit_dests", None)
+        for k, v in data.items():
+            if k in _STREAM_LIST_KEYS:
+                raise ValueError(f"--custom-config-path sets {k}: a run's extra streams come from the model family")
+            if hasattr(args, k):
+                logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
+            setattr(args, k, v)
+            if isinstance(explicit, set):
+                explicit.add(k)
+
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if args.eval_interval is not None:
@@ -3069,6 +3032,12 @@ def miles_validate_args(args):
         )
     args.forward_extra_streams = list(cfg_cls.forward_extra_streams)
     streams = (args.primary_stream, *args.forward_extra_streams)
+    if (
+        isinstance(args.fsdp_flow_shift, dict)
+        and list(args.fsdp_flow_shift) == ["visual"]
+        and "visual" not in streams
+    ):
+        args.fsdp_flow_shift = {args.primary_stream: args.fsdp_flow_shift["visual"]}
     args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls.__name__)
     args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
@@ -3135,15 +3104,22 @@ def miles_validate_args(args):
             from miles.rollout.encoder_hub import get_encoder
 
             get_encoder(args.diffusion_model_family, args.diffusion_task).validate_args(args)
-        if args.fsdp_flow_shift is None or "visual" not in args.fsdp_flow_shift:
-            raise ValueError("--loss-type sft_loss requires a visual --fsdp-flow-shift for the training sigma grid")
-        if not set(args.fsdp_supervised_streams) <= {"visual", "audio"}:
+        primary_stream = args.primary_stream
+        if args.fsdp_flow_shift is None or primary_stream not in args.fsdp_flow_shift:
             raise ValueError(
-                f"--fsdp-supervised-streams names only visual and audio, got {args.fsdp_supervised_streams}"
+                f"--loss-type sft_loss requires a {primary_stream} --fsdp-flow-shift for the training sigma grid"
             )
-        if "visual" not in args.fsdp_supervised_streams:
-            # The visual sigma picks the DiT component and the sigma-bucket metrics.
-            raise ValueError("--fsdp-supervised-streams must include visual")
+        if primary_stream not in args.fsdp_supervised_streams:
+            # The primary stream sigma picks the DiT component and the sigma-bucket metrics.
+            raise ValueError(f"--fsdp-supervised-streams must include {primary_stream}")
+        allowed_streams = {primary_stream, *args.forward_extra_streams, "visual", "audio"}
+        if not set(args.fsdp_supervised_streams) <= allowed_streams:
+            allowed_label = (
+                "visual and audio" if allowed_streams == {"visual", "audio"} else str(sorted(allowed_streams))
+            )
+            raise ValueError(
+                f"--fsdp-supervised-streams names only {allowed_label}, got {args.fsdp_supervised_streams}"
+            )
         if args.n_samples_per_prompt != 1:
             raise ValueError("--loss-type sft_loss requires --n-samples-per-prompt 1")
         if args.eval_interval is not None:
@@ -3281,18 +3257,12 @@ def miles_validate_args(args):
             f"--audiobox-num-gpus-per-worker must be non-negative, got {args.audiobox_num_gpus_per_worker}"
         )
 
+    from miles.plugins.registry import REWARD_REGISTRY
+
     colocated_reward_workers = {
-        name: num_workers
-        for name, colocate, num_workers in (
-            ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
-            ("hps", args.hps_reward_colocate, args.hps_num_workers),
-            ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
-            ("geneval", args.geneval_reward_colocate, args.geneval_num_workers),
-            ("clap", args.clap_reward_colocate, args.clap_num_workers),
-            ("dover", args.dover_reward_colocate, args.dover_num_workers),
-            ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
-        )
-        if colocate
+        plugin.rm_type: plugin.num_colocated_workers(args)
+        for plugin in REWARD_REGISTRY.all()
+        if plugin.is_colocated(args)
     }
     if colocated_reward_workers:
         if not args.colocate:
@@ -3329,10 +3299,9 @@ def miles_validate_args(args):
         stream_name: sde_type for stream_name, sde_type in args.diffusion_sde_type.items() if sde_type != "ode"
     }
     if args.sde_step_backend_path is None:
-        sde_step_backends = {
-            "sde": "miles.backends.fsdp_utils.sde_step_backend.FlowSdeStepBackend",
-            "cps": "miles.backends.fsdp_utils.sde_step_backend.CpsSdeStepBackend",
-        }
+        from miles.plugins.registry import SDE_BACKEND_REGISTRY
+
+        sde_step_backends = {name: SDE_BACKEND_REGISTRY.get(name) for name in SDE_BACKEND_REGISTRY.names()}
         if not set(scored_sde_types.values()) <= set(sde_step_backends):
             raise ValueError(
                 f"no train-side sde step backend for --diffusion-sde-type {args.diffusion_sde_type}; "
@@ -3385,7 +3354,6 @@ def miles_validate_args(args):
         args.num_steps_per_rollout = max(1, samples_per_rollout // args.global_batch_size)
 
     validate_dmd2_args(args)
-    validate_art_args(args)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights
     validate_frozen_params_in_forward_dtype_args(args)
@@ -3417,12 +3385,61 @@ def miles_validate_args(args):
             "num_epoch is not set, but num_rollout is not set, " "please set --num-rollout or --num-epoch"
         )
 
-    if args.custom_config_path:
-        with open(args.custom_config_path) as f:
-            data = yaml.safe_load(f) or {}
-        for k, v in data.items():
-            if k in _STREAM_LIST_KEYS:
-                raise ValueError(f"--custom-config-path sets {k}: a run's extra streams come from the model family")
-            if hasattr(args, k):
-                logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
-            setattr(args, k, v)
+    from miles.plugins.registry import ALGORITHM_REGISTRY, REWARD_REGISTRY
+
+    ALGORITHM_REGISTRY.get(args.loss_type).validate_args(args)
+    if not getattr(args, "custom_rm_path", None) and getattr(args, "rm_type", None):
+        rm_plugin = REWARD_REGISTRY.maybe_get(str(args.rm_type).strip())
+        if rm_plugin is not None:
+            rm_plugin.validate_args(args)
+    validate_plugin_arg_ownership(args)
+    for attr in ("_parser_defaults", "_explicit_dests"):
+        if hasattr(args, attr):
+            delattr(args, attr)
+
+
+def validate_plugin_arg_ownership(args) -> None:
+    """Reject inactive plugin-exclusive flags after CLI and YAML config merge."""
+    defaults = getattr(args, "_parser_defaults", None)
+    if defaults is None:
+        return
+    from miles.plugins.registry import (
+        ALGORITHM_REGISTRY,
+        MODEL_REGISTRY,
+        REWARD_REGISTRY,
+        validate_plugin_arg_ownership as _validate_ownership,
+    )
+
+    custom_rm_path = getattr(args, "custom_rm_path", None)
+    is_weighted_mixture = bool(custom_rm_path and custom_rm_path.endswith("weighted_mixture_rm"))
+
+    active_rewards: set[str] = set()
+    if not custom_rm_path and getattr(args, "rm_type", None):
+        active_rewards.add(str(args.rm_type).strip())
+    for ds in getattr(args, "eval_datasets", None) or ():
+        ds_rm = getattr(ds, "rm_type", None)
+        if ds_rm:
+            active_rewards.add(str(ds_rm).strip())
+    if is_weighted_mixture and getattr(args, "custom_rm_args", None):
+        for term in str(args.custom_rm_args).split(","):
+            name = term.strip().partition("=")[0].strip()
+            if name:
+                active_rewards.add(name)
+
+    exempt_rewards = bool(
+        (custom_rm_path and not is_weighted_mixture)
+        or (not is_weighted_mixture and not getattr(args, "rm_type", None))
+    )
+    active_algo = None if getattr(args, "loss_type", None) == "custom_loss" else getattr(args, "loss_type", None)
+    _validate_ownership(
+        args,
+        defaults=defaults,
+        algorithm_plugins=ALGORITHM_REGISTRY.all(),
+        reward_plugins=REWARD_REGISTRY.all(),
+        model_plugins=MODEL_REGISTRY.all(),
+        active_loss_type=active_algo,
+        active_model_family=getattr(args, "diffusion_model_family", None),
+        active_rm_types=active_rewards,
+        exempt_rewards=exempt_rewards,
+        explicit_dests=getattr(args, "_explicit_dests", None),
+    )

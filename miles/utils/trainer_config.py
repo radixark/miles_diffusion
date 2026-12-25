@@ -8,27 +8,13 @@ from typing import Any
 class TrainerConfig:
     role: str
     overrides: dict[str, Any] = field(default_factory=dict)
+    syncs_weights_to_rollout: bool = True
 
 
 def compute_trainer_configs(args: Namespace) -> list[TrainerConfig]:
-    if args.loss_type != "dmd2":
-        return [TrainerConfig(role="actor")]
-    critic_steps = args.dmd2_critic_steps_per_rollout
-    critic_overrides = {
-        "hf_checkpoint": args.critic_load,
-        "lr": args.critic_lr,
-        # A sibling dir, as upstream's --critic-save: sharing one would clobber the actor's iteration tracker.
-        "load": None if args.load is None else args.load.rstrip("/") + "_critic",
-        "save": None if args.save is None else args.save.rstrip("/") + "_critic",
-        "num_steps_per_rollout": critic_steps,
-        "global_batch_size": args.global_batch_size // critic_steps,
-        # Only the actor's EMA has a reader (its weight sync); the critic's would be built, stepped and saved for nothing.
-        "use_ema": False,
-    }
-    return [
-        TrainerConfig(role="critic", overrides=critic_overrides),
-        TrainerConfig(role="actor", overrides={"teacher_load": None}),
-    ]
+    from miles.plugins.registry import ALGORITHM_REGISTRY
+
+    return list(ALGORITHM_REGISTRY.get(args.loss_type).get_trainer_configs(args))
 
 
 def compute_trainer_args(args: Namespace, trainer: TrainerConfig) -> Namespace:

@@ -94,7 +94,22 @@ def parse_fsdp_cli(extra_args_provider=None):
 
     if extra_args_provider is not None:
         parser = extra_args_provider(parser)
+    import sys
+
     args = parser.parse_args()
+    args._parser_defaults = {
+        action.dest: action.default for action in parser._actions if action.dest != argparse.SUPPRESS
+    }
+    raw_argv = sys.argv[1:]
+    explicit: set[str] = set()
+    for action in parser._actions:
+        if action.dest == argparse.SUPPRESS:
+            continue
+        for opt in action.option_strings:
+            if any(tok == opt or tok.startswith(f"{opt}=") for tok in raw_argv):
+                explicit.add(action.dest)
+                break
+    args._explicit_dests = explicit
     return args
 
 
@@ -228,8 +243,11 @@ def load_fsdp_args(extra_args_provider=None):
     if args.config:
         with open(args.config) as f:
             data = yaml.safe_load(f) or {}
+        explicit = getattr(args, "_explicit_dests", set())
         for k, v in data.items():
             if not hasattr(args, k):
                 setattr(args, k, v)
+                explicit.add(k)
+        args._explicit_dests = explicit
     validate_attention_args(args)
     return args
