@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from miles.backends.fsdp_utils.loss_hub.art import art_loss_formula, attach_reward_guidance
 from miles.backends.fsdp_utils.loss_hub.dmd2 import (
     critic_loss_formula,
     dmd2_loss_formula,
@@ -38,13 +39,16 @@ class LossHooks:
     its batch (None for a stage the prepare hook did not ask for). ``train_input`` preprocesses the rank's train pairs
     before micro-batching, and ``train_output(ctx, train_pairs, train_output_inputs)`` runs after the train steps and
     hands its return value to the groups that train later; ``train_output_inputs`` is the list the formulas filled
-    during this train call.
+    during this train call. ``recompute_old`` runs the no-grad pass over the pairs of optimizer steps 1.. before the
+    first step, as --diffusion-recompute-old-log-prob does, for a formula that stores there (``write_old_log_prob``)
+    what it reads from the weights before the rollout's first update.
     """
 
     prepare: Callable[..., PreparedBatches]
     formula: Callable[..., torch.Tensor | None]
     train_input: Callable[[DiffusionLossContext, list], list] | None = None
     train_output: Callable[[DiffusionLossContext, list, list], Any] | None = None
+    recompute_old: bool = False
 
 
 LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
@@ -53,6 +57,9 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("sft_loss", "actor"): LossHooks(prepare_sft_batch, sft_loss_formula),
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),
+    ("art", "actor"): LossHooks(
+        prepare_flow_grpo_batch, art_loss_formula, train_input=attach_reward_guidance, recompute_old=True
+    ),
 }
 
 

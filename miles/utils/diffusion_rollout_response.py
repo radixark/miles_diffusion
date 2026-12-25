@@ -175,6 +175,8 @@ def _parse_cond_kwargs(
         pos=deserialize_func(data.get("pos")),
         mask=deserialize_func(data.get("mask")),
         text_ids=deserialize_func(data.get("text_ids")),
+        flux3_img_4d_rope_pos_ids=deserialize_func(data.get("flux3_img_4d_rope_pos_ids")),
+        flux3_txt_4d_rope_pos_ids=deserialize_func(data.get("flux3_txt_4d_rope_pos_ids")),
         text_mask=deserialize_func(data.get("text_mask")),
         fps=data.get("fps"),
     )

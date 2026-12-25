@@ -18,7 +18,7 @@ miles_diffusion/
 │   │   │   ├── actor.py           # FSDPTrainRayActor: wrap, forward, loss, step
 │   │   │   ├── configs/           # TrainPipelineConfig per model family
 │   │   │   ├── models/            # native/: native model packages (ltx, h3); diffusers/: parallel plans
-│   │   │   ├── loss_hub/          # loss hooks per (loss_type, role): flow_grpo / nft / sft / dmd2
+│   │   │   ├── loss_hub/          # loss hooks per (loss_type, role): flow_grpo / nft / sft / dmd2 / art
 │   │   │   ├── sequence_parallel/ # USP = Ulysses × Ring
 │   │   │   ├── monkey_patches/    # FSDP2 param-dtype patch (torch 2.11 gated)
 │   │   │   ├── mixed_precision.py # per-parameter dtype map compilation
@@ -129,6 +129,20 @@ docs-only PRs (which stop after the CPU stages), manual dispatches, and the nigh
 Adding a label means adding an entry to `tests/ci/labels.py` **and** creating the matching
 `run-ci-<key>` label in GitHub repo settings. The workflow needs no edit — the stage job filters
 at runtime.
+
+### Rerunning CI from PR comments
+
+Maintainers with repository `write` or `admin` access can trigger targeted reruns on an open PR by
+posting a standalone comment:
+
+- `/rerun-failed-ci` — reruns the failed jobs (and dependent jobs) of the latest failed `pre-commit`
+  and `PR Test` runs on the PR's current head commit.
+- `/rerun-test <test-file>` — dispatches `.github/workflows/run-ci-file.yml` to run one registered
+  test file (for example `/rerun-test tests/fast/ci/test_ci_register.py`) on the PR's current head,
+  reacting with 👍 on acceptance and posting a live status comment updated with the final result and
+  elapsed time. For fork PRs, the exact current head commit must carry an active `write`/`admin`
+  approval before `/rerun-test` runs. Unfinished `/rerun-test` runs are cancelled automatically when
+  the PR closes.
 
 ### E2E metric standards
 

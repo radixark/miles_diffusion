@@ -5,6 +5,7 @@
     sft_loss      --train-only with an external producer; the SFT prepare / loss hooks need no path
     dmd2          --teacher-load, ODE rollout stopped at a random step; the critic group's and the actor's hooks
                   come from the loss hub by role, so the trainer args carry no hook path
+    art           DiffusionART: ODE rollout whose every step sde_window makes a train pair, two optimizer steps
 
 Per-stream SDE settings and KL betas: one value for every stream, or one for each stream of the run, each named
 once. One KL beta > 0 over ode and scored streams is rejected: their KL terms differ in scale. Any stream's beta > 0
@@ -18,7 +19,8 @@ Flow-GRPO trains exactly the streams rolled out with sde or cps, so a stream tha
 out as ode.
 
 A model whose forward reads an extra stream (the fake family echo_model) rolls it out under every rollout loss; SFT
-sends no rollout request. NFT still trains the primary stream alone; DMD2 distills the streams it names.
+sends no rollout request. NFT and DiffusionART still train the primary stream alone; DMD2 distills the streams it
+names.
 MiniMax H3 is such a model: its Flow-GRPO recipe trains the video and writes the audio stream out as ode; its DMD2
 recipe distills both streams.
 
@@ -59,7 +61,7 @@ COMMON_ARGV = (
 # The last --diffusion-model-family wins: this picks the fake family whose forward reads the stream "echo".
 ECHO_MODEL = " --diffusion-model-family echo_model"
 # With the stream echo fed and not trained, the dynamics each rollout loss gives the two streams.
-SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode"}
+SDE_TYPES = {"policy_loss": "main=sde,echo=ode", "nft": "ode", "dmd2": "ode", "art": "ode"}
 # DMD2's critic noises every stream the forward reads, each through its own shift.
 ECHO_FLOW_SHIFT = " --fsdp-flow-shift main=3.0,echo=1.5"
 ARGV_BY_LOSS_TYPE = {
@@ -78,6 +80,12 @@ ARGV_BY_LOSS_TYPE = {
     + "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 --dmd2-critic-steps-per-rollout 2 "
     "--fsdp-flow-shift main=3.0 --diffusion-sde-type ode --diffusion-guidance-scale 1.0 --rm-type none "
     "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step",
+    # The last --num-steps-per-rollout and --global-batch-size win: each optimizer step trains one of a prompt's two
+    # samples.
+    "art": COMMON_ARGV
+    + "--loss-type art --diffusion-sde-type ode --diffusion-num-steps 4 --diffusion-num-sde-steps 4 "
+    "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
+    "--num-steps-per-rollout 2 --global-batch-size 4",
 }
 
 
@@ -266,7 +274,7 @@ def test_a_checkpoint_component_for_a_module_the_run_does_not_train_is_rejected(
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --hf-checkpoint-component transfomer=transformer_ref")
 
 
-@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2"])
+@pytest.mark.parametrize("loss_type", ["policy_loss", "nft", "dmd2", "art"])
 def test_a_rollout_run_over_one_stream_trains_that_stream(parse, loss_type):
     assert parse(ARGV_BY_LOSS_TYPE[loss_type]).fsdp_supervised_streams == ["main"]
 
@@ -454,12 +462,16 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
 
 
-def test_nft_trains_the_primary_stream_alone(parse):
-    """Its converter and forward read the primary stream; a second supervised stream would be named, not trained."""
-    with pytest.raises(ValueError, match="trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
-    with pytest.raises(ValueError, match="trains the primary one alone: pass --fsdp-supervised-streams main"):
-        parse(ARGV_BY_LOSS_TYPE["nft"] + ECHO_MODEL)
+@pytest.mark.parametrize("loss_type", ["nft", "art"])
+def test_nft_and_art_train_the_primary_stream_alone(parse, loss_type):
+    """Their losses read the primary stream; a second supervised stream would be named, not trained."""
+    with pytest.raises(ValueError, match=f"--loss-type {loss_type} trains the primary stream alone"):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
+    with pytest.raises(
+        ValueError,
+        match=f"--loss-type {loss_type} trains the primary one alone: pass --fsdp-supervised-streams main",
+    ):
+        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
 
 
 @pytest.mark.parametrize("supervised", ["main", "main,echo"])
@@ -544,6 +556,9 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             "--diffusion-sde-type sde --fsdp-flow-shift main=0",
             "must be finite and positive",
             id="the flow-shift rules",
+        ),
+        pytest.param(
+            "--loss-type art --diffusion-sde-type ode", "--loss-type art trains every rollout step", id="the art rules"
         ),
         pytest.param(
             "--diffusion-sde-type sde --teacher-from-lora-base",
