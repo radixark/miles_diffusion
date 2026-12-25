@@ -56,6 +56,9 @@ class FSDPArgs:
 
     # Ranks over which each MoE layer's experts are split; a model needs StackedExperts for it.
     expert_parallel_size: int = 1
+    # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
+    # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
+    expert_fsdp_size: int = 1
 
     # Train-actor deterministic mode; see validate_attention_args for the backend
     # support matrix. Name kept identical to Megatron's.
@@ -200,10 +203,16 @@ def validate_hybrid_shard_args(args) -> None:
 
 
 def validate_expert_parallel_args(args) -> None:
-    replica_size = args.actor_num_gpus_per_node * args.actor_num_nodes // args.dp_replicate_size
-    if args.expert_parallel_size < 1 or replica_size % args.expert_parallel_size:
+    world_size = args.actor_num_gpus_per_node * args.actor_num_nodes
+    ep_size, expert_fsdp_size = args.expert_parallel_size, args.expert_fsdp_size
+    if ep_size < 1 or expert_fsdp_size < 1 or world_size % (ep_size * expert_fsdp_size):
         raise ValueError(
-            f"--expert-parallel-size {args.expert_parallel_size} does not divide the {replica_size} ranks of a replica"
+            f"--expert-parallel-size {ep_size} x --expert-fsdp-size {expert_fsdp_size} does not divide the "
+            f"{world_size} ranks"
+        )
+    if expert_fsdp_size > 1 and ep_size == 1:
+        raise ValueError(
+            "--expert-fsdp-size shards the experts of each expert-parallel rank: add --expert-parallel-size"
         )
 
 

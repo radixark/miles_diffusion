@@ -54,13 +54,32 @@ def test_validate_hybrid_shard_args_accepts(world_size, dp_replicate_size, sp_si
     validate_hybrid_shard_args(hybrid_shard_args(world_size, dp_replicate_size, sp_size))
 
 
-# 8 divides the world, but the experts of one replica split over 4 ranks at most.
-@pytest.mark.parametrize("dp_replicate_size, ep_size", [(1, 0), (1, 3), (2, 8)])
-def test_validate_expert_parallel_args_rejects(dp_replicate_size, ep_size):
+def expert_args(dp_replicate_size, ep_size, expert_fsdp_size):
     args = hybrid_shard_args(8, dp_replicate_size, sp_size=1)
-    args.expert_parallel_size = ep_size
-    with pytest.raises(ValueError, match="--expert-parallel-size"):
-        validate_expert_parallel_args(args)
+    args.expert_parallel_size, args.expert_fsdp_size = ep_size, expert_fsdp_size
+    return args
+
+
+@pytest.mark.parametrize(
+    "ep_size, expert_fsdp_size",
+    [
+        (0, 1),
+        (3, 1),  # does not divide the world
+        (4, 4),  # ep x expert_fsdp over the world
+        (1, 2),  # experts sharded without being split
+    ],
+)
+def test_validate_expert_parallel_args_rejects(ep_size, expert_fsdp_size):
+    with pytest.raises(ValueError, match="--expert-"):
+        validate_expert_parallel_args(expert_args(1, ep_size, expert_fsdp_size))
+
+
+# The expert view takes no part of the hybrid-shard one: ep may exceed the ranks of a replica.
+@pytest.mark.parametrize(
+    "dp_replicate_size, ep_size, expert_fsdp_size", [(2, 8, 1), (4, 4, 2), (1, 2, 1), (1, 2, 4), (2, 2, 4)]
+)
+def test_validate_expert_parallel_args_accepts(dp_replicate_size, ep_size, expert_fsdp_size):
+    validate_expert_parallel_args(expert_args(dp_replicate_size, ep_size, expert_fsdp_size))
 
 
 def test_mesh_axes():

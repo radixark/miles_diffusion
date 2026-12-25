@@ -132,7 +132,10 @@ def check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype):
     torch.manual_seed(0)
     whole = nn.Sequential(ToyLayer(), ToyLayer())
     model = copy.deepcopy(whole)
-    meshes = build_fsdp_meshes("cpu", dist.get_world_size(), dp_replicate=1, sp_size=1, ep_size=ep_size)
+    world_size = dist.get_world_size()
+    meshes = build_fsdp_meshes(
+        "cpu", world_size, dp_replicate=1, sp_size=1, ep_size=ep_size, expert_fsdp_size=world_size // ep_size
+    )
     args = Namespace(diffusion_forward_dtype="fp64", fsdp_reduce_dtype=reduce_dtype)
     plan = FSDPParallelPlan(no_split_modules=no_split_modules)
     apply_fsdp2(model, plan, mesh=meshes["fsdp"], expert_mesh=meshes["experts"], args=args)
