@@ -5,6 +5,7 @@
     each actor                       -->  pins only its node's GPUs
     the engine's second node         -->  does not wait for an HTTP server, which only the first node runs
     an engine of 6 GPUs on nodes of 4 -->  rejected: its ranks would never all launch
+    12 rollout GPUs in engines of 8   -->  rejected: the last engine would have no second node
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -26,6 +27,7 @@ def _args(**overrides):
     base = dict(
         hf_checkpoint="Qwen/Qwen-Image",
         diffusion_flow_shift=None,
+        rollout_num_gpus=16,
         rollout_num_gpus_per_engine=8,
         num_gpus_per_node=4,
         sglang_tp_size=1,
@@ -85,6 +87,18 @@ def test_an_engine_fits_in_a_node_or_spans_whole_nodes(per_engine, valid):
         arguments.validate_args(args)
     else:
         with pytest.raises(ValueError, match="span whole nodes"):
+            arguments.validate_args(args)
+
+
+@pytest.mark.parametrize(
+    "rollout_num_gpus, train_only, valid", [(16, False, True), (12, False, False), (None, True, True)]
+)
+def test_engines_that_span_nodes_come_whole(rollout_num_gpus, train_only, valid):
+    args = _args(rollout_num_gpus=rollout_num_gpus, train_only=train_only, sglang_tp_size=None, sglang_sp_degree=None)
+    if valid:
+        arguments.validate_args(args)
+    else:
+        with pytest.raises(ValueError, match="whole number of engines"):
             arguments.validate_args(args)
 
 
