@@ -173,8 +173,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
 
     train_backend_args = (
         "--train-backend fsdp "
-        "--fsdp-master-dtype bf16 "
-        "--fsdp-reduce-dtype bf16 "
+        "--fsdp-master-dtype fp32 "
+        "--fsdp-reduce-dtype fp32 "
         "--diffusion-forward-dtype bf16 "
     )
 

@@ -1,5 +1,6 @@
 """
-LoRA IPC buckets for a family whose rollout fuses q / k / v (H3: to_q, to_k, to_v -> qkv_proj).
+LoRA IPC buckets for a family whose rollout fuses q / k / v (H3: to_q, to_k, to_v -> qkv_proj;
+FLUX 3 image: q_proj, k_proj, v_proj -> to_qkv, adapters and full weights alike).
 
     units (one LoRA module each: lora_A + lora_B), buffer smaller than any unit
 
@@ -28,21 +29,29 @@ def _adapter_unit(module: str) -> list[tuple[str, torch.Tensor]]:
     return [(f"{module}.lora_A", torch.zeros(4, 8)), (f"{module}.lora_B", torch.zeros(8, 4))]
 
 
-def _buckets(modules: list[str]) -> list[list[str]]:
-    units = assemble_atomic_update_groups(map(_adapter_unit, modules), get_hf_atomic_update_groups("h3"))
+def _weight_unit(module: str) -> list[tuple[str, torch.Tensor]]:
+    return [(f"{module}.weight", torch.zeros(8, 8))]
+
+
+def _buckets(modules: list[str], family: str = "h3", unit=_adapter_unit) -> list[list[str]]:
+    units = assemble_atomic_update_groups(map(unit, modules), get_hf_atomic_update_groups(family))
     return [[name for name, _ in bucket] for bucket in pack_units_by_size(units, max_bytes=1)]
 
 
-def test_fused_qkv_adapters_share_one_bucket():
+@pytest.mark.parametrize(
+    "family,unit,qkv,out,unit_len",
+    [
+        ("h3", _adapter_unit, ("to_q", "to_k", "to_v"), "to_out.0", 2),
+        ("flux3_image", _adapter_unit, ("q_proj", "k_proj", "v_proj"), "attn_out", 2),
+        ("flux3_image", _weight_unit, ("q_proj", "k_proj", "v_proj"), "attn_out", 1),
+    ],
+)
+def test_fused_qkv_units_share_one_bucket(family, unit, qkv, out, unit_len):
     attention = "transformer_blocks.0.attn"
-    buckets = _buckets([f"{attention}.to_q", f"{attention}.to_k", f"{attention}.to_v", f"{attention}.to_out.0"])
+    buckets = _buckets([f"{attention}.{name}" for name in (*qkv, out)], family, unit)
 
-    assert [len(bucket) for bucket in buckets] == [6, 2]
-    assert {name.rsplit(".", 1)[0] for name in buckets[0]} == {
-        f"{attention}.to_q",
-        f"{attention}.to_k",
-        f"{attention}.to_v",
-    }
+    assert [len(bucket) for bucket in buckets] == [3 * unit_len, unit_len]
+    assert {name.rsplit(".", 1)[0] for name in buckets[0]} == {f"{attention}.{name}" for name in qkv}
 
 
 def test_partially_targeted_fused_projection_fails():

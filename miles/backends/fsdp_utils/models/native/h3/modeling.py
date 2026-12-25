@@ -10,32 +10,26 @@ channels, the second with 1 + scale taken on the table before its rows are selec
 
 from __future__ import annotations
 
-import importlib
 import logging
 import math
-from types import ModuleType
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
+
+from ..attention import attend_with_sdpa
+from ..attention import installed_flash_attention_entrypoints as flash_attention_entrypoints
+from ..attention import required_flash_kernel_label
 
 logger = logging.getLogger(__name__)
 
 # A row's modality tag: 0 video, 1 text, 2 audio. Each (timestep, modality) pair owns one row of an AdaLN table.
 MODALITY_NUM = 3
 
-
-def flash_attention_entrypoints(backend: str) -> list[tuple[str, ModuleType, str]]:
-    """The installed flash kernel ``backend`` names, which deterministic mode patches with ``deterministic=True``."""
-    return [(backend, importlib.import_module(INSTALLED_FLASH_ATTN[backend][0]), "flash_attn_func")]
-
-
-def required_flash_kernel_label(backend: str) -> str:
-    return backend
+_ = flash_attention_entrypoints, required_flash_kernel_label
 
 
 def enable_gradient_checkpointing(model: nn.Module) -> None:
@@ -108,13 +102,6 @@ class RotaryPosEmbed(nn.Module):
         freqs = torch.cat(freqs.unbind(dim=1), dim=-1)
         freqs = torch.cat((freqs, freqs), dim=-1)
         return freqs.cos(), freqs.sin()
-
-
-def attend_with_sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    """torch's SDPA on [B, S, heads, head_dim] tensors, in and out."""
-    return F.scaled_dot_product_attention(
-        query.permute(0, 2, 1, 3), key.permute(0, 2, 1, 3), value.permute(0, 2, 1, 3)
-    ).permute(0, 2, 1, 3)
 
 
 class Attention(nn.Module):

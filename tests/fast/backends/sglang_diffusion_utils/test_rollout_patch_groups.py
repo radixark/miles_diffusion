@@ -46,6 +46,7 @@ class TestRolloutPatchGroups:
         assert "qwen_image" in mp._ROLLOUT_PATCH_APPLIERS
         assert "wan" in mp._ROLLOUT_PATCH_APPLIERS
         assert "ltx" in mp._ROLLOUT_PATCH_APPLIERS
+        assert "flux3_image" in mp._ROLLOUT_PATCH_APPLIERS
 
 
 class TestLtxPatchGroups:

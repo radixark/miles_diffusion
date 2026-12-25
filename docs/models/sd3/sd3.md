@@ -13,7 +13,7 @@ DiT transformer with two text-conditioning inputs (`encoder_hidden_states` +
 
 - Single DiT component — weight sync targets `--update-weight-target-module transformer` (default).
 - LoRA on the joint-attention `attn` projections of both streams (image `to_*`, text `add_*_proj` / `to_add_out`).
-- Supports **Flow-GRPO** (OCR, HPS, or 0.8 OCR + 0.2 PickScore) and **DiffusionNFT** (PickScore) objectives.
+- Supports **Flow-GRPO** (OCR, HPS, 0.8 OCR + 0.2 PickScore, or GenEval + 20 × PickScore) and **DiffusionNFT** (PickScore) objectives.
 - Gated Hugging Face model — requires `HF_TOKEN`.
 
 ## 2. Supported variants
@@ -52,6 +52,9 @@ Prompt datasets live under
 | GRPO + OCR | `flowgrpo_ocr` | `.../flowgrpo_ocr/train.jsonl` |
 | GRPO + HPS | `hpdv2` | `.../hpdv2/train.jsonl` |
 | NFT + PickScore | `flowgrpo_pickscore` | `.../flowgrpo_pickscore/train.jsonl` |
+
+The GenEval + PickScore recipe takes Flow-GRPO's own GenEval training prompts instead: its launch script downloads and
+converts them to `flowgrpo_geneval/train.jsonl` under `--data-dir`.
 
 Launch scripts download the matching subset automatically via
 `command_utils.hf_download_dataset`. Override the download root with
@@ -105,6 +108,7 @@ All recipes are Python modules under `scripts/`. Each exposes a Typer CLI
 | `run_diffusion_grpo_sd3_hps_sglang.py` | HPS | 2 colocate | Flow-GRPO |
 | `run_diffusion_grpo_sd3_hpsv3_sglang.py` | HPSv3 | 2 colocate | Flow-GRPO |
 | `run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` | 0.8 OCR + 0.2 PickScore | 2 colocate | Flow-GRPO |
+| `run_diffusion_grpo_sd3_geneval_pickscore_sglang.py` | GenEval + 20 × PickScore | 2 colocate | Flow-GRPO |
 | `run_diffusion_nft_sd3_pickscore.py` | PickScore | 3 (2+1) | DiffusionNFT |
 
 ### 5.2 Flow-GRPO + OCR (2 GPU colocate)
