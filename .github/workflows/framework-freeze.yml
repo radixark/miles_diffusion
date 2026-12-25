@@ -1,0 +1,77 @@
+name: Framework Freeze Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  framework-freeze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ format('refs/pull/{0}/merge', github.event.pull_request.number) }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Fetch live PR labels
+        id: labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pull_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            // Re-runs replay the original event payload, so read the live PR state.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            const allowed = pr.labels.some((label) => label.name === "allow-framework-change");
+            core.setOutput("allow_framework_change", allowed ? "true" : "false");
+
+      - name: Enforce framework freeze on feature PRs
+        shell: bash
+        env:
+          ALLOW_FRAMEWORK_CHANGE: ${{ steps.labels.outputs.allow_framework_change }}
+        run: |
+          CHANGED=$(git diff --name-only HEAD^1 HEAD -- \
+            miles/plugins/ \
+            miles/streams/ \
+            miles/backends/fsdp_utils/actor.py \
+            miles/ray/rollout.py \
+            miles/utils/trainer_config.py \
+            miles/backends/training_utils/weight_update/hf_weight_iterator/atomic_groups.py \
+            miles/backends/sglang_diffusion_utils/monkey_patches/__init__.py \
+            miles/rollout/encoder_hub/__init__.py \
+            miles/rollout/rm_hub/__init__.py \
+            train_diffusion_async.py \
+            .github/CODEOWNERS \
+            .github/workflows/framework-freeze.yml \
+            tests/fast/architecture/test_framework_freeze.py)
+          if [ -n "$CHANGED" ]; then
+            echo "Files modified under frozen framework layer:"
+            echo "$CHANGED"
+            if [ "$ALLOW_FRAMEWORK_CHANGE" != "true" ]; then
+              echo "::error::PRs modifying frozen miles/ framework modules or freeze-gate enforcement files are forbidden for feature work. Implement new algorithms, models, rewards, or modalities under miles_plugins/ instead, or obtain framework-owner approval and add the 'allow-framework-change' label."
+              exit 1
+            fi
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --no-cache-dir pytest
+
+      - name: Verify stdlib AST framework freeze and zero-heavy-import registry discovery
+        env:
+          PYTHONPATH: "."
+        run: python -m pytest -q tests/fast/architecture/test_framework_freeze.py
