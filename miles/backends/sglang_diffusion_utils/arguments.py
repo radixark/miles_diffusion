@@ -96,6 +96,12 @@ def add_sglang_diffusion_arguments(parser):
 
 
 def validate_args(args):
+    per_engine, per_node = args.rollout_num_gpus_per_engine, args.num_gpus_per_node
+    if per_engine > per_node and per_engine % per_node:
+        raise ValueError(
+            f"--rollout-num-gpus-per-engine ({per_engine}) must fit in one node or span whole nodes of "
+            f"--num-gpus-per-node ({per_node}) GPUs"
+        )
     if args.sglang_tp_size is not None and args.sglang_sp_degree is not None:
         if args.sglang_tp_size * args.sglang_sp_degree != args.rollout_num_gpus_per_engine:
             raise ValueError(
