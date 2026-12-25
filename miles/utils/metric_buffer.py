@@ -1,10 +1,13 @@
 """Scalar metric accumulation with the reduction op declared once per metric."""
 
+from __future__ import annotations
+
 import math
 from enum import Enum, auto
+from typing import TYPE_CHECKING
 
-import torch
-import torch.distributed as dist
+if TYPE_CHECKING:
+    import torch
 
 
 class MetricReduce(Enum):
@@ -14,6 +17,8 @@ class MetricReduce(Enum):
 
 
 def _group_size(group) -> int:
+    import torch.distributed as dist
+
     if not (dist.is_available() and dist.is_initialized()):
         return 1
     return dist.get_world_size(group)
@@ -41,6 +46,8 @@ class MetricBuffer:
         self._replicated: dict[str, torch.Tensor] = {}
 
     def _scalar(self, value: torch.Tensor | float) -> torch.Tensor:
+        import torch
+
         if not isinstance(value, torch.Tensor):
             return torch.tensor(value, device=self._device, dtype=torch.float64)
         # reshape(()) rejects a non-scalar instead of silently reducing it.
@@ -57,6 +64,8 @@ class MetricBuffer:
         self._counts[key] += float(count)
 
     def emit_max(self, key: str, value: torch.Tensor) -> None:
+        import torch
+
         self._check_reduce(key, MetricReduce.MAX)
         self._maxes[key] = torch.maximum(self._maxes[key], self._scalar(value))
 
@@ -66,6 +75,9 @@ class MetricBuffer:
 
     def reduce(self) -> dict[str, float]:
         """Combine across `group` and materialize; every rank in it must call this."""
+        import torch
+        import torch.distributed as dist
+
         world = _group_size(self._group)
         out: dict[str, float] = {}
 

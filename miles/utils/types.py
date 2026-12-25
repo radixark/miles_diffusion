@@ -9,6 +9,7 @@ from safetensors.torch import load
 
 if TYPE_CHECKING:
     from miles.utils.output_store import StoredTensor
+    from miles.streams.groups import StreamGroup
 
 
 def decode_tensor(data: bytes) -> torch.Tensor:
@@ -52,6 +53,8 @@ class CondKwargs:
     text_ids: torch.Tensor | None = None
     text_mask: torch.Tensor | None = None
     fps: float | None = None
+    # Model-specific conditioning fields not listed above (populated generically during rollout parsing).
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -96,6 +99,16 @@ class GeneratedMedia:
     # [C, L] waveform at audio_sample_rate.
     audio: torch.Tensor | StoredTensor | None = None
     audio_sample_rate: int | None = None
+    # Decoded media for any additional modality stream (e.g. "action", "depth") and per-stream metadata.
+    extra_media: dict[str, torch.Tensor | StoredTensor] = field(default_factory=dict)
+    extra_media_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def get_stream(self, name: str) -> torch.Tensor | StoredTensor | None:
+        if name == "visual":
+            return self.visual
+        if name == "audio":
+            return self.audio
+        return self.extra_media.get(name)
 
 
 @dataclass
@@ -130,6 +143,9 @@ class Sample:
     # With --use-output-store it is stored and released with generated_output.
     generated_audio: torch.Tensor | None = None
     audio_sample_rate: int | None = None
+    # Decoded outputs & metadata for non-visual/non-audio streams (e.g. "action", "depth").
+    extra_generated_media: dict[str, Any] = field(default_factory=dict)
+    extra_media_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     rollout_log_probs: torch.Tensor | None = None
     rollout_debug_tensors: RolloutDebugTensors | None = None
     denoising_env: DenoisingEnv | None = None
@@ -187,8 +203,19 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args) -> float:
-        return self.reward if not args.reward_key else self.reward[args.reward_key]
+    def get_reward_value(self, args, group: StreamGroup | None = None) -> float:
+        if group is not None:
+            if isinstance(self.reward, dict):
+                if group.name in self.reward:
+                    return float(self.reward[group.name])
+                if group.reward_key and group.reward_key in self.reward:
+                    return float(self.reward[group.reward_key])
+            elif self.reward is not None:
+                return float(self.reward)
+        reward_key = getattr(args, "reward_key", None)
+        if isinstance(self.reward, dict) and reward_key:
+            return float(self.reward[reward_key])
+        return self.reward if not reward_key else self.reward[reward_key]
 
     @property
     def generated_media(self) -> GeneratedMedia:
@@ -197,4 +224,6 @@ class Sample:
             visual=self.generated_output,
             audio=self.generated_audio,
             audio_sample_rate=self.audio_sample_rate,
+            extra_media=dict(self.extra_generated_media) if self.extra_generated_media else {},
+            extra_media_metadata={k: dict(v) for k, v in (self.extra_media_metadata or {}).items()},
         )

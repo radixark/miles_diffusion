@@ -261,3 +261,71 @@ class VideoSource(MediaSource):
 def visual_source(path: str) -> ImageSource | VideoSource:
     """The image or video source for a visual file, chosen by its extension."""
     return ImageSource(path) if Path(path).suffix.lower() in IMAGE_EXTENSIONS else VideoSource(path)
+
+
+# ---------------------------------------------------------------------------
+# Write: decoded Sample media -> PNG / MP4 (+ optional AAC soundtrack)
+# ---------------------------------------------------------------------------
+
+
+def _mux_audio(video_path: str, audio: torch.Tensor, sample_rate: int, path: str) -> None:
+    import imageio_ffmpeg
+
+    # [C, L] waveform as interleaved float32 PCM on stdin.
+    pcm = audio.float().clamp(-1, 1).t().contiguous().numpy().tobytes()
+    subprocess.run(
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            video_path,
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(audio.shape[0]),
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-shortest",
+            path,
+        ],
+        input=pcm,
+        check=True,
+    )
+
+
+def write_sample_media(sample, stem: str, *, fps: float) -> str | None:
+    """Write ``sample.generated_output`` as ``stem.mp4`` (with its audio track, if any) or ``stem.png``."""
+    import imageio
+    import numpy as np
+
+    output = sample.generated_output
+    if output is None or not isinstance(output, torch.Tensor) or output.ndim != 4:
+        return None
+    # generated_output is [C, F, H, W]; rescale to uint8 once.
+    arr = output.float().cpu().numpy()
+    if arr.max() <= 1.0 + 1e-3:
+        arr = arr * 255.0
+    arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.shape[1] == 1:
+        path = f"{stem}.png"
+        imageio.imwrite(path, arr[:, 0, :, :].transpose(1, 2, 0))
+        return path
+    path = f"{stem}.mp4"
+    frames = [arr[:, f, :, :].transpose(1, 2, 0) for f in range(arr.shape[1])]
+    audio = sample.generated_audio
+    if audio is not None and sample.audio_sample_rate is None:
+        raise ValueError("generated_audio requires audio_sample_rate to mux with video")
+    video_path = path if audio is None else f"{stem}.video.mp4"
+    imageio.mimsave(video_path, frames, fps=fps, codec="libx264", format="FFMPEG")
+    if audio is not None:
+        _mux_audio(video_path, audio, sample.audio_sample_rate, path)
+        Path(video_path).unlink()
+    return path

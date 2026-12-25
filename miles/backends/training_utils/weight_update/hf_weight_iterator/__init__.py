@@ -1,10 +1,14 @@
 """Backend-neutral API for streaming training-side weights as HF-named tensors."""
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import (
     AtomicUpdateGroup,

@@ -70,11 +70,30 @@ def test_scorer_without_required_media_is_rejected_when_its_pool_is_built(actor)
         _pool(type("Scorer", (), {}))
 
 
-@pytest.mark.parametrize("required_media", [frozenset(), frozenset({"video"})], ids=["empty", "unknown_field"])
-def test_required_media_must_name_visual_or_audio(actor, required_media):
-    """Either would have the pool send the scorer nothing, and the scorer crash on a None it cannot explain."""
-    with pytest.raises(TypeError, match="must name visual, audio or both"):
+@pytest.mark.parametrize("required_media", [frozenset(), frozenset({""})], ids=["empty", "blank_name"])
+def test_required_media_must_be_non_empty_stream_names(actor, required_media):
+    """Empty or blank stream names would send the scorer nothing."""
+    with pytest.raises(TypeError, match="non-empty set of stream names"):
         _pool(_scorer(required_media))
+
+
+@pytest.mark.asyncio
+async def test_arbitrary_stream_required_media_filters_and_forwards(actor):
+    """A reward scoring a 3rd modality (e.g. 'action') receives only that stream."""
+    action = torch.randn(5, 7)
+    sample = Sample(
+        prompt="pick cube",
+        generated_output=_VIDEO,
+        generated_audio=_WAVEFORM,
+        audio_sample_rate=16,
+        extra_generated_media={"action": action},
+        extra_media_metadata={"action": {"hz": 50}},
+    )
+    await _pool(_scorer(frozenset({"action"})), name="vla").score([sample.generated_media], [sample.prompt])
+    sent = _sent_output(actor)
+    assert sent.visual is None and sent.audio is None
+    assert sent.get_stream("action") is action
+    assert sent.extra_media_metadata == {"action": {"hz": 50}}
 
 
 @pytest.mark.asyncio

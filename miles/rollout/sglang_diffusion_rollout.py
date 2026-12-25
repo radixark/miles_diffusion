@@ -144,7 +144,7 @@ class GenerateState(metaclass=SingletonMeta):
         self.response_parsers = [
             RolloutImageResponseParserActor.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=self.node_id, soft=False)
-            ).remote()
+            ).remote(primary_stream=getattr(args, "primary_stream", "visual"))
             for _ in range(args.rollout_parser_num_workers)
         ]
         self._parser_rr = 0
@@ -311,14 +311,22 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
     The samples' outputs become ``None``, except the kept ones, which become tensors; a waveform follows its
     sample's output. The rollout's release deletes whatever a failed delete leaves.
     """
-    # The engine stores a response's outputs together: where the output is stored, so is the waveform, if any.
-    stored_samples = [sample for sample in samples if isinstance(sample.generated_output, StoredTensor)]
+    # The engine stores a response's outputs together: collect any sample with a stored visual, audio, or extra output.
+    stored_samples = [
+        sample
+        for sample in samples
+        if isinstance(sample.generated_output, StoredTensor)
+        or isinstance(sample.generated_audio, StoredTensor)
+        or any(isinstance(v, StoredTensor) for v in (sample.extra_generated_media or {}).values())
+    ]
     if not stored_samples:
         return
     # taken before the read is awaited, so concurrent microgroups keep at most --wandb-log-num-images in all
-    media_samples = stored_samples[: state.media_outputs_left]
+    media_samples = [s for s in stored_samples if isinstance(s.generated_output, StoredTensor)][
+        : state.media_outputs_left
+    ]
     state.media_outputs_left -= len(media_samples)
-    waveform_samples = [sample for sample in media_samples if sample.generated_audio is not None]
+    waveform_samples = [sample for sample in media_samples if isinstance(sample.generated_audio, StoredTensor)]
     media_tensors, media_waveforms = [], []
     if media_samples:
         media_outputs = [sample.generated_output for sample in media_samples]
@@ -335,13 +343,24 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
             media_samples, waveform_samples, media_tensors = [], [], []
     output_refs = []
     for sample in stored_samples:
-        ref = sample.generated_output.ref
-        output_fields = {sample.generated_output.field}
-        if sample.generated_audio is not None:
-            output_fields.add(sample.generated_audio.field)
-        output_refs.append(
-            msgspec.structs.replace(ref, fields=tuple(spec for spec in ref.fields if spec.name in output_fields))
-        )
+        stored_items: list[StoredTensor] = []
+        if isinstance(sample.generated_output, StoredTensor):
+            stored_items.append(sample.generated_output)
+        if isinstance(sample.generated_audio, StoredTensor):
+            stored_items.append(sample.generated_audio)
+        for val in (sample.extra_generated_media or {}).values():
+            if isinstance(val, StoredTensor):
+                stored_items.append(val)
+        by_ref: dict[int, tuple[Any, set[str]]] = {}
+        for st in stored_items:
+            ref_id = id(st.ref)
+            if ref_id not in by_ref:
+                by_ref[ref_id] = (st.ref, set())
+            by_ref[ref_id][1].add(st.field)
+        for ref, output_fields in by_ref.values():
+            output_refs.append(
+                msgspec.structs.replace(ref, fields=tuple(spec for spec in ref.fields if spec.name in output_fields))
+            )
     try:
         await asyncio.to_thread(state.output_store.delete_many, output_refs)
     except Exception:
@@ -351,6 +370,8 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
     for sample in stored_samples:
         sample.generated_output = None
         sample.generated_audio = None
+        if sample.extra_generated_media:
+            sample.extra_generated_media.clear()
     for sample, tensor in zip(media_samples, media_tensors, strict=True):
         sample.generated_output = tensor
     for sample, waveform in zip(waveform_samples, media_waveforms, strict=True):

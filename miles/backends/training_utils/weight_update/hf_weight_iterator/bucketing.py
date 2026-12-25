@@ -4,10 +4,14 @@ A unit is the HF-named tensors one training-side parameter converted into
 (a plain weight, or weight + quant scales); units are indivisible.
 """
 
+from __future__ import annotations
+
 import dataclasses
 from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclasses.dataclass(frozen=True)
