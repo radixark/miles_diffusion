@@ -12,8 +12,8 @@ from miles.utils.types import DiTTrajectory, Sample
 def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
-    rewards: list[float],
-    raw_rewards: list[float],
+    rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
 ) -> dict[str, Any]:
     """One pair per sample: per stream, the student's input ``x_i`` at the stop step ``i`` and its x0 prediction there.
 

@@ -8,6 +8,8 @@ import torch
 from safetensors.torch import load
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from miles.utils.output_store import StoredTensor
 
 
@@ -153,6 +155,10 @@ class Sample:
     # Scalar from single RM (e.g. pickscore) or dict when combining multiple RMs
     # (--reward-key selects the scalar used for GRPO / logging).
     reward: float | dict[str, Any] | None = None
+    # Explicit per-view scalar rewards populated by route_rewards, keyed by StreamView.name.
+    view_rewards: dict[str, float] = field(default_factory=dict)
+    # Per-RM raw scores populated when union routing evaluates multiple built-in RMs.
+    rm_scores: dict[str, float] = field(default_factory=dict)
 
     class Status(Enum):
         PENDING = "pending"
@@ -190,8 +196,19 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args) -> float:
+    def get_reward_value(self, args: Namespace) -> float:
         return self.reward if not args.reward_key else self.reward[args.reward_key]
+
+    def get_view_reward(self, args: Namespace, view_name: str) -> float:
+        if view_name in self.view_rewards:
+            return self.view_rewards[view_name]
+        if not isinstance(self.reward, dict):
+            return float(self.reward)
+        spec = args.reward_specs.get(view_name)
+        for key in (None if spec is None else spec.reward_key, args.reward_key, view_name):
+            if key and key in self.reward:
+                return float(self.reward[key])
+        raise KeyError(f"Reward dict keys {sorted(self.reward)} contain no entry for view {view_name!r}")
 
     @property
     def generated_media(self) -> GeneratedMedia:

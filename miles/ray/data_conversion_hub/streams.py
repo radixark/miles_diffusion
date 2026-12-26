@@ -10,6 +10,50 @@ def own_row(row):
     return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
 
 
+def _transpose_view_rewards(
+    values: list[float] | dict[str, list[float]],
+    num_samples: int,
+    default_view: str,
+    label: str,
+) -> list[dict[str, float]]:
+    mapping = {default_view: values} if not isinstance(values, dict) else values
+    for view_name, view_values in mapping.items():
+        if len(view_values) != num_samples:
+            raise ValueError(
+                f"{label} length mismatch for view {view_name!r}: samples={num_samples}, got {len(view_values)}"
+            )
+    return [
+        {view_name: float(view_values[index]) for view_name, view_values in mapping.items()}
+        for index in range(num_samples)
+    ]
+
+
+def resolve_view_rewards(
+    num_samples: int,
+    default_view: str,
+    rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
+    *,
+    label: str = "convert",
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Validate and transpose per-view reward lists into per-sample `{view_name: float}` dicts.
+
+    Args:
+        num_samples: Expected number of rollout samples.
+        default_view: View key assigned when legacy unit-test callers pass a flat `list[float]`.
+        rewards: Normalized advantages as `{view_name: list[float]}` (or legacy `list[float]`).
+        raw_rewards: Unnormalized rewards matching the shape and view keys of `rewards`.
+        label: Converter name included in length-mismatch error messages.
+
+    Returns:
+        Tuple `(view_advantages_per_sample, view_raw_rewards_per_sample)` with `dict[str, float]` per sample.
+    """
+    return (
+        _transpose_view_rewards(rewards, num_samples, default_view, label),
+        _transpose_view_rewards(raw_rewards, num_samples, default_view, label),
+    )
+
+
 def stream_rollouts(args, sample: Sample) -> dict[str, RolloutStreamData]:
     """The rollout data of every stream the forward reads; the primary stream's is the sample's top-level fields."""
     missing = [stream_name for stream_name in args.forward_extra_streams if stream_name not in sample.extra_streams]

@@ -1,61 +1,50 @@
 import asyncio
+import importlib
+from collections.abc import Callable
+from typing import Any
 
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
 
+BUILTIN_RM_SPECS: dict[str, tuple[str, str]] = {
+    "ocr": (".ocr", "ocr_rm"),
+    "pickscore": (".pickscore", "pickscore_rm"),
+    "hps": (".hps", "hps_rm"),
+    "hpsv3": (".hpsv3", "hpsv3_rm"),
+    "geneval": (".geneval", "geneval_rm"),
+    "clap": (".clap", "clap_rm"),
+    "custom_api": (".api", "custom_api_rm"),
+    "openai_api": (".openai_api", "openai_api_rm"),
+    "dover": (".dover", "dover_rm"),
+    "audiobox": (".audiobox", "audiobox_rm"),
+}
 
-def _resolve_rm_type(args, sample: Sample) -> str:
+BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RM_SPECS})
+
+
+def load_builtin_rm(rm_type: str) -> Callable[..., Any]:
+    """Load the batch scorer function for a registered built-in `rm_type`."""
+    spec = BUILTIN_RM_SPECS.get(rm_type)
+    if spec is None:
+        raise NotImplementedError(f"Rule-based RM for {rm_type!r} is not implemented.")
+    module_name, attr_name = spec
+    module = importlib.import_module(module_name, package=__name__)
+    return getattr(module, attr_name)
+
+
+def _resolve_rm_type(args, sample: Sample, *, rm_type: str | None = None) -> str:
+    if rm_type is not None:
+        return rm_type.strip()
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
     return (metadata.get("rm_type") or args.rm_type or "").strip()
 
 
-async def async_rm(args, sample: Sample, **kwargs):
-    rm_type = _resolve_rm_type(args, sample)
-
-    if rm_type == "none":
+async def async_rm(args, sample: Sample, *, rm_type: str | None = None, **kwargs):
+    resolved = _resolve_rm_type(args, sample, rm_type=rm_type)
+    if resolved == "none":
         return 0.0
-    elif rm_type == "ocr":
-        from .ocr import ocr_rm
-
-        return (await ocr_rm(args, [sample]))[0]
-    elif rm_type == "pickscore":
-        from .pickscore import pickscore_rm
-
-        return (await pickscore_rm(args, [sample]))[0]
-    elif rm_type == "hps":
-        from .hps import hps_rm
-
-        return (await hps_rm(args, [sample]))[0]
-    elif rm_type == "hpsv3":
-        from .hpsv3 import hpsv3_rm
-
-        return (await hpsv3_rm(args, [sample]))[0]
-    elif rm_type == "geneval":
-        from .geneval import geneval_rm
-
-        return (await geneval_rm(args, [sample]))[0]
-    elif rm_type == "clap":
-        from .clap import clap_rm
-
-        return (await clap_rm(args, [sample]))[0]
-    elif rm_type == "custom_api":
-        from .api import custom_api_rm
-
-        return (await custom_api_rm(args, [sample]))[0]
-    elif rm_type == "openai_api":
-        from .openai_api import openai_api_rm
-
-        return (await openai_api_rm(args, [sample]))[0]
-    elif rm_type == "dover":
-        from .dover import dover_rm
-
-        return (await dover_rm(args, [sample]))[0]
-    elif rm_type == "audiobox":
-        from .audiobox import audiobox_rm
-
-        return (await audiobox_rm(args, [sample]))[0]
-    else:
-        raise NotImplementedError(f"Rule-based RM for {rm_type!r} is not implemented.")
+    scorer = load_builtin_rm(resolved)
+    return (await scorer(args, [sample]))[0]
 
 
 def create_colocated_reward_pools(args, placement_group, slots) -> list:
@@ -95,57 +84,23 @@ def create_colocated_reward_pools(args, placement_group, slots) -> list:
 async def batched_async_rm(
     args,
     samples: list[Sample],
+    *,
+    rm_type: str | None = None,
     **kwargs,
-) -> list[int | float]:
+) -> list[int | float | dict[str, Any]]:
     if args.custom_rm_path is not None:
         rm_function = load_function(args.custom_rm_path)
         return await rm_function(args, samples, **kwargs)
 
     if samples:
-        rm_types = [_resolve_rm_type(args, sample) for sample in samples]
-        if all(rm_type == "none" for rm_type in rm_types):
+        rm_types = [_resolve_rm_type(args, sample, rm_type=rm_type) for sample in samples]
+        unique_types = set(rm_types)
+        if unique_types == {"none"}:
             return [0.0] * len(samples)
-        if all(rm_type == "pickscore" for rm_type in rm_types):
-            from .pickscore import pickscore_rm
+        if len(unique_types) == 1:
+            (sole_type,) = unique_types
+            if sole_type in BUILTIN_RM_SPECS:
+                return await load_builtin_rm(sole_type)(args, samples)
 
-            return await pickscore_rm(args, samples)
-        if all(rm_type == "hps" for rm_type in rm_types):
-            from .hps import hps_rm
-
-            return await hps_rm(args, samples)
-        if all(rm_type == "hpsv3" for rm_type in rm_types):
-            from .hpsv3 import hpsv3_rm
-
-            return await hpsv3_rm(args, samples)
-        if all(rm_type == "geneval" for rm_type in rm_types):
-            from .geneval import geneval_rm
-
-            return await geneval_rm(args, samples)
-        if all(rm_type == "clap" for rm_type in rm_types):
-            from .clap import clap_rm
-
-            return await clap_rm(args, samples)
-        if all(rm_type == "dover" for rm_type in rm_types):
-            from .dover import dover_rm
-
-            return await dover_rm(args, samples)
-        if all(rm_type == "audiobox" for rm_type in rm_types):
-            from .audiobox import audiobox_rm
-
-            return await audiobox_rm(args, samples)
-        if all(rm_type == "ocr" for rm_type in rm_types):
-            from .ocr import ocr_rm
-
-            return await ocr_rm(args, samples)
-        if all(rm_type == "custom_api" for rm_type in rm_types):
-            from .api import custom_api_rm
-
-            return await custom_api_rm(args, samples)
-        if all(rm_type == "openai_api" for rm_type in rm_types):
-            from .openai_api import openai_api_rm
-
-            return await openai_api_rm(args, samples)
-
-    tasks = [async_rm(args, sample, **kwargs) for sample in samples]
-    rewards = await asyncio.gather(*tasks)
-    return rewards
+    tasks = [async_rm(args, sample, rm_type=rm_type, **kwargs) for sample in samples]
+    return list(await asyncio.gather(*tasks))

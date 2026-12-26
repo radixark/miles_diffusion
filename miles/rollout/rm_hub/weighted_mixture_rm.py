@@ -21,31 +21,11 @@ API rewards use their YAML settings and do not consume local GPU reward slots.
 import asyncio
 from collections.abc import Sequence
 
+from miles.rollout.rm_hub import BUILTIN_RM_SPECS, load_builtin_rm
+from miles.rollout.rm_hub.spec import parse_per_view_reward_key
 from miles.utils.types import Sample
 
-from .api import custom_api_rm
-from .audiobox import audiobox_rm
-from .clap import clap_rm
-from .dover import dover_rm
-from .geneval import geneval_rm
-from .hps import hps_rm
-from .hpsv3 import hpsv3_rm
-from .ocr import ocr_rm
-from .openai_api import openai_api_rm
-from .pickscore import pickscore_rm
-
-_REWARDS = {
-    "hps": hps_rm,
-    "hpsv3": hpsv3_rm,
-    "geneval": geneval_rm,
-    "pickscore": pickscore_rm,
-    "ocr": ocr_rm,
-    "clap": clap_rm,
-    "dover": dover_rm,
-    "audiobox": audiobox_rm,
-    "custom_api": custom_api_rm,
-    "openai_api": openai_api_rm,
-}
+_REWARDS = {name: load_builtin_rm(name) for name in BUILTIN_RM_SPECS}
 
 
 def parse_weights(custom_rm_args: str) -> list[tuple[str, float]]:
@@ -63,7 +43,9 @@ def parse_weights(custom_rm_args: str) -> list[tuple[str, float]]:
 
 async def weighted_mixture_rm(args, samples: Sequence[Sample], **kwargs) -> list[dict[str, float]]:
     weights = parse_weights(args.custom_rm_args)
-    if args.reward_key not in {name for name, _ in weights} | {"weighted"}:
+    valid_keys = {name for name, _ in weights} | {"weighted"}
+    parsed_keys = parse_per_view_reward_key(args.reward_key)
+    if not parsed_keys or any(key not in valid_keys for key in parsed_keys.values()):
         raise ValueError(
             f"weighted_mixture_rm returns a dict per sample; pass --reward-key weighted (or one of "
             f"{[name for name, _ in weights]}), got {args.reward_key!r}"

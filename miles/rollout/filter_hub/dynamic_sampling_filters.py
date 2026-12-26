@@ -7,9 +7,19 @@ __all__ = ["check_reward_nonzero_std"]
 
 
 def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
-    rewards = [sample.get_reward_value(args) for sample in samples]
-    keep = torch.tensor(rewards, dtype=torch.float).std() > 0.0
+    view_names = tuple(args.reward_specs) or (args.primary_stream,)
+    is_multi_view = len(view_names) > 1
+    nonzero_by_view: dict[str, bool] = {}
+    zero_reasons: list[str] = []
+    for view_name in view_names:
+        rewards = [sample.get_view_reward(args, view_name) for sample in samples]
+        nonzero = bool(torch.tensor(rewards, dtype=torch.float).std() > 0.0)
+        nonzero_by_view[view_name] = nonzero
+        if not nonzero:
+            rounded = round(rewards[0], 1)
+            zero_reasons.append(f"{view_name}:{rounded}" if is_multi_view else str(rounded))
+    keep = any(nonzero_by_view.values())
     return DynamicFilterOutput(
         keep=keep,
-        reason=None if keep else f"zero_std_{round(rewards[0], 1)}",
+        reason=None if keep else f"zero_std_{','.join(zero_reasons)}",
     )

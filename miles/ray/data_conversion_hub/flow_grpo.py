@@ -5,7 +5,7 @@ from typing import Any
 import torch
 
 from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
-from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts
+from miles.ray.data_conversion_hub.streams import own_row, resolve_view_rewards, stream_rollouts
 from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
@@ -13,21 +13,24 @@ from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 def expand_samples_to_train_pairs(
     args,
     samples: list[Sample],
-    rewards: list[float],
-    raw_rewards: list[float],
+    rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
 ) -> dict[str, Any]:
     """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...).
 
     A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
     """
+    view_advantages_list, view_raw_rewards_list = resolve_view_rewards(
+        len(samples), args.primary_stream, rewards, raw_rewards, label="Flow-GRPO convert"
+    )
     train_data: list[dict[str, Any]] = []
-    for sample, rew, raw_r in zip(samples, rewards, raw_rewards, strict=True):
+    for sample, view_adv, view_raw in zip(samples, view_advantages_list, view_raw_rewards_list, strict=True):
         if sample.denoising_env is None:
             raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
             sample,
-            reward=rew,
-            raw_reward=raw_r,
+            view_advantages=view_adv,
+            view_raw_rewards=view_raw,
             denoising_env=sample.denoising_env,
         )
         stream_steps = {
@@ -81,17 +84,19 @@ def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> li
 def _build_per_sample_features(
     sample: Sample,
     *,
-    reward: float,
-    raw_reward: float,
+    view_advantages: dict[str, float],
+    view_raw_rewards: dict[str, float],
     denoising_env,
 ) -> dict[str, Any]:
     """Fields shared by every train pair produced from one sample."""
     features = {
-        "advantage": float(reward),
+        "advantage": float(next(iter(view_advantages.values()))),
+        "raw_reward": float(next(iter(view_raw_rewards.values()))),
+        "view_advantages": dict(view_advantages),
+        "view_raw_rewards": dict(view_raw_rewards),
         "denoising_env": denoising_env,
         "sample_index": sample.index,
         "prompt": sample.prompt,
-        "raw_reward": float(raw_reward),
     }
     features.update(rollout_shape_labels(sample))
     return features
