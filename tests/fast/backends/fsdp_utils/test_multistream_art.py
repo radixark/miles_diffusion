@@ -19,8 +19,8 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from torch import nn
 from tests.ci.ci_register import register_cpu_ci
+from torch import nn
 
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig
@@ -57,7 +57,9 @@ def _art_args(
     raw_loss_weight=None,
     mask_threshold=1e-5,
 ) -> Namespace:
-    stream_group = build_stream_group(streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight)
+    stream_group = build_stream_group(
+        streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight
+    )
     return Namespace(
         primary_stream="visual",
         forward_extra_streams=[s for s in streams if s != "visual"] or (["audio"] if "audio" in streams else []),
@@ -144,7 +146,12 @@ def test_single_stream_art_bitwise_parity_and_metrics():
     prep0 = prepare_flow_grpo_batch(ctx, win0, microbatch_id=0, optim_step_idx=0).actor
     vel = torch.randn(2, 2, 3, generator=torch.Generator().manual_seed(5))
     metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual",), stream_group=args.stream_group, view_metric_keys=ART_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual",),
+        stream_group=args.stream_group,
+        view_metric_keys=ART_VIEW_METRIC_KEYS,
     )
     loss = art_loss_formula(
         ctx,
@@ -187,11 +194,25 @@ def test_multistream_art_separate_guidance_and_3a_metrics():
     prep1 = prepare_flow_grpo_batch(ctx, win1, microbatch_id=1, optim_step_idx=1).actor
     v_old = {"visual": torch.ones(2, 2, 3), "audio": torch.ones(2, 4)}
     metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=args.stream_group, view_metric_keys=ART_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=args.stream_group,
+        view_metric_keys=ART_VIEW_METRIC_KEYS,
     )
     assert (
         art_loss_formula(
-            ctx, win1, prep1, new_pred=v_old, old_pred=None, ref_pred=None, metrics=metrics, optim_step_idx=1, train_output_inputs=[], write_old_log_prob=True
+            ctx,
+            win1,
+            prep1,
+            new_pred=v_old,
+            old_pred=None,
+            ref_pred=None,
+            metrics=metrics,
+            optim_step_idx=1,
+            train_output_inputs=[],
+            write_old_log_prob=True,
         )
         is None
     )
@@ -199,7 +220,16 @@ def test_multistream_art_separate_guidance_and_3a_metrics():
 
     prep0 = prepare_flow_grpo_batch(ctx, win0, microbatch_id=0, optim_step_idx=0).actor
     loss0 = art_loss_formula(
-        ctx, win0, prep0, new_pred=v_old, old_pred=None, ref_pred=None, metrics=metrics, optim_step_idx=0, train_output_inputs=[], old_log_prob_from_new=True
+        ctx,
+        win0,
+        prep0,
+        new_pred=v_old,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+        old_log_prob_from_new=True,
     )
     reduced = metrics.reduce()
     assert reduced["art_guided_frac_visual"] == 1.0
@@ -232,10 +262,24 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
     prep1 = prepare_flow_grpo_batch(ctx, win1, microbatch_id=1, optim_step_idx=1).actor
     v_old = {"visual": torch.zeros(2, 2, 3), "audio": torch.zeros(2, 4)}
     metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=args.stream_group, view_metric_keys=ART_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=args.stream_group,
+        view_metric_keys=ART_VIEW_METRIC_KEYS,
     )
     art_loss_formula(
-        ctx, win1, prep1, new_pred=v_old, old_pred=None, ref_pred=None, metrics=metrics, optim_step_idx=1, train_output_inputs=[], write_old_log_prob=True
+        ctx,
+        win1,
+        prep1,
+        new_pred=v_old,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics,
+        optim_step_idx=1,
+        train_output_inputs=[],
+        write_old_log_prob=True,
     )
     # Push velocity far outward along -G so joint KL >= threshold masks BOTH streams together
     joint_g = win1[0]["reward_guidance"]["joint"]
@@ -244,7 +288,15 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
         "audio": (-0.5 * joint_g[6:]).view(1, 4).expand(2, 4),
     }
     masked_loss = art_loss_formula(
-        ctx, win1, prep1, new_pred=v_pushed, old_pred=None, ref_pred=None, metrics=metrics, optim_step_idx=1, train_output_inputs=[]
+        ctx,
+        win1,
+        prep1,
+        new_pred=v_pushed,
+        old_pred=None,
+        ref_pred=None,
+        metrics=metrics,
+        optim_step_idx=1,
+        train_output_inputs=[],
     )
     reduced = metrics.reduce()
     assert masked_loss.item() == 0.0
@@ -353,10 +405,24 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         true_cfg_scale=None,
     )
     h3_metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=h3_args.stream_group, view_metric_keys=ART_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=h3_args.stream_group,
+        view_metric_keys=ART_VIEW_METRIC_KEYS,
     )
     h3_loss = art_loss_formula(
-        h3_ctx, one_pair, h3_prep, new_pred=h3_pred, old_pred=None, ref_pred=None, metrics=h3_metrics, optim_step_idx=0, train_output_inputs=[], old_log_prob_from_new=True
+        h3_ctx,
+        one_pair,
+        h3_prep,
+        new_pred=h3_pred,
+        old_pred=None,
+        ref_pred=None,
+        metrics=h3_metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+        old_log_prob_from_new=True,
     )
     h3_loss.backward()
     assert h3_model.proj_out.weight.grad is not None and h3_model.proj_out.weight.grad.abs().sum() > 0
@@ -394,9 +460,13 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
             return video.latent * self.v_weight, audio.latent * self.a_weight
 
     ltx_cfg = LTXAVTrainPipelineConfig()
-    ltx_cfg.configure(Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, diffusion_fps=24))
+    ltx_cfg.configure(
+        Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, diffusion_fps=24)
+    )
     ltx_env = DenoisingEnv(
-        pos_cond_kwargs=CondKwargs(encoder_hidden_states=[torch.randn(4, 8)], audio_encoder_hidden_states=[torch.randn(4, 8)]),
+        pos_cond_kwargs=CondKwargs(
+            encoder_hidden_states=[torch.randn(4, 8)], audio_encoder_hidden_states=[torch.randn(4, 8)]
+        ),
         neg_cond_kwargs=None,
     )
     ltx_samples = [
@@ -438,7 +508,9 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
     )
     ltx_pairs = attach_reward_guidance(
         ltx_ctx,
-        expand_samples_to_train_pairs(ltx_args, ltx_samples, {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})["train_data"],
+        expand_samples_to_train_pairs(ltx_args, ltx_samples, {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})[
+            "train_data"
+        ],
     )
     ltx_win = [ltx_pairs[0]]
     ltx_prep = prepare_flow_grpo_batch(ltx_ctx, ltx_win, microbatch_id=0, optim_step_idx=0).actor
@@ -455,10 +527,24 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         true_cfg_scale=None,
     )
     ltx_metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=ltx_args.stream_group, view_metric_keys=ART_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=ltx_args.stream_group,
+        view_metric_keys=ART_VIEW_METRIC_KEYS,
     )
     ltx_loss = art_loss_formula(
-        ltx_ctx, ltx_win, ltx_prep, new_pred=ltx_pred, old_pred=None, ref_pred=None, metrics=ltx_metrics, optim_step_idx=0, train_output_inputs=[], old_log_prob_from_new=True
+        ltx_ctx,
+        ltx_win,
+        ltx_prep,
+        new_pred=ltx_pred,
+        old_pred=None,
+        ref_pred=None,
+        metrics=ltx_metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+        old_log_prob_from_new=True,
     )
     ltx_loss.backward()
     assert ltx_model.v_weight.grad is not None and ltx_model.v_weight.grad.abs() > 0

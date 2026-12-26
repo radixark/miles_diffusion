@@ -70,9 +70,7 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         len(prompt_samples) != args.n_samples_per_prompt
         or len({sample[0]["prompt"] for sample in prompt_samples}) != 1
         or any(
-            sample[-1]["next_sigma"][stream_name] != 0
-            for sample in prompt_samples
-            for stream_name in group.streams
+            sample[-1]["next_sigma"][stream_name] != 0 for sample in prompt_samples for stream_name in group.streams
         )
         for prompt_samples in prompts
     ):
