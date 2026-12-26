@@ -142,6 +142,14 @@ async def test_every_call_site_hands_the_reward_refs_and_releases_them(monkeypat
         n_samples_per_prompt=2,
         rollout_seed=0,
         rollout_microgroup_size=2,
+        custom_rm_path=None,
+        loss_type="policy_loss",
+        primary_stream="visual",
+        rm_type=None,
+        reward_key=None,
+        eval_reward_key=None,
+        reward_specs={},
+        eval_reward_specs=None,
     )
     group = [Sample(index=b, group_index=0) for b in (0, 1)]
 
