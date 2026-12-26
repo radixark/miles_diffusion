@@ -589,7 +589,6 @@ async def test_a_training_group_draws_its_shape_and_eval_does_not(monkeypatch):
         reward_key=None,
         eval_reward_key=None,
         reward_specs={},
-        eval_reward_specs=None,
     )
     run_shape = {"height": 768, "width": 1344, "num_frames": 120}
 

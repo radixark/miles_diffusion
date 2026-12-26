@@ -22,7 +22,7 @@ import yaml
 
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub.spec import resolve_eval_reward_specs, resolve_reward_specs
+from miles.rollout.rm_hub.spec import resolve_reward_specs
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -1726,10 +1726,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
-                    "clap / dover / audiobox / custom_api / openai_api / none), or a weighted sum of built-in rewards "
-                    "(e.g. '0.6*pickscore+0.4*clap'). 'none' returns constant 0 and skips decoding training rollouts "
-                    "when no active scorer reads media. Per-sample metadata.rm_type overrides plain scalar --rm-type "
-                    "only. Ignored when --custom-rm-path is set."
+                    "clap / dover / audiobox / custom_api / openai_api / none), or a real-weighted linear combination "
+                    "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
+                    "'1.0*pickscore-0.2*ocr' for penalty terms, or 'audiobox:ce' for dict subkeys). 'none' returns "
+                    "constant 0 and skips decoding training rollouts when no active scorer reads media. Per-sample "
+                    "metadata.rm_type overrides plain scalar --rm-type only."
                 ),
             )
             for rm_type in ("custom_api", "openai_api"):
@@ -3434,4 +3435,3 @@ def miles_validate_args(args):
 
     default_view = "joint" if len(args.fsdp_supervised_streams or ()) > 1 else args.primary_stream
     args.reward_specs = resolve_reward_specs(args, (default_view,))
-    args.eval_reward_specs = resolve_eval_reward_specs(args)

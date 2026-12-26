@@ -5,7 +5,7 @@ import multiprocessing
 import random
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -765,11 +765,8 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
             log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
         if (samples := data[key].get("samples")) is not None:
             log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
-            if args.eval_reward_key:
-                dict_samples = [sample for sample in samples if isinstance(sample.reward, dict)]
-                for name in sorted({name for sample in dict_samples for name in sample.reward}):
-                    values = [sample.reward[name] for sample in dict_samples if name in sample.reward]
-                    log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
+            for name, values in _collect_dict_reward_components(samples).items():
+                log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
     logger.info(f"eval {rollout_id}: {log_dict}")
 
     step = compute_rollout_step(args, rollout_id)
@@ -795,6 +792,20 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     tracking_utils.log(args, log_dict, step_key="rollout/step")
+
+
+def _collect_dict_reward_components(samples: Sequence[Sample]) -> dict[str, list[float]]:
+    components: dict[str, list[float]] = {}
+    for sample in samples:
+        if not isinstance(sample.reward, dict):
+            continue
+        for key, val in sample.reward.items():
+            if isinstance(val, dict):
+                for subkey, subval in val.items():
+                    components.setdefault(f"{key}:{subkey}", []).append(float(subval))
+            else:
+                components.setdefault(key, []).append(float(val))
+    return dict(sorted(components.items()))
 
 
 def _log_rollout_reward_stats(
@@ -831,20 +842,8 @@ def _log_rollout_reward_stats(
             flush=True,
         )
 
-    for rm_name in sorted({name for sample in samples for name in sample.rm_scores}):
-        values = [sample.rm_scores[rm_name] for sample in samples if rm_name in sample.rm_scores]
-        reward_stats[f"rollout/reward/{rm_name}_raw_mean"] = float(np.mean(values))
-
-    # A dict reward (--reward-key) carries components; a per-sample custom RM may give each sample different ones.
-    if args.reward_key:
-        dict_samples = [
-            sample
-            for sample in samples
-            if isinstance(sample.reward, dict) and not (is_multi_view and set(sample.reward) == set(rewards_by_view))
-        ]
-        for key in sorted({key for sample in dict_samples for key in sample.reward}):
-            values = [sample.reward[key] for sample in dict_samples if key in sample.reward]
-            reward_stats[f"rollout/reward/{key}_mean"] = float(np.mean(values))
+    for key, values in _collect_dict_reward_components(samples).items():
+        reward_stats[f"rollout/reward/{key}_mean"] = float(np.mean(values))
 
     reward_stats["rollout/step"] = compute_rollout_step(args, rollout_id)
     tracking_utils.log(args, reward_stats, step_key="rollout/step")

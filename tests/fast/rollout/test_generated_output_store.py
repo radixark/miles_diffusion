@@ -147,9 +147,7 @@ async def test_every_call_site_hands_the_reward_refs_and_releases_them(monkeypat
         primary_stream="visual",
         rm_type=None,
         reward_key=None,
-        eval_reward_key=None,
         reward_specs={},
-        eval_reward_specs=None,
     )
     group = [Sample(index=b, group_index=0) for b in (0, 1)]
 
