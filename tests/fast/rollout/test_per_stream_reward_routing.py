@@ -15,8 +15,8 @@
         └── metadata.rm_type precedence guard ─────────► [5] test_metadata_rm_type_rejected_on_extended_rm_type
         │
         ▼
-    normalize_rewards_by_view & check_reward_nonzero_std & resolve_view_rewards
-        └──────────────────────────────────────────────► [6] test_always_dict_view_normalization_filter_and_transpose
+    compute_advantages_by_view & check_reward_nonzero_std & transpose_view_advantages_and_rewards
+        └──────────────────────────────────────────────► [6] test_always_dict_advantages_filter_and_custom_post_process
         │
         ▼
     Rollout / eval logging & mixture RM
@@ -33,11 +33,16 @@ from argparse import Namespace
 import pytest
 from tests.ci.ci_register import register_cpu_ci
 
-from miles.ray.data_conversion_hub.streams import resolve_view_rewards
-from miles.ray.rollout import _compute_zero_std_metrics, _log_eval_rollout_data, _log_rollout_reward_stats
+from miles.ray.data_conversion_hub.streams import transpose_view_advantages_and_rewards
+from miles.ray.rollout import (
+    RolloutManager,
+    _compute_zero_std_metrics,
+    _log_eval_rollout_data,
+    _log_rollout_reward_stats,
+)
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
 from miles.rollout.rm_hub import BUILTIN_RM_SPECS, BUILTIN_RM_TYPES, _resolve_rm_type
-from miles.rollout.rm_hub.router import normalize_rewards_by_view, route_rewards
+from miles.rollout.rm_hub.router import compute_advantages_by_view, route_rewards
 from miles.rollout.rm_hub.spec import (
     RewardSpec,
     requires_decoded_media,
@@ -187,8 +192,8 @@ def test_metadata_rm_type_rejected_on_extended_rm_type():
     assert calls == ["hps"]
 
 
-def test_always_dict_view_normalization_filter_and_transpose():
-    """Catches accidental len==1 scalar folding in normalize_rewards_by_view or resolve_view_rewards."""
+def test_always_dict_advantages_filter_and_custom_post_process():
+    """Catches accidental len==1 scalar folding in compute_advantages_by_view, custom post-process, or transpose."""
     specs = {
         "visual": RewardSpec(weights=(("pickscore", 1.0),)),
         "audio": RewardSpec(weights=(("clap", 1.0),)),
@@ -200,25 +205,37 @@ def test_always_dict_view_normalization_filter_and_transpose():
     ]
     assert check_reward_nonzero_std(args, samples).keep is True
 
-    raw_by_view, norm_by_view = normalize_rewards_by_view(args, samples)
-    assert raw_by_view == {"visual": [1.0, 3.0], "audio": [0.5, 0.5]}
-    assert norm_by_view["visual"][0] < 0.0 < norm_by_view["visual"][1]
-    assert norm_by_view["audio"] == pytest.approx([0.0, 0.0])
+    rewards_by_view, advantages_by_view = compute_advantages_by_view(args, samples)
+    assert rewards_by_view == {"visual": [1.0, 3.0], "audio": [0.5, 0.5]}
+    assert advantages_by_view["visual"][0] < 0.0 < advantages_by_view["visual"][1]
+    assert advantages_by_view["audio"] == pytest.approx([0.0, 0.0])
 
     single_args = _args(reward_specs={"joint": RewardSpec(reward_key="weighted")})
     single_samples = [
         Sample(prompt="p", view_rewards={"joint": 0.5}),
         Sample(prompt="p", view_rewards={"joint": 0.5}),
     ]
-    single_raw, single_norm = normalize_rewards_by_view(single_args, single_samples)
-    assert single_raw == {"joint": [0.5, 0.5]}
-    assert single_norm == {"joint": [0.0, 0.0]}
+    single_rewards, single_advantages = compute_advantages_by_view(single_args, single_samples)
+    assert single_rewards == {"joint": [0.5, 0.5]}
+    assert single_advantages == {"joint": [0.0, 0.0]}
     tied_out = check_reward_nonzero_std(single_args, single_samples)
     assert tied_out.keep is False and tied_out.reason == "zero_std_0.5"
 
-    adv_dicts, raw_dicts = resolve_view_rewards(2, "joint", {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})
+    custom_mgr = Namespace(
+        args=single_args,
+        custom_reward_post_process_func=lambda a, s: ({"joint": [0.2, 0.8]}, {"joint": [-0.5, 0.5]}),
+    )
+    raw_cls = RolloutManager.__ray_metadata__.modified_class
+    assert raw_cls._post_process_rewards(custom_mgr, single_samples) == (
+        {"joint": [0.2, 0.8]},
+        {"joint": [-0.5, 0.5]},
+    )
+
+    adv_dicts, rew_dicts = transpose_view_advantages_and_rewards(
+        2, "joint", {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]}
+    )
     assert adv_dicts == [{"joint": -1.0}, {"joint": 1.0}]
-    assert raw_dicts == [{"joint": 0.2}, {"joint": 0.9}]
+    assert rew_dicts == [{"joint": 0.2}, {"joint": 0.9}]
 
 
 def test_rollout_and_eval_logging_with_rm_scores_and_mixed_eval(monkeypatch):
@@ -236,8 +253,8 @@ def test_rollout_and_eval_logging_with_rm_scores_and_mixed_eval(monkeypatch):
         _args(),
         rollout_id=0,
         samples=samples,
-        raw_by_view={"visual": [1.6, 2.4]},
-        norm_by_view={"visual": [-0.7, 0.7]},
+        rewards_by_view={"visual": [1.6, 2.4]},
+        advantages_by_view={"visual": [-0.7, 0.7]},
     )
     assert logged["rollout/reward/pickscore_raw_mean"] == pytest.approx(2.5)
     assert logged["rollout/reward/clap_raw_mean"] == pytest.approx(1.25)

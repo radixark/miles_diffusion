@@ -1,4 +1,4 @@
-"""Union reward routing and per-view GRPO reward normalization.
+"""Union reward routing and per-view GRPO advantage computation.
 
 Evaluates the union of unique reward models across active `RewardSpec`s once
 each concurrently, populates explicit `sample.view_rewards` (and per-RM
@@ -179,25 +179,25 @@ async def route_rewards(
     return _combine_union_rewards(sample_list, specs, rm_types, scores_by_rm, evaluation=evaluation)
 
 
-def normalize_prompt_rewards(args: Any, raw_rewards: Sequence[float]) -> list[float]:
-    """Apply GRPO / globalize mean/std normalization across prompt groups to one view's raw rewards."""
-    rewards_flat = torch.tensor(list(raw_rewards), dtype=torch.float)
-    rewards = rewards_flat.view(-1, args.n_samples_per_prompt)
-    mean = rewards_flat.mean() if args.globalize_reward_mean else rewards.mean(dim=-1, keepdim=True)
-    rewards = rewards - mean
+def compute_prompt_advantages(args: Any, rewards: Sequence[float]) -> list[float]:
+    """Compute per-sample advantages from one view's pre-group `rewards` via GRPO / globalize normalization."""
+    rewards_flat = torch.tensor(list(rewards), dtype=torch.float)
+    grouped_rewards = rewards_flat.view(-1, args.n_samples_per_prompt)
+    mean = rewards_flat.mean() if args.globalize_reward_mean else grouped_rewards.mean(dim=-1, keepdim=True)
+    advantages = grouped_rewards - mean
     if args.grpo_std_normalization:
-        std = rewards_flat.std() if args.globalize_reward_std else rewards.std(dim=-1, keepdim=True)
+        std = rewards_flat.std() if args.globalize_reward_std else grouped_rewards.std(dim=-1, keepdim=True)
         # matches flow_grpo's `+ 1e-4` in both stat_tracking branches
-        rewards = rewards / (std + 1e-4)
-    return rewards.flatten().tolist()
+        advantages = advantages / (std + 1e-4)
+    return advantages.flatten().tolist()
 
 
-def normalize_rewards_by_view(
+def compute_advantages_by_view(
     args: Any,
     samples: Sequence[Sample],
     view_names: Sequence[str] | None = None,
 ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
-    """Independently normalize each view's raw rewards across GRPO prompt groups.
+    """Extract pre-group `rewards_by_view` and compute post-group `advantages_by_view` for every active view.
 
     Args:
         args: Parsed CLI namespace carrying GRPO normalization and reward-key flags.
@@ -205,13 +205,13 @@ def normalize_rewards_by_view(
         view_names: Ordered active view names; defaults to `tuple(args.reward_specs)` or `(args.primary_stream,)`.
 
     Returns:
-        Tuple `(raw_by_view, norm_by_view)` mapping every `view_name` to its raw and normalized float lists.
+        Tuple `(rewards_by_view, advantages_by_view)` mapping every `view_name` to its pre-group rewards and post-group advantages.
     """
     names = tuple(view_names) if view_names is not None else (tuple(args.reward_specs) or (args.primary_stream,))
-    raw_by_view: dict[str, list[float]] = {}
-    norm_by_view: dict[str, list[float]] = {}
+    rewards_by_view: dict[str, list[float]] = {}
+    advantages_by_view: dict[str, list[float]] = {}
     for view_name in names:
-        raw = [sample.get_view_reward(args, view_name) for sample in samples]
-        raw_by_view[view_name] = raw
-        norm_by_view[view_name] = normalize_prompt_rewards(args, raw)
-    return raw_by_view, norm_by_view
+        view_rewards = [sample.get_view_reward(args, view_name) for sample in samples]
+        rewards_by_view[view_name] = view_rewards
+        advantages_by_view[view_name] = compute_prompt_advantages(args, view_rewards)
+    return rewards_by_view, advantages_by_view

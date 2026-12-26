@@ -5,7 +5,7 @@ from typing import Any
 import torch
 
 from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
-from miles.ray.data_conversion_hub.streams import own_row, resolve_view_rewards, stream_rollouts
+from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts, transpose_view_advantages_and_rewards
 from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 
 
@@ -20,17 +20,17 @@ def expand_samples_to_train_pairs(
 
     A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
     """
-    view_advantages_list, view_raw_rewards_list = resolve_view_rewards(
+    per_sample_advantages, per_sample_rewards = transpose_view_advantages_and_rewards(
         len(samples), args.primary_stream, rewards, raw_rewards, label="Flow-GRPO convert"
     )
     train_data: list[dict[str, Any]] = []
-    for sample, view_adv, view_raw in zip(samples, view_advantages_list, view_raw_rewards_list, strict=True):
+    for sample, view_advantages, view_rewards in zip(samples, per_sample_advantages, per_sample_rewards, strict=True):
         if sample.denoising_env is None:
             raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
             sample,
-            view_advantages=view_adv,
-            view_raw_rewards=view_raw,
+            view_advantages=view_advantages,
+            view_rewards=view_rewards,
             denoising_env=sample.denoising_env,
         )
         stream_steps = {
@@ -85,15 +85,15 @@ def _build_per_sample_features(
     sample: Sample,
     *,
     view_advantages: dict[str, float],
-    view_raw_rewards: dict[str, float],
+    view_rewards: dict[str, float],
     denoising_env,
 ) -> dict[str, Any]:
     """Fields shared by every train pair produced from one sample."""
     features = {
         "advantage": float(next(iter(view_advantages.values()))),
-        "raw_reward": float(next(iter(view_raw_rewards.values()))),
+        "raw_reward": float(next(iter(view_rewards.values()))),
         "view_advantages": dict(view_advantages),
-        "view_raw_rewards": dict(view_raw_rewards),
+        "view_rewards": dict(view_rewards),
         "denoising_env": denoising_env,
         "sample_index": sample.index,
         "prompt": sample.prompt,
