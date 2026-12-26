@@ -241,8 +241,9 @@ async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]:
 ```
 
 Wired only through `batched_async_rm` — implement per-sample routing inside your
-batched function if needed. Once set, `--rm-type` and `metadata.rm_type` are ignored: the
-custom function is the whole dispatch.
+batched function if needed. Once set, a plain scalar `--rm-type` and `metadata.rm_type`
+are ignored; weighted, subkey, or per-view `--rm-type` expressions combine entries from a
+dict-returning custom RM.
 
 ```bash
 --custom-rm-path my_project.rewards.aesthetic_rm

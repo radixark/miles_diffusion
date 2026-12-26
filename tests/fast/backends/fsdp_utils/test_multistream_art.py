@@ -5,7 +5,7 @@
         ▼
     attach_reward_guidance ──► per-view G(c) + round-robin optimizer windows
         ├── single-stream parity & unsuffixed metrics ─► [1] test_single_stream_art_bitwise_parity_and_metrics
-        ├── separate independent G_s & 3A metrics ─────► [2] test_multistream_art_separate_guidance_and_3a_metrics
+        ├── separate independent G_s & view metrics ───► [2] test_multistream_art_separate_guidance_and_stream_view_metrics
         ├── flatten joint G(c) & joint trust mask ─────► [3] test_multistream_art_flatten_joint_guidance_and_mask
         └── real H3 t2va & LTX-AV joint backward ──────► [4] test_tiny_h3_and_ltx_av_joint_art_forward_backward
 """
@@ -171,7 +171,7 @@ def test_single_stream_art_bitwise_parity_and_metrics():
     assert "art_guided_frac" in reduced and "art_guided_frac_visual" not in reduced
 
 
-def test_multistream_art_separate_guidance_and_3a_metrics():
+def test_multistream_art_separate_guidance_and_stream_view_metrics():
     """Catches cross-stream guidance coupling, wrong weighted loss scale, or unsuffixed art_* keys in separate mode."""
     args = _art_args(streams=("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,audio=0.5")
     samples = _make_ode_samples(with_audio=True)
@@ -257,6 +257,36 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
     )
     assert set(pairs[0]["reward_guidance"]) == {"joint"}
     assert pairs[0]["reward_guidance"]["joint"].shape == (2 * 3 + 4,)
+
+    # Window 0 at v == v_old weights each stream's squared guidance by its own sigma_s (visual: [1.0, 0.5], audio: [1.0, 0.3])
+    win0 = pairs[:2]
+    prep0 = prepare_flow_grpo_batch(ctx, win0, microbatch_id=0, optim_step_idx=0).actor
+    v_zero = {"visual": torch.zeros(2, 2, 3), "audio": torch.zeros(2, 4)}
+    joint_unit = pairs[0]["reward_guidance"]["joint"]
+    joint_unit = joint_unit / joint_unit.square().mean().sqrt()
+    expected_win0 = (1.0 * 1.0) + (
+        (6 * 0.5 * joint_unit[:6].square().mean() + 4 * 0.3 * joint_unit[6:].square().mean()) / 10.0
+    )
+    loss_win0 = art_loss_formula(
+        ctx,
+        win0,
+        prep0,
+        new_pred=v_zero,
+        old_pred=None,
+        ref_pred=None,
+        metrics=new_metric_buffer(
+            None,
+            torch.device("cpu"),
+            ["transformer"],
+            streams=("visual", "audio"),
+            stream_group=args.stream_group,
+            stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
+        ),
+        optim_step_idx=0,
+        train_output_inputs=[],
+        old_log_prob_from_new=True,
+    )
+    torch.testing.assert_close(loss_win0, expected_win0)
 
     win1 = pairs[2:]
     prep1 = prepare_flow_grpo_batch(ctx, win1, microbatch_id=1, optim_step_idx=1).actor

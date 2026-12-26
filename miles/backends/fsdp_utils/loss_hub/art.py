@@ -28,6 +28,12 @@ _MASK_NOISE_LEVEL = 0.8
 # The reference's floor under what it divides by, and its tolerance around sigma = 1.
 _EPS = 1e-5
 
+ART_STREAM_VIEW_METRIC_KEYS: tuple[str, ...] = (
+    "art_guided_frac",
+    "art_masked_frac",
+    "art_step_kl",
+)
+
 
 @torch.no_grad()
 def reward_guidance(x0: torch.Tensor, rewards: torch.Tensor, samples_per_prompt: int) -> torch.Tensor:
@@ -92,9 +98,11 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         for view in group.views
     }
     for prompt_idx, prompt_samples in enumerate(prompts):
-        shared = {view.name: guidance_by_stream_view[view.name][prompt_idx] for view in group.views}
+        prompt_guidance_by_stream_view = {
+            view.name: guidance_by_stream_view[view.name][prompt_idx] for view in group.views
+        }
         for pair in itertools.chain.from_iterable(prompt_samples):
-            pair["reward_guidance"] = shared
+            pair["reward_guidance"] = prompt_guidance_by_stream_view
     num_optim_steps = args.num_steps_per_rollout
     return [
         pair
@@ -162,12 +170,12 @@ def art_loss_formula(
     sigmas_by_stream = prepared.extras["sigmas"]
     next_sigmas_by_stream = prepared.extras["next_sigmas"]
     bsz = len(batch)
+    forward_streams = (args.primary_stream, *args.forward_extra_streams)
 
     total_loss_sum: torch.Tensor | None = None
     for view, guidance in group.iter_views(guidance_by_stream_view):
         velocity = view.cat_tensor(velocity_by_stream)
         velocity_old = view.cat_tensor(velocity_old_by_stream)
-        sigma = view.mean_scalar(sigmas_by_stream, velocity_by_stream)
         per_pair = (-1,) + (1,) * (velocity.ndim - 1)
 
         # The reference normalizes the guidance once more where it uses it; the DiT predicts noise - x0, so the target
@@ -191,7 +199,7 @@ def art_loss_formula(
             has_guidance = guidance_rms != 0
             moves_outward = (velocity_gap * residual).flatten(1).mean(dim=1) > 0
             masked = has_guidance & moves_outward & (kl >= args.diffusion_art_mask_threshold)
-        pair_loss = sigma * residual.square().flatten(1).mean(dim=1)
+        pair_loss = view.scale_and_reduce_mean(residual.square(), sigmas_by_stream, velocity_by_stream)
         view_loss_sum = torch.where(has_guidance & ~masked, pair_loss, 0.0).sum()
         weighted_loss = view.weight_loss(view_loss_sum)
         total_loss_sum = weighted_loss if total_loss_sum is None else total_loss_sum + weighted_loss
@@ -213,6 +221,7 @@ def art_loss_formula(
     assert total_loss_sum is not None
     with torch.no_grad():
         metrics.emit_mean("loss", total=total_loss_sum, count=bsz)
+        # With --diffusion-debug-mode: how far the trainer's v_old is from the velocity the engine stepped with.
         for stream_name in group.streams:
             rollout_model_output = stack_train_pair_rollout_debug(batch, "rollout_step_model_output", stream_name)
             if rollout_model_output is not None:
@@ -222,6 +231,10 @@ def art_loss_formula(
                     velocity_old_by_stream[stream_name],
                     rollout_model_output.to(device=ctx.device, dtype=torch.float32),
                     stream=stream_name,
+                    streams=forward_streams,
                 )
 
     return total_loss_sum
+
+
+art_loss_formula.stream_view_metric_keys = ART_STREAM_VIEW_METRIC_KEYS

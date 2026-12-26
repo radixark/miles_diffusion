@@ -18,7 +18,7 @@ def stack_train_pair_field(batch: list[dict], key: str, device: torch.device) ->
 
 
 def stack_train_pair_scalars(batch: list[dict], key: str, device: torch.device) -> dict[str, torch.Tensor]:
-    """Stack one dict-valued scalar pair field (`advantage`, `timestep`, ...) across `batch`."""
+    """Stack one dict-valued scalar pair field (`advantage`, `raw_reward`, ...) across `batch`."""
     return {
         entry_name: torch.tensor(
             [float(pair[key][entry_name]) for pair in batch],

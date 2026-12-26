@@ -10,7 +10,7 @@
         ▼
     expand_samples_to_train_pairs ──► prepare_nft_batch ──► nft_loss_formula
         ├── single-stream seed & fp32 parity ──────► [3] test_single_stream_nft_bitwise_parity
-        ├── separate weighted sum vs flatten + 3A ─► [4] test_multistream_nft_separate_vs_flatten_and_3a_metrics
+        ├── separate weighted sum vs flatten ──────► [4] test_multistream_nft_separate_vs_flatten_and_stream_view_metrics
         └── real H3 t2va & LTX-AV joint backward ──► [5] test_tiny_h3_and_ltx_av_joint_nft_forward_backward
 """
 
@@ -240,8 +240,8 @@ def test_single_stream_nft_bitwise_parity():
     assert "nft_r_mean" in reduced and "nft_r_mean_visual" not in reduced
 
 
-def test_multistream_nft_separate_vs_flatten_and_3a_metrics():
-    """Catches wrong loss weighting in separate vs flatten or violation of the 3A metric namespace contract."""
+def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():
+    """Catches wrong loss weighting, unsuffixed view metrics under separate, or dropped unsupervised-stream KL."""
     samples = _av_samples()
     new_pred = {"visual": torch.full((4, 2, 3), 0.4), "audio": torch.full((4, 4), -0.3)}
     old_pred = {"visual": torch.full((4, 2, 3), 0.1), "audio": torch.full((4, 4), 0.2)}
@@ -331,6 +331,76 @@ def test_multistream_nft_separate_vs_flatten_and_3a_metrics():
     assert "loss" in flat_reduced and "nft_r_mean" in flat_reduced and "nft_pos_loss" in flat_reduced
     assert not any(key.endswith("_joint") for key in flat_reduced)
     assert flat_loss.item() > 0.0
+
+    # 3. KL self-regularization applies independently of external supervision (--fsdp-supervised-streams visual,
+    #    --diffusion-kl-beta visual=0,audio=0.5 still regularizes audio without scaling by view.loss_weight).
+    vis_only_args = _nft_args(streams=("visual",), kl_beta={"visual": 0.0, "audio": 0.5})
+    vis_only_args.forward_extra_streams = ["audio"]
+    vis_pairs = expand_samples_to_train_pairs(vis_only_args, samples, {"visual": [-1.0, 1.0]}, {"visual": [0.1, 0.9]})[
+        "train_data"
+    ]
+    vis_ctx = DiffusionLossContext(
+        models={"transformer": nn.Identity()},
+        train_pipeline_config=_StubConfig(),
+        sde_backends={},
+        args=vis_only_args,
+        forward_dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    vis_prepared = prepare_nft_batch(vis_ctx, vis_pairs, microbatch_id=0, optim_step_idx=0).actor
+    vis_metrics = new_metric_buffer(
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=vis_only_args.stream_group,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
+    )
+    ref_pred = {"visual": new_pred["visual"], "audio": new_pred["audio"] - 1.0}
+    kl_loss = nft_loss_formula(
+        vis_ctx,
+        vis_pairs,
+        vis_prepared,
+        new_pred=new_pred,
+        old_pred=old_pred,
+        ref_pred=ref_pred,
+        metrics=vis_metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+    no_kl_args = _nft_args(streams=("visual",), kl_beta={"visual": 0.0, "audio": 0.0})
+    no_kl_args.forward_extra_streams = ["audio"]
+    no_kl_ctx = DiffusionLossContext(
+        models={"transformer": nn.Identity()},
+        train_pipeline_config=_StubConfig(),
+        sde_backends={},
+        args=no_kl_args,
+        forward_dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    no_kl_loss = nft_loss_formula(
+        no_kl_ctx,
+        vis_pairs,
+        vis_prepared,
+        new_pred=new_pred,
+        old_pred=old_pred,
+        ref_pred=ref_pred,
+        metrics=new_metric_buffer(
+            None,
+            torch.device("cpu"),
+            ["transformer"],
+            streams=("visual", "audio"),
+            stream_group=no_kl_args.stream_group,
+            stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
+        ),
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+    # 4 pairs, audio new - ref = 1 everywhere -> kl = 1 per pair -> adds 0.5 * 4 = 2.0
+    torch.testing.assert_close(kl_loss - no_kl_loss, torch.tensor(0.5 * 4.0))
+    vis_reduced = vis_metrics.reduce()
+    assert vis_reduced["kl_loss"] == pytest.approx(1.0)
+    assert vis_reduced["kl_loss_audio"] == pytest.approx(1.0)
 
 
 def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):

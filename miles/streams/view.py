@@ -22,26 +22,26 @@ class StreamView:
     streams: tuple[str, ...]
     loss_weight: float = 1.0
 
-    def cat_tensor(self, by_stream: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    def cat_tensor(self, tensors_by_stream: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """Return `[B, ...]` zero-copy for 1 stream, or `[B, sum(D_s)]` concatenated across `streams`."""
         if len(self.streams) == 1:
-            return by_stream[self.streams[0]]
-        bsz = by_stream[self.streams[0]].shape[0]
-        return torch.cat([by_stream[stream].reshape(bsz, -1) for stream in self.streams], dim=1)
+            return tensors_by_stream[self.streams[0]]
+        bsz = tensors_by_stream[self.streams[0]].shape[0]
+        return torch.cat([tensors_by_stream[stream].reshape(bsz, -1) for stream in self.streams], dim=1)
 
     def cat_broadcast(
         self,
         scalars_by_stream: Mapping[str, torch.Tensor],
-        like_by_stream: Mapping[str, torch.Tensor],
+        reference_by_stream: Mapping[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Broadcast per-sample `[B]` stream scalars to match `cat_tensor(like_by_stream)`."""
+        """Broadcast per-sample `[B]` stream scalars to match `cat_tensor(reference_by_stream)`."""
         if len(self.streams) == 1:
             stream = self.streams[0]
-            ref = like_by_stream[stream]
+            ref = reference_by_stream[stream]
             return scalars_by_stream[stream].view(ref.shape[0], *([1] * (ref.ndim - 1)))
-        bsz = like_by_stream[self.streams[0]].shape[0]
+        bsz = reference_by_stream[self.streams[0]].shape[0]
         parts = [
-            scalars_by_stream[stream].view(bsz, 1).expand(bsz, like_by_stream[stream][0].numel())
+            scalars_by_stream[stream].view(bsz, 1).expand(bsz, reference_by_stream[stream][0].numel())
             for stream in self.streams
         ]
         return torch.cat(parts, dim=1)
@@ -49,16 +49,27 @@ class StreamView:
     def mean_scalar(
         self,
         scalars_by_stream: Mapping[str, torch.Tensor],
-        like_by_stream: Mapping[str, torch.Tensor],
+        reference_by_stream: Mapping[str, torch.Tensor],
     ) -> torch.Tensor:
         """Return `[B]` stream scalars directly for 1 stream, or element-count-weighted `[B]` mean."""
         if len(self.streams) == 1:
             return scalars_by_stream[self.streams[0]]
-        counts = [like_by_stream[stream][0].numel() for stream in self.streams]
+        counts = [reference_by_stream[stream][0].numel() for stream in self.streams]
         total = float(sum(counts))
         return sum(
             (count / total) * scalars_by_stream[stream] for stream, count in zip(self.streams, counts, strict=True)
         )
+
+    def scale_and_reduce_mean(
+        self,
+        per_element: torch.Tensor,
+        scalars_by_stream: Mapping[str, torch.Tensor],
+        reference_by_stream: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Scale each stream's elements by its `[B]` scalar and average across non-batch dimensions."""
+        if len(self.streams) == 1:
+            return scalars_by_stream[self.streams[0]] * per_element.flatten(1).mean(dim=1)
+        return (self.cat_broadcast(scalars_by_stream, reference_by_stream) * per_element).mean(dim=1)
 
     def reduce_mean(self, per_element: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
         """Reduce a `[B, ...]` per-element tensor from `cat_tensor` across non-batch dimensions."""
