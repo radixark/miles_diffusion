@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,6 +11,7 @@ from miles.utils.metric_buffer import MetricBuffer, MetricReduce
 
 if TYPE_CHECKING:
     from miles.streams.group import StreamGroup
+    from miles.streams.view import StreamView
 
 # Declaring metrics here also fixes the cross-rank layout the reduction packs into.
 SCHEMA = {
@@ -189,6 +190,41 @@ def record_prev_mean_diff_over_noise_std(
         )
 
 
+def emit_stream_mean(
+    metrics: MetricBuffer,
+    key: str,
+    stream_name: str,
+    *,
+    total: torch.Tensor,
+    count: int,
+) -> None:
+    """Emit `<key>_<stream_name>` when multi-stream `STREAM_SCHEMA` keys were registered on `metrics`."""
+    if key not in STREAM_SCHEMA:
+        raise KeyError(f"Unknown stream metric {key!r}; expected one of {sorted(STREAM_SCHEMA)}")
+    suffixed = f"{key}_{stream_name}"
+    if metrics.has_metric(suffixed):
+        metrics.emit_mean(suffixed, total=total, count=count)
+
+
+def emit_stream_view_means(
+    metrics: MetricBuffer,
+    group: StreamGroup,
+    view: StreamView,
+    totals_by_key: Mapping[str, torch.Tensor],
+    *,
+    count: int,
+    view_loss_total: torch.Tensor,
+) -> None:
+    """Emit unsuffixed metrics when one `StreamView` is active, or `_{view.name}` metrics under `separate`."""
+    if len(group.views) == 1:
+        for key, total in totals_by_key.items():
+            metrics.emit_mean(key, total=total, count=count)
+        return
+    metrics.emit_mean(f"loss_{view.name}", total=view_loss_total, count=count)
+    for key, total in totals_by_key.items():
+        metrics.emit_mean(f"{key}_{view.name}", total=total, count=count)
+
+
 def record_rollout_train_abs_diff(
     metrics: MetricBuffer,
     prefix: str,
@@ -197,7 +233,7 @@ def record_rollout_train_abs_diff(
     component: str | None = None,
     stream: str | None = None,
 ) -> None:
-    """Record the train-vs-rollout deviation, also split by `component` and by `stream` when given."""
+    """Record the train-vs-rollout deviation, also split by `component` and by `stream` when registered."""
     bsz = train.shape[0]
     reference = rollout.reshape(bsz, -1).float()
     diff = (train.reshape(bsz, -1).float() - reference).abs()
@@ -206,5 +242,5 @@ def record_rollout_train_abs_diff(
     metrics.emit_mean(f"{prefix}_mean_abs_diff", total=total, count=count)
     metrics.emit_max(f"{prefix}_rel_max", worst / (reference.abs().max() + 1e-30))
     for suffix in (component, stream):
-        if suffix is not None:
+        if suffix is not None and metrics.has_metric(f"{prefix}_mean_abs_diff_{suffix}"):
             metrics.emit_mean(f"{prefix}_mean_abs_diff_{suffix}", total=total, count=count)

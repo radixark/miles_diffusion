@@ -115,6 +115,10 @@ def test_stream_group_and_view_projections():
         build_stream_group(("visual", "audio"), mode="flatten", raw_loss_weight="visual=1.0,audio=0.5")
     with pytest.raises(ValueError, match="unknown supervised stream"):
         build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="other=0.5")
+    with pytest.raises(ValueError, match="require multiple supervised streams"):
+        build_stream_group(("visual",), mode="flatten")
+    with pytest.raises(ValueError, match="expected stream=weight"):
+        build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="0.5")
 
     sep = build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,audio=0.25")
     assert sep.view_names == ("visual", "audio")
@@ -147,40 +151,25 @@ def test_dynamic_filter_policies_across_views():
         Sample(prompt="p", reward={"visual": 1.0, "audio": 0.5}),
         Sample(prompt="p", reward={"visual": 3.0, "audio": 0.5}),
     ]
-    assert (
-        check_reward_nonzero_std(
-            Namespace(
-                primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="any"
-            ),
-            samples,
-        ).keep
-        is True
-    )
-    all_out = check_reward_nonzero_std(
-        Namespace(primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="all"),
-        samples,
-    )
+
+    def filter_args(policy: str) -> Namespace:
+        return Namespace(
+            primary_stream="visual",
+            reward_key=None,
+            reward_weights_by_stream_view=weights_by_view,
+            stream_filter_policy=policy,
+        )
+
+    assert check_reward_nonzero_std(filter_args("any"), samples).keep is True
+    all_out = check_reward_nonzero_std(filter_args("all"), samples)
     assert all_out.keep is False and all_out.reason == "zero_std_audio:0.5"
-    assert (
-        check_reward_nonzero_std(
-            Namespace(
-                primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="primary"
-            ),
-            samples,
-        ).keep
-        is True
-    )
+    assert check_reward_nonzero_std(filter_args("primary"), samples).keep is True
 
     flipped = [
         Sample(prompt="p", reward={"visual": 2.0, "audio": 0.1}),
         Sample(prompt="p", reward={"visual": 2.0, "audio": 0.9}),
     ]
-    prim_out = check_reward_nonzero_std(
-        Namespace(
-            primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="primary"
-        ),
-        flipped,
-    )
+    prim_out = check_reward_nonzero_std(filter_args("primary"), flipped)
     assert prim_out.keep is False and prim_out.reason == "zero_std_visual:2.0"
 
 

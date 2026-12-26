@@ -512,6 +512,8 @@ def test_stream_mode_and_filter_policy_validation(parse):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
         parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="require multiple supervised streams"):
+        parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-filter-policy 'all' requires multiple stream views"):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-filter-policy all")
 

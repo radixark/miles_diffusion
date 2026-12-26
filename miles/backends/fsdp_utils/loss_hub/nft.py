@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
+from miles.backends.fsdp_utils.metrics import emit_stream_mean, emit_stream_view_means
 from miles.streams.view import StreamView
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
@@ -37,7 +38,7 @@ def nft_batch(
     config = ctx.train_pipeline_config
     bsz = len(batch)
     x0_by_stream = stack_train_pair_field(batch, "x0", device)
-    timesteps = stack_train_pair_scalars(batch, "timestep", device)
+    timesteps = stack_train_pair_field(batch, "timestep", device)
     timesteps_for_model = {
         stream_name: config.process_sigma_as_timesteps_input(sigmas) for stream_name, sigmas in timesteps.items()
     }
@@ -153,18 +154,18 @@ def nft_loss_formula(
 ) -> torch.Tensor:
     """Dual-policy x0-MSE against pi_old per `StreamView`, plus per-stream KL regularization."""
     args = ctx.args
+    group = args.stream_group
     beta = args.diffusion_nft_beta
     adv_clip_max = args.diffusion_adv_clip_max
     use_adaptive = args.diffusion_nft_adaptive_weight
     x0_by_stream = prepared.extras["x0"]
     bsz = len(batch)
     num_timesteps = batch[0]["nft_num_timesteps"]
-    multi_stream_run = len(args.forward_extra_streams) > 0
 
     total_loss_sum: torch.Tensor | None = None
     total_kl_sum: torch.Tensor | None = None
 
-    for view, stream_view_adv, suffix in args.stream_group.iter_views(prepared.advantage):
+    for view, stream_view_adv in group.iter_views(prepared.advantage):
         x0 = view.cat_tensor(x0_by_stream)
         xt = view.cat_tensor(prepared.latents)
         t_exp = view.cat_broadcast(prepared.timesteps, x0_by_stream)
@@ -195,26 +196,31 @@ def nft_loss_formula(
                     kl_sum = stream_kl.sum()
                     weighted_kl = view.weight_loss(kl_sum if elem_share == 1.0 else elem_share * kl_sum)
                     total_kl_sum = weighted_kl if total_kl_sum is None else total_kl_sum + weighted_kl
-                    if multi_stream_run:
-                        metrics.emit_mean(f"kl_loss_{stream_name}", total=kl_sum, count=bsz)
+                    emit_stream_mean(metrics, "kl_loss", stream_name, total=kl_sum, count=bsz)
 
         view_loss_sum = per_pair.sum()
         weighted_view_loss = view.weight_loss(view_loss_sum)
         total_loss_sum = weighted_view_loss if total_loss_sum is None else total_loss_sum + weighted_view_loss
 
         with torch.no_grad():
-            tag = "" if suffix is None else f"_{suffix}"
             t_view = view.mean_scalar(prepared.timesteps, x0_by_stream)
-            if suffix is not None:
-                metrics.emit_mean(f"loss{tag}", total=view_loss_sum * num_timesteps, count=bsz)
-            metrics.emit_mean(f"nft_loss{tag}", total=view_loss_sum * num_timesteps, count=bsz)
-            metrics.emit_mean(f"nft_loss_per_pair{tag}", total=view_loss_sum, count=bsz)
-            metrics.emit_mean(f"nft_r_mean{tag}", total=r.sum(), count=bsz)
-            metrics.emit_mean(f"nft_pos_loss{tag}", total=pos_loss.sum(), count=bsz)
-            metrics.emit_mean(f"nft_neg_loss{tag}", total=neg_loss.sum(), count=bsz)
-            metrics.emit_mean(f"nft_adv_mean{tag}", total=stream_view_adv.sum(), count=bsz)
-            metrics.emit_mean(f"nft_t_mean{tag}", total=t_view.sum(), count=bsz)
-            metrics.emit_mean(f"adv_abs_mean{tag}", total=stream_view_adv.abs().sum(), count=bsz)
+            emit_stream_view_means(
+                metrics,
+                group,
+                view,
+                {
+                    "nft_loss": view_loss_sum * num_timesteps,
+                    "nft_loss_per_pair": view_loss_sum,
+                    "nft_r_mean": r.sum(),
+                    "nft_pos_loss": pos_loss.sum(),
+                    "nft_neg_loss": neg_loss.sum(),
+                    "nft_adv_mean": stream_view_adv.sum(),
+                    "nft_t_mean": t_view.sum(),
+                    "adv_abs_mean": stream_view_adv.abs().sum(),
+                },
+                count=bsz,
+                view_loss_total=view_loss_sum * num_timesteps,
+            )
 
     assert total_loss_sum is not None
     with torch.no_grad():

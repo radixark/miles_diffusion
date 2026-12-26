@@ -24,14 +24,11 @@ def _parse_positive_weight(value: str, raw: str | None) -> float:
 
 
 def parse_stream_loss_weights(raw: str | None, streams: Sequence[str]) -> dict[str, float]:
-    """Parse `--stream-loss-weight` (`"visual=1.0,audio=0.5"` or `"1.0"`) for `streams`."""
+    """Parse `--stream-loss-weight` (`"visual=1.0,audio=0.5"`) for `streams`."""
     stream_tuple = tuple(streams)
     text = (raw or "").strip()
     if not text:
         return dict.fromkeys(stream_tuple, 1.0)
-    if "=" not in text:
-        weight = _parse_positive_weight(text, raw)
-        return dict.fromkeys(stream_tuple, weight)
     weights: dict[str, float] = {}
     for part in text.split(","):
         entry = part.strip()
@@ -65,20 +62,20 @@ class StreamGroup:
 
     def iter_views(
         self,
-        view_values: Mapping[str, torch.Tensor],
-    ) -> Iterator[tuple[StreamView, torch.Tensor, str | None]]:
-        """Yield `(view, view_values[view.name], metric_suffix)` for every optimization view.
-
-        Args:
-            view_values: Per-view `[B]` tensor map (e.g. `prepared.view_advantages`).
-
-        Returns:
-            Iterator of `(view, value, metric_suffix)` where `metric_suffix` is `None` when
-            only one view exists (single-stream or `flatten`) and `view.name` under `separate`.
-        """
-        multi_view = len(self.views) > 1
+        values_by_view: Mapping[str, torch.Tensor],
+    ) -> Iterator[tuple[StreamView, torch.Tensor]]:
+        """Yield `(view, values_by_view[view.name])` for every optimization view."""
         for view in self.views:
-            yield view, view_values[view.name], (view.name if multi_view else None)
+            yield view, values_by_view[view.name]
+
+
+def build_joint_stream_group(streams: Sequence[str]) -> StreamGroup:
+    """Build the fixed single-view `StreamGroup` for joint-only losses (`policy_loss`, `dmd2`, `sft_loss`)."""
+    stream_tuple = tuple(streams)
+    if not stream_tuple:
+        raise ValueError("StreamGroup requires at least one supervised stream")
+    view_name = stream_tuple[0] if len(stream_tuple) == 1 else "joint"
+    return StreamGroup(streams=stream_tuple, views=(StreamView(name=view_name, streams=stream_tuple),))
 
 
 def build_stream_group(
@@ -87,28 +84,20 @@ def build_stream_group(
     mode: str | None = None,
     raw_loss_weight: str | None = None,
 ) -> StreamGroup:
-    """Resolve `streams` and `--stream-mode` / `--stream-loss-weight` into a `StreamGroup`.
-
-    Args:
-        streams: Ordered supervised physical stream names.
-        mode: `None`, `"separate"`, or `"flatten"`.
-        raw_loss_weight: Optional `--stream-loss-weight` string (`"visual=1.0,audio=0.5"`).
-
-    Returns:
-        `StreamGroup` holding `streams` and their projected `StreamView`(s).
-    """
+    """Resolve `streams` and `--stream-mode` / `--stream-loss-weight` into a `StreamGroup`."""
     stream_tuple = tuple(streams)
     if not stream_tuple:
         raise ValueError("StreamGroup requires at least one supervised stream")
     if mode is not None and mode not in STREAM_MODES:
         raise ValueError(f"Unknown --stream-mode {mode!r}; expected one of {STREAM_MODES}")
     if len(stream_tuple) == 1:
+        if mode is not None or raw_loss_weight is not None:
+            raise ValueError(
+                "--stream-mode and --stream-loss-weight require multiple supervised streams; "
+                f"got single stream {list(stream_tuple)}"
+            )
         sole = stream_tuple[0]
-        sole_weight = parse_stream_loss_weights(raw_loss_weight, stream_tuple)[sole] if raw_loss_weight else 1.0
-        return StreamGroup(
-            streams=stream_tuple,
-            views=(StreamView(name=sole, streams=(sole,), loss_weight=sole_weight),),
-        )
+        return StreamGroup(streams=stream_tuple, views=(StreamView(name=sole, streams=(sole,)),))
     if mode is None:
         raise ValueError(
             f"Multiple supervised streams {list(stream_tuple)} require explicit --stream-mode "

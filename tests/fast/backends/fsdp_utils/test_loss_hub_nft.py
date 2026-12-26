@@ -24,8 +24,10 @@ import torch
 
 from miles.backends.fsdp_utils.configs.qwen_image import QwenImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
+from miles.backends.fsdp_utils.loss_hub import NFT_STREAM_VIEW_METRIC_KEYS
 from miles.backends.fsdp_utils.loss_hub.nft import corrupt, nft_batch, nft_loss_formula, nft_r_from_advantages
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
+from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
 from miles.streams.group import build_stream_group
 from miles.utils.hash_utils import stable_hash
@@ -75,9 +77,9 @@ class TestNftMath:
             advantage={"visual": torch.tensor([1.0, -1.0])},
         )
         batch = [{"nft_num_timesteps": 1}, {"nft_num_timesteps": 1}]
-        metrics = SimpleNamespace(emit_mean=lambda *args, **kwargs: None)
 
         def loss(kl_beta):
+            stream_group = build_stream_group(("visual",))
             args = Namespace(
                 diffusion_nft_beta=1.0,
                 diffusion_adv_clip_max=5.0,
@@ -85,7 +87,15 @@ class TestNftMath:
                 diffusion_kl_beta={"visual": kl_beta},
                 primary_stream="visual",
                 forward_extra_streams=[],
-                stream_group=build_stream_group(("visual",)),
+                stream_group=stream_group,
+            )
+            metrics = new_metric_buffer(
+                None,
+                torch.device("cpu"),
+                ["transformer"],
+                streams=("visual",),
+                stream_group=stream_group,
+                stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
             )
             ctx = SimpleNamespace(args=args, device=torch.device("cpu"))
             return nft_loss_formula(
@@ -168,7 +178,7 @@ class TestNftHooks:
         rewards = {"visual": [-1.0, 1.0]}
         out = expand_samples_to_train_pairs(args, samples, rewards, raw_rewards)
         assert len(out["train_data"]) == 4
-        assert {p["timestep"]["visual"] for p in out["train_data"]} == {1.0, 0.5}
+        assert {p["timestep"]["visual"].item() for p in out["train_data"]} == {1.0, 0.5}
         assert out["train_data"][0]["x0"]["visual"] is out["train_data"][1]["x0"]["visual"]
         assert out["train_data"][0]["advantage"] == {"visual": -1.0}
         assert out["train_data"][2]["advantage"] == {"visual": 1.0}
@@ -194,7 +204,7 @@ class TestNftHooks:
         out = expand_samples_to_train_pairs(_args(), samples, {"visual": [1.0, 2.0]}, {"visual": [1.0, 2.0]})
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"].item())
         assert per_sample == {0: [1.0, 0.5], 1: [1.0, pytest.approx(0.3)]}
 
     def test_convert_requires_rollout_sigmas(self):
@@ -265,7 +275,7 @@ class TestPrepareNftBatch:
         return [
             {
                 "x0": {"visual": torch.zeros(2, 2)},
-                "timestep": {"visual": sigma},
+                "timestep": {"visual": torch.tensor(sigma)},
                 "denoising_env": self._Env(),
                 "advantage": {"visual": 1.0},
                 "nft_num_timesteps": len(self.SIGMAS),
@@ -345,7 +355,7 @@ class TestNftDeterminism:
         )
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"].item())
         assert all(len(set(sigmas)) == 3 for sigmas in per_sample.values())
         assert set().union(*per_sample.values()) == {1.0, 0.75, 0.5, 0.25}
         # The recorded NFT e2e standards depend on this exact per-sample order.
@@ -359,7 +369,7 @@ class TestNftDeterminism:
         out = expand_samples_to_train_pairs(args, self._samples(), {"visual": [-1.0, 1.0]}, {"visual": [1.0, 3.0]})
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"].item())
         assert len(per_sample) == 2
         assert list(per_sample.values())[0] != list(per_sample.values())[1]
 

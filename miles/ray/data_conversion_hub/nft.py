@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from miles.ray.data_conversion_hub.streams import transpose_stream_view_rewards
+from miles.ray.data_conversion_hub.streams import own_row, stream_rollouts, transpose_stream_view_rewards
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.types import DiTTrajectory, Sample
@@ -31,19 +31,6 @@ def _clean_x0_from_trajectory(traj: DiTTrajectory | None, sample_index: Any, str
             )
     x0 = traj.latents[-1]
     return x0.detach().cpu().float() if isinstance(x0, torch.Tensor) else x0
-
-
-def _clean_x0_from_sample(sample: Sample) -> torch.Tensor:
-    return _clean_x0_from_trajectory(sample.dit_trajectory, sample.index, "visual")
-
-
-def _sample_trajectories(args: Namespace, sample: Sample) -> dict[str, DiTTrajectory | None]:
-    trajs: dict[str, DiTTrajectory | None] = {args.primary_stream: sample.dit_trajectory}
-    for stream_name in args.forward_extra_streams:
-        if stream_name not in sample.extra_streams:
-            raise ValueError(f"sample {sample.index} missing extra_streams[{stream_name!r}]")
-        trajs[stream_name] = sample.extra_streams[stream_name].dit_trajectory
-    return trajs
 
 
 # ---- Timestep strategies: (args, num_steps, generator) -> the sampling-step indices to train on, in training
@@ -89,20 +76,21 @@ def expand_samples_to_train_pairs(
     for position, (sample, adv, raw) in enumerate(zip(samples, advantages_list, raw_rewards_list, strict=True)):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
-        trajs = _sample_trajectories(args, sample)
+        rollouts_by_stream = stream_rollouts(args, sample)
         x0_by_stream = {
-            stream_name: _clean_x0_from_trajectory(traj, sample.index, stream_name)
-            for stream_name, traj in trajs.items()
+            stream_name: _clean_x0_from_trajectory(rollout.dit_trajectory, sample.index, stream_name)
+            for stream_name, rollout in rollouts_by_stream.items()
         }
         sigmas_by_stream: dict[str, torch.Tensor] = {}
-        for stream_name, traj in trajs.items():
+        for stream_name, rollout in rollouts_by_stream.items():
+            traj = rollout.dit_trajectory
             if traj is None or traj.sigmas is None:
                 raise ValueError(
                     f"sample {sample.index} stream {stream_name!r} missing dit_trajectory.sigmas; "
                     "NFT trains on the rollout grid"
                 )
             # The trajectory grid ends with the terminal sigma 0; the sigmas before it are the sampling steps.
-            sigmas_by_stream[stream_name] = traj.sigmas.detach().float()[:-1]
+            sigmas_by_stream[stream_name] = traj.sigmas[:-1]
 
         primary_sigmas = sigmas_by_stream[args.primary_stream]
         num_steps = len(primary_sigmas)
@@ -124,7 +112,7 @@ def expand_samples_to_train_pairs(
                 {
                     "x0": x0_by_stream,
                     "timestep": {
-                        stream_name: float(step_sigmas[step_idx])
+                        stream_name: own_row(step_sigmas[step_idx])
                         for stream_name, step_sigmas in sigmas_by_stream.items()
                     },
                     "denoising_env": sample.denoising_env,
