@@ -71,7 +71,15 @@ def parse_reward_weights(raw: str) -> dict[str, float]:
 
 
 def parse_rm_type_by_stream_view(raw: str | None) -> dict[str | None, dict[str, float]]:
-    """Parse `--rm-type` into `{None: weights}` or `{stream_view_name: weights}`."""
+    """Parse `--rm-type` into `{None: weights}` (shared) or `{stream_view_name: weights}` (per-view).
+
+    Examples:
+        - `None` / `""` -> `{}`
+        - `"pickscore"` -> `{None: {"pickscore": 1.0}}`
+        - `"0.6*pickscore-0.2*ocr+0.0*hps"` -> `{None: {"pickscore": 0.6, "ocr": -0.2, "hps": 0.0}}`
+        - `"visual=pickscore,audio=0.7*clap+0.3*audiobox"` ->
+          `{"visual": {"pickscore": 1.0}, "audio": {"clap": 0.7, "audiobox": 0.3}}`
+    """
     text = (raw or "").strip()
     if not text:
         return {}
