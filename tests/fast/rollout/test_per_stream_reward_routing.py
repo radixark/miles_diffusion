@@ -1,23 +1,23 @@
-"""Single RM registry, per-stream-view reward weight parsing, and `batched_async_rm` union routing.
+"""Unified built-in RM registry, per-stream-view reward weight parsing, and `batched_async_rm` union routing.
 
     CLI flags (--rm-type)
         │
         ▼
     resolve_reward_weights_by_stream_view ─────────────► [1] test_resolve_reward_weights_real_weights_and_validation
-        │                                                    w in R (+ / - / 0.0 / sci), eval_reward_key, unknown rejected
+        │                                                    w in R (+ / - / 0.0 / sci), unknown/invalid rejected
         ▼
     requires_decoded_media ────────────────────────────► [2] test_requires_decoded_media_training_only
         │                                                    all-none skips decode; active / 0-weight monitor keeps decode
         ▼
     batched_async_rm -> sample.reward (scalar for plain single RM; flat dict of raw RMs + per-view entries otherwise)
-        ├── union dedup, 0/neg weights, eval key ──────► [3] test_batched_async_rm_union_scoring_and_linear_combination
+        ├── union dedup, 0/neg weights ────────────────► [3] test_batched_async_rm_union_scoring_and_linear_combination
         ├── per-sample metadata.rm_type batching ──────► [4] test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended
         └── custom RM replaces --rm-type dispatch ─────► [5] test_custom_rm_replaces_rm_type_and_supports_per_view_dicts
         │
         ▼
     RolloutManager._post_process_rewards & filter & logging
         ├── always-dict normalization + custom hook ───► [6] test_always_dict_normalization_filter_and_custom_post_process
-        └── component & eval logging from sample.reward► [7] test_rollout_and_eval_component_logging_from_sample_reward
+        └── component logging from sample.reward ──────► [7] test_rollout_component_logging_from_sample_reward
 """
 
 from __future__ import annotations
@@ -29,12 +29,7 @@ import pytest
 from tests.ci.ci_register import register_cpu_ci
 
 from miles.ray.data_conversion_hub.streams import transpose_stream_view_rewards
-from miles.ray.rollout import (
-    RolloutManager,
-    _compute_zero_std_metrics,
-    _log_eval_rollout_data,
-    _log_rollout_reward_stats,
-)
+from miles.ray.rollout import RolloutManager, _compute_zero_std_metrics, _log_rollout_reward_stats
 from miles.rollout import rm_hub
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
 from miles.rollout.rm_hub import batched_async_rm, requires_decoded_media, resolve_reward_weights_by_stream_view
@@ -50,15 +45,14 @@ def _args(**overrides) -> Namespace:
         rm_type=None,
         custom_rm_path=None,
         reward_key=None,
+        eval_interval=None,
         eval_reward_key=None,
-        eval_datasets=(),
         reward_weights_by_stream_view={},
         n_samples_per_prompt=2,
         advantage_estimator="grpo",
         grpo_std_normalization=True,
         globalize_reward_mean=False,
         globalize_reward_std=False,
-        custom_eval_rollout_log_function_path=None,
         stream_filter_policy="any",
         num_steps_per_rollout=1,
         rollout_batch_size=2,
@@ -72,9 +66,9 @@ def _args(**overrides) -> Namespace:
 
 
 def test_resolve_reward_weights_real_weights_and_validation():
-    """Catches rejection of 0/negative weights or valid --eval-reward-key, or silent acceptance of invalid flags."""
+    """Catches rejection of 0/negative weights or silent acceptance of invalid --rm-type / --reward-key combinations."""
     weights_by_view = resolve_reward_weights_by_stream_view(
-        _args(rm_type="visual=1.0*pickscore-0.25*ocr+0.0*hps,audio=1e-1*clap+9e-1*audiobox", eval_reward_key="audio"),
+        _args(rm_type="visual=1.0*pickscore-0.25*ocr+0.0*hps,audio=1e-1*clap+9e-1*audiobox"),
         ("visual", "audio"),
     )
     assert weights_by_view["visual"] == {"pickscore": 1.0, "ocr": -0.25, "hps": 0.0}
@@ -103,31 +97,11 @@ def test_resolve_reward_weights_real_weights_and_validation():
         ValueError, match="--reward-key='weighted' is only valid with a dict-returning --custom-rm-path"
     ):
         resolve_reward_weights_by_stream_view(_args(rm_type="pickscore", reward_key="weighted"), ("visual",))
-    with pytest.raises(ValueError, match="--eval-reward-key='weighted' requires a dict-valued reward"):
-        resolve_reward_weights_by_stream_view(_args(rm_type="pickscore", eval_reward_key="weighted"), ("visual",))
-    with pytest.raises(ValueError, match="--eval-reward-key='unknown' not in active stream views"):
-        resolve_reward_weights_by_stream_view(
-            _args(rm_type="0.5*pickscore+0.5*clap", eval_reward_key="unknown"), ("visual",)
-        )
+    with pytest.raises(ValueError, match="--eval-interval is not yet supported"):
+        resolve_reward_weights_by_stream_view(_args(rm_type="0.5*pickscore+0.5*clap", eval_interval=10), ("visual",))
     with pytest.raises(ValueError, match="selects one scalar across all views"):
         resolve_reward_weights_by_stream_view(
             _args(custom_rm_path="pkg.rm", reward_key="weighted"), ("visual", "audio")
-        )
-    with pytest.raises(ValueError, match="Eval dataset 'gen' sets rm_type='geneval'"):
-        resolve_reward_weights_by_stream_view(
-            _args(
-                rm_type="0.5*pickscore+0.5*hps",
-                eval_datasets=[Namespace(name="gen", rm_type="geneval", metadata_overrides={})],
-            ),
-            ("visual",),
-        )
-    with pytest.raises(ValueError, match="is ignored when --custom-rm-path"):
-        resolve_reward_weights_by_stream_view(
-            _args(
-                custom_rm_path="pkg.rm",
-                eval_datasets=[Namespace(name="gen", rm_type="geneval", metadata_overrides={})],
-            ),
-            ("visual",),
         )
 
 
@@ -181,20 +155,6 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
     }
     assert samples[0].get_reward_value(args, "visual") == pytest.approx(1.8)
     assert samples[0].get_reward_value(args, "audio") == pytest.approx(4.0)
-
-    calls.clear()
-    eval_args = _args(loss_type="dmd2", rm_type="0.5*pickscore+0.5*audiobox", eval_reward_key="audiobox")
-    eval_samples = [Sample(prompt="e0"), Sample(prompt="e1")]
-    eval_routed = asyncio.run(batched_async_rm(eval_args, eval_samples))
-    for sample, reward in zip(eval_samples, eval_routed, strict=True):
-        sample.reward = reward
-    assert calls == ["pickscore", "audiobox"]
-    assert eval_samples[0].reward == {
-        "pickscore": 2.0,
-        "audiobox": 6.0,
-        "visual": pytest.approx(4.0),
-    }
-    assert eval_samples[0].get_reward_value(eval_args, "visual", evaluation=True) == pytest.approx(6.0)
 
 
 def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypatch):
@@ -251,12 +211,6 @@ def test_custom_rm_replaces_rm_type_and_supports_per_view_dicts(monkeypatch):
 
     assert samples[0].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.4, "visual": 1.8, "audio": 0.4}
     assert _compute_zero_std_metrics(args, samples) == {"zero_std/visual/count_1.8": 1}
-    eval_key_args = _args(
-        custom_rm_path="pkg.rm",
-        eval_reward_key="aes",
-        reward_weights_by_stream_view={"visual": {}, "audio": {}},
-    )
-    assert _compute_zero_std_metrics(eval_key_args, samples, evaluation=True) == {"zero_std/count_2.0": 1}
 
     scalar_multi = Sample(prompt="p", reward=0.75)
     with pytest.raises(TypeError, match="Expected dict sample.reward keyed by active stream views"):
@@ -326,8 +280,8 @@ def test_always_dict_normalization_filter_and_custom_post_process():
     assert raw_dicts == [{"joint": 0.2}, {"joint": 0.9}]
 
 
-def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
-    """Catches missing per-RM / subkey component panels from dict sample.reward on train and eval."""
+def test_rollout_component_logging_from_sample_reward(monkeypatch):
+    """Catches missing per-RM component panels from dict sample.reward on rollout."""
     from miles.ray import rollout as rollout_mod
 
     logged: dict = {}
@@ -350,11 +304,3 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
     assert logged["rollout/reward/audiobox_mean"] == pytest.approx(5.0)
     assert logged["rollout/reward/visual_mean"] == pytest.approx(2.0)
     assert logged["rollout/reward/raw_mean"] == pytest.approx(2.0)
-
-    logged.clear()
-    out = _log_eval_rollout_data(0, log_args, {"ds": {"rewards": [1.6, 2.4], "samples": samples}})
-    assert out["eval/ds"] == pytest.approx(2.0)
-    assert out["eval/ds/pickscore"] == pytest.approx(2.5)
-    assert out["eval/ds/hps"] == pytest.approx(0.4)
-    assert out["eval/ds/audiobox"] == pytest.approx(5.0)
-    assert out["eval/ds/visual"] == pytest.approx(2.0)
