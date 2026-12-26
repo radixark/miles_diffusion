@@ -492,7 +492,7 @@ class RolloutManager:
                     t = s.generated_output
                     if t is None or t.ndim != 4:
                         continue
-                    reward = s.reward[reward_key] if (reward_key and isinstance(s.reward, dict)) else s.reward
+                    reward = s.reward[reward_key] if reward_key else s.reward
                     caption = f"{str(s.prompt)[:160]} | reward={reward}"
                     stem = os.path.join(media_dir, f"{media_key.replace('/', '_')}_{sample_index}")
                     path = write_sample_media(s, stem, fps=fps)

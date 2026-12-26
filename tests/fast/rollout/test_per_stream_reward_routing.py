@@ -3,16 +3,16 @@
     CLI flags (--rm-type)
         │
         ▼
-    resolve_reward_weights_by_stream_view ─────────────► [1] test_resolve_reward_weights_real_weights_subkeys_and_validation
-        │                                                    w in R (+ / - / 0.0 / sci), rm:key, sft empty, unknown rejected
+    resolve_reward_weights_by_stream_view ─────────────► [1] test_resolve_reward_weights_real_weights_and_validation
+        │                                                    w in R (+ / - / 0.0 / sci), eval_reward_key, unknown rejected
         ▼
     requires_decoded_media ────────────────────────────► [2] test_requires_decoded_media_training_only
         │                                                    all-none skips decode; active / 0-weight monitor keeps decode
         ▼
     batched_async_rm -> sample.reward (scalar for plain single RM; flat dict of raw RMs + per-view entries otherwise)
-        ├── union dedup, 0/neg weights, rm:key, eval ──► [3] test_batched_async_rm_union_scoring_and_linear_combination
+        ├── union dedup, 0/neg weights, eval key ──────► [3] test_batched_async_rm_union_scoring_and_linear_combination
         ├── per-sample metadata.rm_type batching ──────► [4] test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended
-        └── custom multi-metric dict linear comb ──────► [5] test_custom_rm_dict_supports_per_stream_view_linear_combination
+        └── custom RM replaces --rm-type dispatch ─────► [5] test_custom_rm_replaces_rm_type_and_supports_per_view_dicts
         │
         ▼
     RolloutManager._post_process_rewards & filter & logging
@@ -77,17 +77,17 @@ def _args(**overrides) -> Namespace:
     return ns
 
 
-def test_resolve_reward_weights_real_weights_subkeys_and_validation():
-    """Catches rejection of 0/negative weights or rm:key subkeys, or silent acceptance of unknown stream views/RMs."""
+def test_resolve_reward_weights_real_weights_and_validation():
+    """Catches rejection of 0/negative weights or valid --eval-reward-key, or silent acceptance of invalid flags."""
     assert BUILTIN_RM_TYPES == frozenset({"none", *BUILTIN_RMS})
     assert "stream_view_rewards" not in Sample.__dataclass_fields__
 
     weights_by_view = resolve_reward_weights_by_stream_view(
-        _args(rm_type="visual=1.0*pickscore-0.25*ocr+0.0*hps,audio=1e-1*audiobox:ce+9e-1*audiobox:pq"),
+        _args(rm_type="visual=1.0*pickscore-0.25*ocr+0.0*hps,audio=1e-1*clap+9e-1*audiobox", eval_reward_key="audio"),
         ("visual", "audio"),
     )
     assert weights_by_view["visual"] == {"pickscore": 1.0, "ocr": -0.25, "hps": 0.0}
-    assert weights_by_view["audio"] == {"audiobox:ce": 0.1, "audiobox:pq": 0.9}
+    assert weights_by_view["audio"] == {"clap": 0.1, "audiobox": 0.9}
 
     assert resolve_reward_weights_by_stream_view(_args(loss_type="sft_loss", rm_type="pickscore"), ("visual",)) == {
         "visual": {}
@@ -97,14 +97,24 @@ def test_resolve_reward_weights_real_weights_subkeys_and_validation():
         resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore,other=clap"), ("visual", "audio"))
     with pytest.raises(ValueError, match="missing reward assignment"):
         resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore"), ("visual", "audio"))
+    with pytest.raises(ValueError, match="Empty entry in --rm-type"):
+        resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore,"), ("visual",))
     with pytest.raises(ValueError, match="Unknown reward 'clip'"):
         resolve_reward_weights_by_stream_view(_args(rm_type="clip"), ("visual",))
+    with pytest.raises(ValueError, match="Malformed reward expression"):
+        resolve_reward_weights_by_stream_view(_args(rm_type="audiobox:ce"), ("visual",))
     with pytest.raises(ValueError, match="Reward weight must be finite"):
         resolve_reward_weights_by_stream_view(_args(rm_type="inf*pickscore"), ("visual",))
 
-    with pytest.raises(ValueError, match="--reward-key='ce' cannot be combined"):
+    with pytest.raises(
+        ValueError, match="--reward-key='weighted' is only valid with a dict-returning --custom-rm-path"
+    ):
+        resolve_reward_weights_by_stream_view(_args(rm_type="pickscore", reward_key="weighted"), ("visual",))
+    with pytest.raises(ValueError, match="--eval-reward-key='weighted' requires a dict-valued reward"):
+        resolve_reward_weights_by_stream_view(_args(rm_type="pickscore", eval_reward_key="weighted"), ("visual",))
+    with pytest.raises(ValueError, match="--eval-reward-key='unknown' not in active stream views"):
         resolve_reward_weights_by_stream_view(
-            _args(rm_type="0.5*pickscore+0.5*audiobox:ce", reward_key="ce"), ("visual",)
+            _args(rm_type="0.5*pickscore+0.5*clap", eval_reward_key="unknown"), ("visual",)
         )
     with pytest.raises(ValueError, match="selects one scalar across all views"):
         resolve_reward_weights_by_stream_view(
@@ -114,6 +124,14 @@ def test_resolve_reward_weights_real_weights_subkeys_and_validation():
         resolve_reward_weights_by_stream_view(
             _args(
                 rm_type="0.5*pickscore+0.5*hps",
+                eval_datasets=[Namespace(name="gen", rm_type="geneval", metadata_overrides={})],
+            ),
+            ("visual",),
+        )
+    with pytest.raises(ValueError, match="is ignored when --custom-rm-path"):
+        resolve_reward_weights_by_stream_view(
+            _args(
+                custom_rm_path="pkg.rm",
                 eval_datasets=[Namespace(name="gen", rm_type="geneval", metadata_overrides={})],
             ),
             ("visual",),
@@ -131,12 +149,13 @@ def test_requires_decoded_media_training_only():
 
 
 def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
-    """Catches duplicate RM calls, missing monitor/subkey entries in sample.reward, or wrong 0/negative/subkey sums."""
+    """Catches duplicate RM calls, missing monitor entries in sample.reward, or wrong 0/negative sums."""
     calls: list[str] = []
     scores = {
         "pickscore": [2.0, 3.0],
         "ocr": [0.4, 0.8],
-        "audiobox": [{"ce": 4.0, "pq": 6.0}, {"ce": 5.0, "pq": 7.0}],
+        "clap": [4.0, 5.0],
+        "audiobox": [6.0, 7.0],
         "hps": [0.3, 0.5],
     }
 
@@ -149,7 +168,7 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
 
     monkeypatch.setattr(rm_hub, "load_builtin_rm", fake_load_builtin_rm)
 
-    args = _args(rm_type="visual=1.0*pickscore-0.5*ocr+0.0*hps,audio=0.25*pickscore+0.5*audiobox:ce+0.25*audiobox:pq")
+    args = _args(rm_type="visual=1.0*pickscore-0.5*ocr+0.0*hps,audio=0.25*pickscore+0.5*clap+0.25*audiobox")
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, ("visual", "audio"))
     samples = [Sample(prompt="p0"), Sample(prompt="p1")]
 
@@ -157,13 +176,13 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
     for sample, reward in zip(samples, routed, strict=True):
         sample.reward = reward
 
-    assert calls == ["pickscore", "ocr", "hps", "audiobox"]
+    assert calls == ["pickscore", "ocr", "hps", "clap", "audiobox"]
     assert samples[0].reward == {
         "pickscore": 2.0,
         "ocr": 0.4,
         "hps": 0.3,
-        "audiobox:ce": 4.0,
-        "audiobox:pq": 6.0,
+        "clap": 4.0,
+        "audiobox": 6.0,
         "visual": pytest.approx(2.0 - 0.5 * 0.4),
         "audio": pytest.approx(0.25 * 2.0 + 0.5 * 4.0 + 0.25 * 6.0),
     }
@@ -171,7 +190,7 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
     assert samples[0].get_reward_value(args, "audio") == pytest.approx(4.0)
 
     calls.clear()
-    eval_args = _args(loss_type="dmd2", rm_type="0.5*pickscore+0.5*audiobox:ce")
+    eval_args = _args(loss_type="dmd2", rm_type="0.5*pickscore+0.5*audiobox", eval_reward_key="audiobox")
     eval_samples = [Sample(prompt="e0"), Sample(prompt="e1")]
     eval_routed = asyncio.run(batched_async_rm(eval_args, eval_samples))
     for sample, reward in zip(eval_samples, eval_routed, strict=True):
@@ -179,11 +198,10 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
     assert calls == ["pickscore", "audiobox"]
     assert eval_samples[0].reward == {
         "pickscore": 2.0,
-        "audiobox:ce": 4.0,
-        "audiobox:pq": 6.0,
-        "visual": pytest.approx(3.0),
+        "audiobox": 6.0,
+        "visual": pytest.approx(4.0),
     }
-    assert eval_samples[0].get_reward_value(eval_args, "visual", evaluation=True) == pytest.approx(3.0)
+    assert eval_samples[0].get_reward_value(eval_args, "visual", evaluation=True) == pytest.approx(6.0)
 
 
 def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypatch):
@@ -219,18 +237,18 @@ def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypa
         asyncio.run(batched_async_rm(ext_args, mixed))
 
 
-def test_custom_rm_dict_supports_per_stream_view_linear_combination(monkeypatch):
-    """Catches custom multi-metric RMs being blocked from per-stream-view --rm-type weighting or aliasing raw keys."""
+def test_custom_rm_replaces_rm_type_and_supports_per_view_dicts(monkeypatch):
+    """Catches --custom-rm-path failing to override --rm-type or silent ignore of --reward-key on scalar rewards."""
 
     async def fake_custom_rm(rm_args, samples):
         return [
-            {"visual": 0.1, "aes": 2.0, "ocr": 0.5, "sync": 0.4},
-            {"visual": 0.1, "aes": 2.0, "ocr": 0.5, "sync": 0.9},
+            {"aes": 2.0, "ocr": 0.5, "sync": 0.4, "visual": 1.8, "audio": 0.4},
+            {"aes": 2.0, "ocr": 0.5, "sync": 0.9, "visual": 1.8, "audio": 0.9},
         ]
 
     monkeypatch.setattr(rm_hub, "load_function", lambda path: fake_custom_rm)
 
-    args = _args(custom_rm_path="pkg.rm", rm_type="visual=1.0*aes-0.4*ocr,audio=sync")
+    args = _args(custom_rm_path="pkg.rm", rm_type="0.5*pickscore+0.5*clap")
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, ("visual", "audio"))
     samples = [Sample(prompt="p", group_index=0), Sample(prompt="p", group_index=0)]
 
@@ -238,22 +256,20 @@ def test_custom_rm_dict_supports_per_stream_view_linear_combination(monkeypatch)
     for sample, reward in zip(samples, routed, strict=True):
         sample.reward = reward
 
-    assert samples[0].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.4, "visual": pytest.approx(1.8), "audio": 0.4}
-    assert samples[1].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.9, "visual": pytest.approx(1.8), "audio": 0.9}
+    assert samples[0].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.4, "visual": 1.8, "audio": 0.4}
     assert _compute_zero_std_metrics(args, samples) == {"zero_std/visual/count_1.8": 1}
 
     async def scalar_custom_rm(rm_args, batch):
         return [0.75 for _ in batch]
 
     monkeypatch.setattr(rm_hub, "load_function", lambda path: scalar_custom_rm)
-    # Plain scalar --rm-type inherited from a stock launcher is ignored when --custom-rm-path is set.
-    for inherited_rm in ("none", "ocr"):
+    for inherited_rm in ("none", "ocr", "0.5*pickscore+0.5*clap"):
         plain_custom = _args(custom_rm_path="pkg.scalar_rm", rm_type=inherited_rm)
         assert asyncio.run(batched_async_rm(plain_custom, [Sample(prompt="p")])) == [0.75]
 
-    ext_custom = _args(custom_rm_path="pkg.scalar_rm", rm_type="1.0*aes")
-    with pytest.raises(TypeError, match="must return a Mapping per sample"):
-        asyncio.run(batched_async_rm(ext_custom, [Sample(prompt="p")]))
+    scalar_sample = Sample(prompt="p", reward=0.75)
+    with pytest.raises(TypeError, match="Expected dict sample.reward for reward key 'weighted'"):
+        scalar_sample.get_reward_value(_args(custom_rm_path="pkg.scalar_rm", reward_key="weighted"), "visual")
 
 
 def test_always_dict_normalization_filter_and_custom_post_process():
@@ -316,8 +332,8 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
     log_args = _args(reward_weights_by_stream_view={"visual": {}})
 
     samples = [
-        Sample(prompt="p0", group_index=0, reward={"pickscore": 2.0, "hps": 0.3, "audiobox:ce": 4.0, "visual": 1.6}),
-        Sample(prompt="p1", group_index=0, reward={"pickscore": 3.0, "hps": 0.5, "audiobox:ce": 6.0, "visual": 2.4}),
+        Sample(prompt="p0", group_index=0, reward={"pickscore": 2.0, "hps": 0.3, "audiobox": 4.0, "visual": 1.6}),
+        Sample(prompt="p1", group_index=0, reward={"pickscore": 3.0, "hps": 0.5, "audiobox": 6.0, "visual": 2.4}),
     ]
     _log_rollout_reward_stats(
         log_args,
@@ -328,7 +344,7 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
     )
     assert logged["rollout/reward/pickscore_mean"] == pytest.approx(2.5)
     assert logged["rollout/reward/hps_mean"] == pytest.approx(0.4)
-    assert logged["rollout/reward/audiobox:ce_mean"] == pytest.approx(5.0)
+    assert logged["rollout/reward/audiobox_mean"] == pytest.approx(5.0)
     assert logged["rollout/reward/visual_mean"] == pytest.approx(2.0)
     assert logged["rollout/reward/raw_mean"] == pytest.approx(2.0)
 
@@ -337,5 +353,5 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
     assert out["eval/ds"] == pytest.approx(2.0)
     assert out["eval/ds/pickscore"] == pytest.approx(2.5)
     assert out["eval/ds/hps"] == pytest.approx(0.4)
-    assert out["eval/ds/audiobox:ce"] == pytest.approx(5.0)
+    assert out["eval/ds/audiobox"] == pytest.approx(5.0)
     assert out["eval/ds/visual"] == pytest.approx(2.0)

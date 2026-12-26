@@ -236,14 +236,14 @@ fewer. Every hook that runs after scoring sees that.
 ### `--custom-rm-path`
 
 ```python
-async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]:
+async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float | dict[str, float]]:
     ...
 ```
 
 Wired only through `batched_async_rm` — implement per-sample routing inside your
-batched function if needed. Once set, a plain scalar `--rm-type` and `metadata.rm_type`
-are ignored; weighted, subkey, or per-view `--rm-type` expressions combine entries from a
-dict-returning custom RM.
+batched function if needed. Once set, `--rm-type` and `metadata.rm_type` are ignored: the
+custom function is the whole dispatch (returning scalar floats, a dict selected by
+`--reward-key`, or a dict containing `<stream_view_name>` entries on multi-view runs).
 
 ```bash
 --custom-rm-path my_project.rewards.aesthetic_rm
