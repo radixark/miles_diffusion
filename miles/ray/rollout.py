@@ -20,6 +20,7 @@ from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
 from miles.rollout.rm_hub import create_colocated_reward_pools
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
+from miles.rollout.rm_hub.router import normalize_rewards_by_stream_view
 from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
 from miles.utils.arguments import rollout_merges_lora
@@ -383,32 +384,13 @@ class RolloutManager:
 
             torch.save(dict(rollout_id=rollout_id, **dump_data), path)
 
-    def _post_process_rewards(self, samples: list[Sample] | list[list[Sample]]):
+    def _post_process_rewards(
+        self, samples: list[Sample] | list[list[Sample]]
+    ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
         # list[list[Sample]] is for custom reward post process function
         if self.custom_reward_post_process_func is not None:
             return self.custom_reward_post_process_func(self.args, samples)
-
-        raw_rewards = [sample.get_reward_value(self.args) for sample in samples]
-
-        # --globalize-reward-mean / --globalize-reward-std are orthogonal.
-        rewards_flat = torch.tensor(raw_rewards, dtype=torch.float)
-        rewards = rewards_flat.view(-1, self.args.n_samples_per_prompt)
-
-        if self.args.globalize_reward_mean:
-            mean = rewards_flat.mean()
-        else:
-            mean = rewards.mean(dim=-1, keepdim=True)
-        rewards = rewards - mean
-
-        if self.args.grpo_std_normalization:
-            if self.args.globalize_reward_std:
-                std = rewards_flat.std()
-            else:
-                std = rewards.std(dim=-1, keepdim=True)
-            # matches flow_grpo's `+ 1e-4` in both stat_tracking branches
-            rewards = rewards / (std + 1e-4)
-
-        return raw_rewards, rewards.flatten().tolist()
+        return normalize_rewards_by_stream_view(self.args, samples)
 
     def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
         """
@@ -419,38 +401,7 @@ class RolloutManager:
             return self.conversion.fn(self.args, samples)
 
         raw_rewards, rewards = self._post_process_rewards(samples)
-
-        assert len(raw_rewards) == len(samples)
-        assert len(rewards) == len(samples)
-
-        raw_t = torch.tensor(raw_rewards, dtype=torch.float)
-        norm_t = torch.tensor(rewards, dtype=torch.float)
-
-        reward_stats = {
-            **_compute_shape_metrics(samples, raw_rewards),
-            **_reward_stats_dict(raw_t, "rollout/reward/raw_"),
-            **_reward_stats_dict(norm_t, "rollout/reward/norm_"),
-        }
-        # Per-prompt (group) stats — meaningful for GRPO-style algorithms.
-        if self.args.advantage_estimator == "grpo" and self.args.n_samples_per_prompt > 1:
-            groups_raw = raw_t.view(-1, self.args.n_samples_per_prompt)
-            reward_stats["rollout/reward/group_mean_avg"] = float(groups_raw.mean(dim=-1).mean())
-            if groups_raw.shape[-1] > 1:
-                reward_stats["rollout/reward/group_std_avg"] = float(groups_raw.std(dim=-1, unbiased=False).mean())
-        # a dict reward (--reward-key) carries components; a per-sample custom RM may give each sample different ones
-        if self.args.reward_key:
-            for key in sorted({key for sample in samples for key in sample.reward}):
-                values = [sample.reward[key] for sample in samples if key in sample.reward]
-                reward_stats[f"rollout/reward/{key}_mean"] = float(np.mean(values))
-
-        print(
-            f"[reward stats] raw mean={raw_t.mean():.4f} std={raw_t.std():.4f} min={raw_t.min():.4f} max={raw_t.max():.4f} | "
-            f"normalized mean={norm_t.mean():.4f} std={norm_t.std():.4f} min={norm_t.min():.4f} max={norm_t.max():.4f}",
-            flush=True,
-        )
-
-        reward_stats["rollout/step"] = compute_rollout_step(self.args, self.rollout_id)
-        tracking_utils.log(self.args, reward_stats, step_key="rollout/step")
+        _log_rollout_reward_stats(self.args, self.rollout_id, samples, raw_rewards, rewards)
 
         if tracking_utils.logs_rollout_media(self.args, self.rollout_id):
             # with the output store on, only the samples the rollout kept for media hold a tensor
@@ -512,7 +463,9 @@ class RolloutManager:
                     t = s.generated_output
                     if t is None or t.ndim != 4:
                         continue
-                    reward = s.reward if not reward_key else (s.reward or {}).get(reward_key)
+                    reward = (
+                        s.reward.get(reward_key, s.reward) if (reward_key and isinstance(s.reward, dict)) else s.reward
+                    )
                     caption = f"{str(s.prompt)[:160]} | reward={reward}"
                     stem = os.path.join(media_dir, f"{media_key.replace('/', '_')}_{sample_index}")
                     path = write_sample_media(s, stem, fps=fps)
@@ -805,11 +758,16 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
         rewards = data[key]["rewards"]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
-            if args.eval_reward_key:
-                for name in sorted({name for sample in samples for name in sample.reward}):
-                    values = [sample.reward[name] for sample in samples if name in sample.reward]
-                    log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
+            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
+            for name in sorted(
+                {name for sample in samples if isinstance(sample.reward, dict) for name in sample.reward}
+            ):
+                values = [
+                    float(sample.reward[name])
+                    for sample in samples
+                    if isinstance(sample.reward, dict) and name in sample.reward
+                ]
+                log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
     logger.info(f"eval {rollout_id}: {log_dict}")
 
     step = compute_rollout_step(args, rollout_id)
@@ -837,19 +795,73 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     tracking_utils.log(args, log_dict, step_key="rollout/step")
 
 
-def compute_metrics_from_samples(args, samples):
+def _log_rollout_reward_stats(
+    args,
+    rollout_id: int,
+    samples: list[Sample],
+    raw_rewards: dict[str, list[float]],
+    rewards: dict[str, list[float]],
+) -> None:
+    """Compute, print, and log per-StreamView and per-component rollout reward statistics."""
+    reward_stats: dict[str, Any] = {}
+    is_multi_stream_view = len(raw_rewards) > 1
+    for stream_view_name, stream_view_raw_rewards in raw_rewards.items():
+        stream_view_rewards = rewards[stream_view_name]
+        assert len(stream_view_raw_rewards) == len(samples) and len(stream_view_rewards) == len(samples)
+        prefix = f"rollout/reward/{stream_view_name}/" if is_multi_stream_view else "rollout/reward/"
+        stream_view_prefix = f"{stream_view_name}/" if is_multi_stream_view else ""
+        tag = f"reward stats:{stream_view_name}" if is_multi_stream_view else "reward stats"
+        raw_t = torch.tensor(stream_view_raw_rewards, dtype=torch.float)
+        norm_t = torch.tensor(stream_view_rewards, dtype=torch.float)
+        reward_stats.update(
+            _compute_shape_metrics(samples, stream_view_raw_rewards, stream_view_prefix=stream_view_prefix)
+        )
+        reward_stats.update(_reward_stats_dict(raw_t, f"{prefix}raw_"))
+        reward_stats.update(_reward_stats_dict(norm_t, f"{prefix}norm_"))
+        if args.advantage_estimator == "grpo" and args.n_samples_per_prompt > 1:
+            groups_raw = raw_t.view(-1, args.n_samples_per_prompt)
+            reward_stats[f"{prefix}group_mean_avg"] = float(groups_raw.mean(dim=-1).mean())
+            if groups_raw.shape[-1] > 1:
+                reward_stats[f"{prefix}group_std_avg"] = float(groups_raw.std(dim=-1, unbiased=False).mean())
+        print(
+            f"[{tag}] raw mean={raw_t.mean():.4f} std={raw_t.std():.4f} "
+            f"min={raw_t.min():.4f} max={raw_t.max():.4f} | "
+            f"normalized mean={norm_t.mean():.4f} std={norm_t.std():.4f} "
+            f"min={norm_t.min():.4f} max={norm_t.max():.4f}",
+            flush=True,
+        )
+
+    for key in sorted({key for sample in samples if isinstance(sample.reward, dict) for key in sample.reward}):
+        values = [
+            float(sample.reward[key]) for sample in samples if isinstance(sample.reward, dict) and key in sample.reward
+        ]
+        reward_stats[f"rollout/reward/{key}_mean"] = float(np.mean(values))
+
+    reward_stats["rollout/step"] = compute_rollout_step(args, rollout_id)
+    tracking_utils.log(args, reward_stats, step_key="rollout/step")
+
+
+def compute_metrics_from_samples(args, samples, *, evaluation: bool = False):
     log_dict = {}
-    log_dict |= _compute_zero_std_metrics(args, samples)
+    log_dict |= _compute_zero_std_metrics(args, samples, evaluation=evaluation)
     return log_dict
 
 
-def _compute_shape_metrics(samples: list[Sample], raw_rewards: list[float]) -> dict[str, float]:
+def _compute_shape_metrics(
+    samples: list[Sample],
+    raw_rewards: list[float],
+    *,
+    stream_view_prefix: str = "",
+) -> dict[str, float]:
     """Per-resolution and per-frame-count mean reward and sample count for samples whose shape was drawn."""
     scored = list(zip(samples, raw_rewards, strict=True))
     log_dict: dict[str, float] = {}
     for prefix, label in (
-        ("rollout/resolution", lambda s: None if s.height is None or s.width is None else f"{s.height}x{s.width}"),
-        ("rollout/num_frames", lambda s: s.num_frames),
+        (
+            f"rollout/resolution/{stream_view_prefix}".rstrip("/"),
+            lambda s: None if s.height is None or s.width is None else f"{s.height}x{s.width}",
+        ),
+        (f"rollout/num_frames/{stream_view_prefix}".rstrip("/"), lambda s: s.num_frames),
     ):
         labeled = [(s, r) for s, r in scored if label(s) is not None]
         for value, pairs in group_by(labeled, lambda pair, label=label: label(pair[0])).items():
@@ -891,14 +903,28 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
     return log_dict
 
 
-def _compute_zero_std_metrics(args, all_samples: list[Sample]):
-    def _is_zero_std(samples: list[Sample]):
-        rewards = [sample.get_reward_value(args) for sample in samples]
-        return len(rewards) == 0 or all(rewards[0] == r for r in rewards)
+def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
+    all_sample_groups = group_by(all_samples, lambda sample: sample.group_index)
+    configured_stream_views = tuple(args.reward_weights_by_stream_view) or (args.primary_stream,)
+    target_stream_views = (
+        configured_stream_views
+        if (not evaluation and len(configured_stream_views) > 1)
+        else (configured_stream_views[0],)
+    )
+    is_multi_stream_view = len(target_stream_views) > 1
 
-    all_sample_groups = group_by(all_samples, lambda s: s.group_index)
-    interesting_sample_groups = [g for g in all_sample_groups.values() if _is_zero_std(g)]
-
-    interesting_rewards = [str(round(g[0].get_reward_value(args), 1)) for g in interesting_sample_groups]
-
-    return {f"zero_std/count_{reward}": len(items) for reward, items in group_by(interesting_rewards).items()}
+    metrics: dict[str, int] = {}
+    for stream_view_name in target_stream_views:
+        prefix = f"zero_std/{stream_view_name}/count_" if is_multi_stream_view else "zero_std/count_"
+        zero_std_values: list[str] = []
+        for sample_group in all_sample_groups.values():
+            if not sample_group or any(sample.reward is None for sample in sample_group):
+                continue
+            rewards = [
+                sample.get_reward_value(args, stream_view_name, evaluation=evaluation) for sample in sample_group
+            ]
+            if all(rewards[0] == reward_value for reward_value in rewards):
+                zero_std_values.append(str(round(rewards[0], 1)))
+        for reward_str, items in group_by(zero_std_values).items():
+            metrics[f"{prefix}{reward_str}"] = len(items)
+    return metrics

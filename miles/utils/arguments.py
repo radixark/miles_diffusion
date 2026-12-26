@@ -22,6 +22,7 @@ import yaml
 
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
+from miles.rollout.rm_hub.router import resolve_reward_weights_by_stream_view
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -1723,9 +1724,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / geneval / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
-                "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
-                "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
+                help=(
+                    "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
+                    "clap / dover / audiobox / custom_api / openai_api / none), or a real-weighted linear combination "
+                    "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
+                    "'1.0*pickscore-0.2*ocr' for penalty terms, or 'audiobox:ce' for dict subkeys). 'none' returns "
+                    "constant 0 and skips decoding training rollouts when no active scorer reads media. Per-sample "
+                    "metadata.rm_type overrides plain scalar --rm-type only."
+                ),
             )
             for rm_type in ("custom_api", "openai_api"):
                 parser.add_argument(
@@ -2078,8 +2084,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
-                    "Signature: `def post_process(args, samples) -> tuple[list[float], list[float]]` "
-                    "returning (raw_rewards, normalised_rewards)."
+                    "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
+                    "returning `(raw_rewards_by_stream_view, rewards_by_stream_view)`."
                 ),
             )
             return parser
@@ -3428,3 +3434,6 @@ def miles_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    default_stream_view = "joint" if len(args.fsdp_supervised_streams or ()) > 1 else args.primary_stream
+    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, (default_stream_view,))

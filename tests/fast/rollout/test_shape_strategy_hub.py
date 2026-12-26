@@ -208,6 +208,12 @@ async def test_the_draw_is_seeded_apart_from_the_request(monkeypatch):
         n_samples_per_prompt=2,
         rollout_seed=7,
         rollout_microgroup_size=2,
+        custom_rm_path=None,
+        loss_type="policy_loss",
+        primary_stream="visual",
+        rm_type=None,
+        reward_key=None,
+        reward_weights_by_stream_view={},
     )
     await rollout_module.generate_and_rm_group(args, [Sample(index=i, group_index=3) for i in (0, 1)], {})
 

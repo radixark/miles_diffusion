@@ -317,7 +317,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api` / `none`), or a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms, `audiobox:ce` for dict subkeys). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type` when `--rm-type` is a plain scalar. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |

@@ -293,8 +293,8 @@ Replace GRPO advantage normalization in
 `RolloutManager._post_process_rewards`.
 
 ```python
-def post_process(args, samples) -> tuple[list[float], list[float]]:
-    # Returns (raw_rewards, normalized_rewards)
+def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+    # Returns (raw_rewards_by_stream_view, rewards_by_stream_view)
     ...
 ```
 

@@ -582,6 +582,13 @@ async def test_a_training_group_draws_its_shape_and_eval_does_not(monkeypatch):
         n_samples_per_prompt=2,
         rollout_seed=7,
         rollout_microgroup_size=1,
+        custom_rm_path=None,
+        loss_type="policy_loss",
+        primary_stream="visual",
+        rm_type=None,
+        reward_key=None,
+        eval_reward_key=None,
+        reward_weights_by_stream_view={},
     )
     run_shape = {"height": 768, "width": 1344, "num_frames": 120}
 

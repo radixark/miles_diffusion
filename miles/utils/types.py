@@ -8,6 +8,8 @@ import torch
 from safetensors.torch import load
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from miles.utils.output_store import StoredTensor
 
 
@@ -150,8 +152,7 @@ class Sample:
     reward_max_queue_depth: dict[str, float] | None = None
     peak_memory_mb: float | None = None
 
-    # Scalar from single RM (e.g. pickscore) or dict when combining multiple RMs
-    # (--reward-key selects the scalar used for GRPO / logging).
+    # Scalar from single RM, or flat dict holding raw RM components plus per-StreamView weighted combinations.
     reward: float | dict[str, Any] | None = None
 
     class Status(Enum):
@@ -190,8 +191,23 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args) -> float:
-        return self.reward if not args.reward_key else self.reward[args.reward_key]
+    def get_reward_value(
+        self, args: Namespace, stream_view_name: str | None = None, *, evaluation: bool = False
+    ) -> float:
+        if not isinstance(self.reward, dict):
+            return float(self.reward)
+        if stream_view_name is not None and stream_view_name in self.reward:
+            return float(self.reward[stream_view_name])
+        reward_key = args.eval_reward_key if evaluation and args.eval_reward_key is not None else args.reward_key
+        if reward_key and reward_key in self.reward:
+            return float(self.reward[reward_key])
+        for fallback in (args.primary_stream, "joint", *args.reward_weights_by_stream_view):
+            if fallback and fallback in self.reward:
+                return float(self.reward[fallback])
+        raise KeyError(
+            f"Reward dict keys {sorted(self.reward)} contain no entry for "
+            f"stream_view_name={stream_view_name!r} or reward_key={reward_key!r}"
+        )
 
     @property
     def generated_media(self) -> GeneratedMedia:
