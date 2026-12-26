@@ -42,7 +42,6 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
-from miles.rollout.rm_hub.spec import RewardSpec
 from miles.streams import build_stream_group
 from miles.utils.hash_utils import stable_hash
 from miles.utils.types import CondKwargs, DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
@@ -142,35 +141,45 @@ def test_stream_group_and_view_projections():
 
 def test_dynamic_filter_policies_across_views():
     """Catches wrong prompt-group keep/drop decisions across stream_filter_policy='any'|'all'|'primary'."""
-    specs = {"visual": RewardSpec(), "audio": RewardSpec()}
+    weights_by_view = {"visual": {}, "audio": {}}
     # visual varies (1 vs 3), audio is tied (0.5 vs 0.5)
     samples = [
-        Sample(prompt="p", stream_view_rewards={"visual": 1.0, "audio": 0.5}),
-        Sample(prompt="p", stream_view_rewards={"visual": 3.0, "audio": 0.5}),
+        Sample(prompt="p", reward={"visual": 1.0, "audio": 0.5}),
+        Sample(prompt="p", reward={"visual": 3.0, "audio": 0.5}),
     ]
     assert (
         check_reward_nonzero_std(
-            Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="any"), samples
+            Namespace(
+                primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="any"
+            ),
+            samples,
         ).keep
         is True
     )
     all_out = check_reward_nonzero_std(
-        Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="all"), samples
+        Namespace(primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="all"),
+        samples,
     )
     assert all_out.keep is False and all_out.reason == "zero_std_audio:0.5"
     assert (
         check_reward_nonzero_std(
-            Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), samples
+            Namespace(
+                primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="primary"
+            ),
+            samples,
         ).keep
         is True
     )
 
     flipped = [
-        Sample(prompt="p", stream_view_rewards={"visual": 2.0, "audio": 0.1}),
-        Sample(prompt="p", stream_view_rewards={"visual": 2.0, "audio": 0.9}),
+        Sample(prompt="p", reward={"visual": 2.0, "audio": 0.1}),
+        Sample(prompt="p", reward={"visual": 2.0, "audio": 0.9}),
     ]
     prim_out = check_reward_nonzero_std(
-        Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), flipped
+        Namespace(
+            primary_stream="visual", reward_weights_by_stream_view=weights_by_view, stream_filter_policy="primary"
+        ),
+        flipped,
     )
     assert prim_out.keep is False and prim_out.reason == "zero_std_visual:2.0"
 

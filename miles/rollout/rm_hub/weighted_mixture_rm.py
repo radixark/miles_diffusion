@@ -21,11 +21,10 @@ API rewards use their YAML settings and do not consume local GPU reward slots.
 import asyncio
 from collections.abc import Sequence
 
-from miles.rollout.rm_hub import BUILTIN_RM_SPECS, load_builtin_rm
-from miles.rollout.rm_hub.spec import parse_per_stream_view_reward_key
+from miles.rollout.rm_hub import BUILTIN_RMS, load_builtin_rm
 from miles.utils.types import Sample
 
-_REWARDS = {name: load_builtin_rm(name) for name in BUILTIN_RM_SPECS}
+_REWARDS = {name: load_builtin_rm(name) for name in BUILTIN_RMS}
 
 
 def parse_weights(custom_rm_args: str) -> list[tuple[str, float]]:
@@ -43,9 +42,7 @@ def parse_weights(custom_rm_args: str) -> list[tuple[str, float]]:
 
 async def weighted_mixture_rm(args, samples: Sequence[Sample], **kwargs) -> list[dict[str, float]]:
     weights = parse_weights(args.custom_rm_args)
-    valid_keys = {name for name, _ in weights} | {"weighted"}
-    parsed_keys = parse_per_stream_view_reward_key(args.reward_key)
-    if not parsed_keys or any(key not in valid_keys for key in parsed_keys.values()):
+    if args.reward_key not in {name for name, _ in weights} | {"weighted"}:
         raise ValueError(
             f"weighted_mixture_rm returns a dict per sample; pass --reward-key weighted (or one of "
             f"{[name for name, _ in weights]}), got {args.reward_key!r}"
