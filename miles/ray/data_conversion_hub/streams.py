@@ -10,47 +10,40 @@ def own_row(row):
     return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
 
 
-def _transpose_by_view(
+def _transpose_by_stream_view(
     values: list[float] | dict[str, list[float]],
     num_samples: int,
-    default_view: str,
+    default_stream_view: str,
     label: str,
 ) -> list[dict[str, float]]:
-    mapping = {default_view: values} if not isinstance(values, dict) else values
-    for view_name, view_values in mapping.items():
-        if len(view_values) != num_samples:
+    mapping = {default_stream_view: values} if not isinstance(values, dict) else values
+    for stream_view_name, stream_view_values in mapping.items():
+        if len(stream_view_values) != num_samples:
             raise ValueError(
-                f"{label} length mismatch for view {view_name!r}: samples={num_samples}, got {len(view_values)}"
+                f"{label} length mismatch for stream view {stream_view_name!r}: "
+                f"samples={num_samples}, got {len(stream_view_values)}"
             )
     return [
-        {view_name: float(view_values[index]) for view_name, view_values in mapping.items()}
+        {
+            stream_view_name: float(stream_view_values[index])
+            for stream_view_name, stream_view_values in mapping.items()
+        }
         for index in range(num_samples)
     ]
 
 
-def transpose_view_advantages_and_rewards(
+def transpose_stream_view_rewards(
     num_samples: int,
-    default_view: str,
-    advantages: list[float] | dict[str, list[float]],
+    default_stream_view: str,
     rewards: list[float] | dict[str, list[float]],
+    raw_rewards: list[float] | dict[str, list[float]],
     *,
     label: str = "convert",
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
-    """Validate and transpose per-view `advantages` and pre-group `rewards` into per-sample `{view_name: float}` dicts.
-
-    Args:
-        num_samples: Expected number of rollout samples.
-        default_view: View key assigned when legacy unit-test callers pass a flat `list[float]`.
-        advantages: Post-group advantages as `{view_name: list[float]}` (or legacy `list[float]`).
-        rewards: Pre-group rewards matching the shape and view keys of `advantages`.
-        label: Converter name included in length-mismatch error messages.
-
-    Returns:
-        Tuple `(per_sample_view_advantages, per_sample_view_rewards)` with `dict[str, float]` per sample.
-    """
+    """Transpose per-StreamView `(rewards, raw_rewards)` lists into per-sample `{stream_view_name: float}` dicts."""
     return (
-        _transpose_by_view(advantages, num_samples, default_view, label),
-        _transpose_by_view(rewards, num_samples, default_view, label),
+        _transpose_by_stream_view(rewards, num_samples, default_stream_view, label),
+        _transpose_by_stream_view(raw_rewards, num_samples, default_stream_view, label),
     )
 
 

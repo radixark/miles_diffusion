@@ -2083,9 +2083,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Replace `RolloutManager._post_process_rewards` (reward-to-advantage post-processing). "
+                    "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
                     "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
-                    "returning `(rewards_by_view, advantages_by_view)`."
+                    "returning `(raw_rewards_by_stream_view, rewards_by_stream_view)`."
                 ),
             )
             return parser
@@ -3433,5 +3433,5 @@ def miles_validate_args(args):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
-    default_view = "joint" if len(args.fsdp_supervised_streams or ()) > 1 else args.primary_stream
-    args.reward_specs = resolve_reward_specs(args, (default_view,))
+    default_stream_view = "joint" if len(args.fsdp_supervised_streams or ()) > 1 else args.primary_stream
+    args.reward_specs = resolve_reward_specs(args, (default_stream_view,))
