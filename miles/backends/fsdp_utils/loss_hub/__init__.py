@@ -24,7 +24,15 @@ from miles.backends.fsdp_utils.loss_hub.sft import prepare_sft_batch, sft_loss_f
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.utils.misc import load_function
 
-__all__ = ["LOSS_HOOKS", "DiffusionLossContext", "LossHooks", "PreparedBatch", "PreparedBatches", "get_loss_hooks"]
+__all__ = [
+    "LOSS_HOOKS",
+    "DiffusionLossContext",
+    "LossHooks",
+    "PreparedBatch",
+    "PreparedBatches",
+    "get_loss_hooks",
+    "loss_supports_stream_views",
+]
 
 
 @dataclass(frozen=True)
@@ -49,11 +57,30 @@ class LossHooks:
     train_input: Callable[[DiffusionLossContext, list], list] | None = None
     train_output: Callable[[DiffusionLossContext, list, list], Any] | None = None
     recompute_old: bool = False
+    supports_stream_views: bool = False
+    view_metric_keys: tuple[str, ...] = ()
+
+
+NFT_VIEW_METRIC_KEYS = (
+    "nft_loss",
+    "nft_loss_per_pair",
+    "nft_r_mean",
+    "nft_pos_loss",
+    "nft_neg_loss",
+    "nft_adv_mean",
+    "nft_t_mean",
+    "adv_abs_mean",
+)
 
 
 LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("policy_loss", "actor"): LossHooks(prepare_flow_grpo_batch, flow_grpo_loss_formula),
-    ("nft", "actor"): LossHooks(prepare_nft_batch, nft_loss_formula),
+    ("nft", "actor"): LossHooks(
+        prepare_nft_batch,
+        nft_loss_formula,
+        supports_stream_views=True,
+        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+    ),
     ("sft_loss", "actor"): LossHooks(prepare_sft_batch, sft_loss_formula),
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),
@@ -61,6 +88,14 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
         prepare_flow_grpo_batch, art_loss_formula, train_input=attach_reward_guidance, recompute_old=True
     ),
 }
+
+
+def loss_supports_stream_views(loss_type: str) -> bool:
+    """Return True when `loss_type` supports `StreamGroup` / `StreamView` projections."""
+    if loss_type == "custom_loss":
+        return True
+    hooks = LOSS_HOOKS.get((loss_type, "actor"))
+    return hooks is not None and hooks.supports_stream_views
 
 
 def get_loss_hooks(args: Namespace, role: str) -> LossHooks:
@@ -73,9 +108,12 @@ def get_loss_hooks(args: Namespace, role: str) -> LossHooks:
     flow_grpo_hooks = LOSS_HOOKS[("policy_loss", "actor")]
     prepare = load_function(args.custom_prepare_train_batch_path)
     formula = load_function(args.custom_loss_function_path)
+    custom_view_keys = tuple(vars(formula).get("view_metric_keys", ())) if formula is not None else ()
     return LossHooks(
         prepare=flow_grpo_hooks.prepare if prepare is None else prepare,
         formula=flow_grpo_hooks.formula if formula is None else formula,
         train_input=load_function(args.custom_train_input_postprocess_path),
         train_output=load_function(args.custom_train_output_function_path),
+        supports_stream_views=True,
+        view_metric_keys=custom_view_keys,
     )

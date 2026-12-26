@@ -91,6 +91,8 @@ class TrainPipelineConfig(abc.ABC):
     primary_stream: str = "visual"
     # The streams the trained forward reads besides the primary one; the engine rolls them out next to it.
     forward_extra_streams: tuple[str, ...] = ()
+    # Opt-in: RL losses (beyond policy_loss/dmd2) validated for multi-stream supervision on this family.
+    multistream_rl_losses: frozenset[str] = frozenset()
     lora_target_modules: list[str] = ["to_q", "to_k", "to_v", "to_out.0"]
     optimizer_state_allowed_missing: list[str] = []
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).

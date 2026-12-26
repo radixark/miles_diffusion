@@ -10,7 +10,7 @@
     an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
                                      streams it trains, and can train the video alone with the audio written as ode
     audio-video streams on ltx    --> the error names the config the checkpoint name resolved
-    ltx_av under nft / dmd2 / sft --> rejected by its validate_args; Flow-GRPO and a custom loss are taken
+    ltx_av under dmd2 / sft / art --> rejected by its validate_args; Flow-GRPO, NFT and a custom loss are taken
     ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
@@ -420,14 +420,13 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
-    # NFT feeds the forward the video alone: the video-only model against an engine whose cross-attention is on.
-    # Audio-video DMD2, SFT and DiffusionART are not validated. The other family takes every loss.
+    # Audio-video DMD2, SFT and DiffusionART are not validated yet; Flow-GRPO, NFT and custom losses are accepted.
     @pytest.mark.parametrize(
         ("loss_type", "accepted"),
         [
             ("policy_loss", True),
             ("custom_loss", True),
-            ("nft", False),
+            ("nft", True),
             ("dmd2", False),
             ("sft_loss", False),
             ("art", False),
@@ -450,5 +449,16 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match="needs --rollout-patch-group ltx.*ltx_av"):
             _parse(monkeypatch)
         nft = "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema"
+        parsed_nft = _parse(
+            monkeypatch,
+            f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --stream-mode separate "
+            f"--rm-type visual=pickscore,audio=clap {nft}",
+        )
+        assert parsed_nft.stream_group.view_names == ("visual", "audio")
+        dmd2 = (
+            "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 "
+            "--dmd2-critic-steps-per-rollout 2 --fsdp-flow-shift visual=3.0,audio=1.5 --diffusion-sde-type ode "
+            "--rm-type none --diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step"
+        )
         with pytest.raises(ValueError, match="LTX audio-video trains under"):
-            _parse(monkeypatch, f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual {nft}")
+            _parse(monkeypatch, f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio {dmd2}")

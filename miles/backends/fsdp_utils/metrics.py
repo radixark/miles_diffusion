@@ -1,10 +1,16 @@
 """What the FSDP train loop logs, and how each metric reduces across ranks."""
 
+from __future__ import annotations
+
 from collections.abc import Collection
+from typing import TYPE_CHECKING
 
 import torch
 
 from miles.utils.metric_buffer import MetricBuffer, MetricReduce
+
+if TYPE_CHECKING:
+    from miles.streams.group import StreamGroup
 
 # Declaring metrics here also fixes the cross-rank layout the reduction packs into.
 SCHEMA = {
@@ -123,13 +129,16 @@ def new_metric_buffer(
     sigma_buckets: int = 0,
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
+    stream_group: StreamGroup | None = None,
+    view_metric_keys: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
     num_frames: Collection[int] = (),
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
     A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
-    rollout ``streams`` also logs each one's own STREAM_SCHEMA keys.
+    rollout ``streams`` logs each stream's STREAM_SCHEMA keys, and a multi-view ``stream_group`` logs each view's
+    ``view_metric_keys`` under ``<key>_<view>``.
     """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
@@ -148,6 +157,11 @@ def new_metric_buffer(
         for stream_name in streams:
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
+    if stream_group is not None and len(stream_group.views) > 1:
+        for view in stream_group.views:
+            schema[f"loss_{view.name}"] = MetricReduce.MEAN
+            for key in view_metric_keys:
+                schema[f"{key}_{view.name}"] = MetricReduce.MEAN
     for resolution in resolutions:
         for prefix in SHAPE_DRIFT_KEYS:
             schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN

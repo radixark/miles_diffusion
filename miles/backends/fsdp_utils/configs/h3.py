@@ -112,6 +112,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     supports_cfg_training = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
+    multistream_rl_losses = frozenset({"nft"})
     # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta
     # regularizes it, so its LoRA may hold no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
@@ -357,8 +358,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
             reference video   ~update_mask         max(visual, reference visual)    pos_cond has references (Ref2VA)
             reference audio   ~audio_update_mask   max(audio, reference audio)      pos_cond has references (Ref2VA)
 
-        SFT, Flow-GRPO and DMD2 feed both streams. NFT feeds the visual stream alone, so its audio rows stay zero
-        at the video time.
+        SFT, Flow-GRPO, DMD2 and NFT feed both streams; when ``latents_input`` carries visual alone, the audio rows
+        stay zero at the video time.
         """
         del neg_cond, joint_cond, use_cfg, cfg_batching, guidance_scale, true_cfg_scale
         cond = pos_cond

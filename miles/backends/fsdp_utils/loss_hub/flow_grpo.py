@@ -16,7 +16,11 @@ from miles.backends.fsdp_utils.metrics import (
     shape_metric_keys,
 )
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
+from miles.utils.train_data_utils import (
+    stack_train_pair_field,
+    stack_train_pair_rollout_debug,
+    stack_train_pair_view_advantages,
+)
 
 if TYPE_CHECKING:
     from miles.backends.fsdp_utils.sde_step_backend import SdeStepOutput
@@ -74,6 +78,14 @@ def flow_grpo_batch(
         dtype=torch.float32,
     )
     advantage = torch.clamp(advantage, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+    view_advantages = (
+        {
+            name: torch.clamp(vals, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+            for name, vals in stack_train_pair_view_advantages(batch, device).items()
+        }
+        if "view_advantages" in batch[0]
+        else {}
+    )
 
     guidance_scale = args.diffusion_guidance_scale
     true_cfg_scale = args.diffusion_true_cfg_scale
@@ -133,6 +145,7 @@ def flow_grpo_batch(
         neg_cond=neg_cond,
         joint_cond=joint_cond,
         advantage=advantage,
+        view_advantages=view_advantages,
         extras={
             "next_latents": next_latents,
             "sigmas": sigmas,

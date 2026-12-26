@@ -498,9 +498,55 @@ def test_nft_rejects_a_kl_beta_named_for_a_stream_it_does_not_regularize(parse, 
         + ECHO_MODEL
         + " --fsdp-supervised-streams main --use-lora --diffusion-kl-beta "
     )
-    with pytest.raises(ValueError, match=r"NFT loss regularizes the primary stream alone: got .*\{'echo': 0.5\}"):
+    with pytest.raises(
+        ValueError,
+        match=r"regularizes the supervised stream\(s\) \['main'\] alone: got .*\{'echo': 0.5\}",
+    ):
         parse(argv + "main=0,echo=0.5")
     assert parse(argv + "main=0.5,echo=0").diffusion_kl_beta == {"main": 0.5, "echo": 0.0}
+
+
+def test_stream_mode_and_filter_policy_validation(parse):
+    """Catches silent acceptance of --stream-mode on non-stream-view losses or --stream-filter-policy on 1 view."""
+    with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
+        parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
+        parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="--stream-filter-policy 'all' requires multiple stream views"):
+        parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-filter-policy all")
+
+
+def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
+    """H3 t2va opts into multistream NFT while H3 ref2va keeps its Flow-GRPO / DMD2 restriction."""
+    def run_real(argv: str) -> Namespace:
+        monkeypatch.setattr(sys, "argv", shlex.split(argv))
+        args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+        set_default_diffusion_args(args)
+        miles_validate_args(args)
+        return args
+
+    h3_base = (
+        "test --hf-checkpoint MiniMaxAI/MiniMax-H3 --diffusion-model-family h3 "
+        "--update-weight-target-module transformer --prompt-data prompts.jsonl "
+        "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --num-rollout 1 "
+        "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 --micro-batch-size 1 "
+        "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        "--diffusion-height 768 --diffusion-width 1344 --diffusion-output-num-frames 96 --diffusion-guidance-scale 1.0 "
+        "--loss-type nft --diffusion-sde-type ode --diffusion-noise-level 0.0 --use-ema --rollout-weights ema"
+    )
+    args = run_real(
+        h3_base
+        + " --diffusion-task t2va --hf-checkpoint-component transformer=transformer"
+        + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
+    )
+    assert args.stream_group.view_names == ("visual", "audio")
+
+    with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
+        run_real(
+            h3_base
+            + " --diffusion-task ref2va --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
+            + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
+        )
 
 
 def test_a_stream_named_twice_in_a_per_stream_flag_is_rejected(parse, capsys):

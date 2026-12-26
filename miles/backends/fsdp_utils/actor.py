@@ -462,6 +462,8 @@ class FSDPTrainRayActor(TrainRayActor):
                     sigma_buckets=self.args.log_loss_sigma_bucket,
                     num_rollout_steps=self.args.diffusion_num_steps,
                     streams=(self.args.primary_stream, *self.args.forward_extra_streams),
+                    stream_group=self.args.stream_group,
+                    view_metric_keys=self.loss_hooks.view_metric_keys,
                     resolutions=self.args.diffusion_resolution_bucket_list,
                     num_frames=self.args.diffusion_num_frames_bucket_list,
                 )
