@@ -233,6 +233,8 @@ def _parse_dit_trajectory(
         timesteps=deserialize_func(data.get("timesteps")),
         sigmas=deserialize_func(data.get("sigmas")),
         latent_step_indices=deserialize_func(data.get("latent_step_indices")),
+        uncut_timesteps=deserialize_func(data.get("uncut_timesteps")),
+        uncut_sigmas=deserialize_func(data.get("uncut_sigmas")),
     )
 
 

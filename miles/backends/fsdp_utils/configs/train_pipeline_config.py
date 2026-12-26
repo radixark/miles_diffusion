@@ -102,6 +102,8 @@ class TrainPipelineConfig(abc.ABC):
     resolution_granularity: int | None = None
     # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
     supports_mixed_num_frames: bool = False
+    # Opt-in: SGLang's VAE for this family supports --skip-vae-decoder-load (load_decoder=False + checkpoint_key_filter).
+    supports_skip_vae_decoder_load: bool = False
     # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
     attention_output_cache_backends: tuple[str, ...] = ()
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
@@ -119,6 +121,11 @@ class TrainPipelineConfig(abc.ABC):
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def validate_args(cls, args) -> None:
         """Family-specific arg validation/defaults; runs once at arg validation."""
+
+    @classmethod
+    def rollout_encode_uses_vae(cls, args) -> bool:
+        """Whether SGLang's encode-only stage needs a VAE loaded (reference-media / image-conditioned tasks)."""
+        return args.diffusion_task not in ("t2i", "t2v", "t2va")
 
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def apply_rollout_sampling_params(

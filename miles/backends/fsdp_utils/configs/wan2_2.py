@@ -15,6 +15,7 @@ from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_
 class Wan2_2TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2v",)
     hf_ckpt_name_patterns = ("wan2.2", "wan-2.2")
+    supports_skip_vae_decoder_load = True
     cfg_batching = False
     # diffusers derives temb.dtype from cond; keep it fp32 to match rollout's head table.
     input_dtype_policy = {"latents": None, "cond": "fp32", "timestep": None}

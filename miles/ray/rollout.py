@@ -121,6 +121,7 @@ class RolloutManager:
         self.nodes_per_engine = max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
         self.rollout_id = -1
+        self._engines_offloaded = False
         self._media_threads: list[threading.Thread] = []
         self._metric_checker = MetricChecker.maybe_create(args)
         self._health_monitor = None
@@ -277,21 +278,42 @@ class RolloutManager:
         self.data_source.load(rollout_id)
 
     def offload(self):
+        if self._engines_offloaded:
+            return []
         self.health_monitoring_pause()
         with timer("rollout_offload"):
-            return ray.get(
+            result = ray.get(
                 [engine.release_memory_occupation.remote() for engine in self.rollout_engines if engine is not None]
             )
+        self._engines_offloaded = True
+        return result
 
     def onload(self, tags: list[str] | None = None):
+        if not self._engines_offloaded:
+            return []
         with timer("rollout_onload"):
-            return ray.get(
+            result = ray.get(
                 [
                     engine.resume_memory_occupation.remote(tags=tags)
                     for engine in self.rollout_engines
                     if engine is not None
                 ]
             )
+        self._engines_offloaded = False
+        return result
+
+    def set_trainer_rollout_actors(self, actors: list[Any], *, dp_size: int, sp_size: int) -> None:
+        from miles.rollout.trainer_diffusion_rollout import TrainerRolloutRuntime, set_trainer_rollout_runtime
+
+        set_trainer_rollout_runtime(
+            TrainerRolloutRuntime(
+                actors=actors,
+                dp_size=dp_size,
+                sp_size=sp_size,
+                offload_engines=self.offload,
+                onload_engines=self.onload_weights,
+            )
+        )
 
     def onload_weights(self):
         self.onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])

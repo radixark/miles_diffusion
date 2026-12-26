@@ -141,11 +141,16 @@ def save_component_lora_adapters(path):
 def load_actor_forward_method(reshard_model=reshard_model):
     path = Path(__file__).resolve().parents[4] / "miles/backends/fsdp_utils/actor.py"
     source = ast.parse(path.read_text())
+    helper = next(
+        node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "_compute_noise_pred"
+    )
     actor = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "FSDPTrainRayActor")
     method = next(
         node for node in actor.body if isinstance(node, ast.FunctionDef) and node.name == "_forward_train_pair_batch"
     )
     namespace = dict(
+        Any=object,
+        InputDtypes=InputDtypes,
         torch=torch,
         reshard_model=reshard_model,
         eval_mode_context=model_loader.eval_mode_context,
@@ -154,7 +159,7 @@ def load_actor_forward_method(reshard_model=reshard_model):
         DiffusionLossContext=object,
         MetricBuffer=object,
     )
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=[helper, method], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[method.name]
 
 

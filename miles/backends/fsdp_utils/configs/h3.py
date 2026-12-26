@@ -123,6 +123,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     resolution_granularity = H3_CANVAS_MULTIPLE
     # The packed layout carries each sample's video and audio length too.
     supports_mixed_num_frames = True
+    supports_skip_vae_decoder_load = True
     attention_output_cache_backends = tuple(FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD)
 
     lora_target_modules = [
@@ -136,6 +137,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        if getattr(args, "rollout_trainer_micro_batch_size", 1) != 1:
+            raise ValueError("H3 packed forward requires --rollout-trainer-micro-batch-size 1")
         if args.loss_type == "sft_loss" and args.micro_batch_size != 1:
             raise ValueError("H3 packed SFT requires --micro-batch-size 1")
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.

@@ -72,6 +72,10 @@ class DiTTrajectory:
     sigmas: torch.Tensor | None = None
     # [K] original step index of each latent; None means the full 0..T trajectory.
     latent_step_indices: torch.Tensor | None = None
+    # Full pre-stop schedule returned by 0-step engine rollouts (rollout_stop_step_index=-1)
+    # so the trainer denoiser runs on the pipeline's exact schedule without recomputing it.
+    uncut_timesteps: torch.Tensor | None = None
+    uncut_sigmas: torch.Tensor | None = None
 
 
 @dataclass
