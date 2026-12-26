@@ -75,10 +75,13 @@ def test_audiobox_pool_refuses_samples_without_audio():
 async def test_batched_async_rm_uses_audiobox_batch_fast_path(monkeypatch):
     audiobox_rm = AsyncMock(return_value=[_sample_reward(), _sample_reward()])
     monkeypatch.setattr(audiobox_module, "audiobox_rm", audiobox_rm)
-    args = Namespace(custom_rm_path=None, rm_type="audiobox")
+    args = Namespace(
+        custom_rm_path=None, rm_type="audiobox", reward_weights_by_stream_view={"visual": {"audiobox": 1.0}}
+    )
     samples = [Sample(index=3), Sample(index=1)]
 
-    assert await batched_async_rm(args, samples) == [_sample_reward(), _sample_reward()]
+    s = _sample_reward()
+    assert await batched_async_rm(args, samples) == [{"audiobox": s, "visual": s}, {"audiobox": s, "visual": s}]
     audiobox_rm.assert_awaited_once_with(args, samples)
 
 
@@ -87,10 +90,11 @@ async def test_batched_async_rm_preserves_order_for_mixed_reward_types(monkeypat
     from miles.rollout.rm_hub import hps as hps_module
 
     monkeypatch.setattr(hps_module, "hps_rm", AsyncMock(return_value=[10.0]))
-    args = Namespace(custom_rm_path=None, rm_type=None)
+    args = Namespace(custom_rm_path=None, rm_type=None, reward_weights_by_stream_view={"visual": {}})
     samples = [Sample(metadata={"rm_type": "audiobox"}), Sample(metadata={"rm_type": "hps"})]
 
-    assert await batched_async_rm(args, samples) == [_sample_reward(), 10.0]
+    s = _sample_reward()
+    assert await batched_async_rm(args, samples) == [{"audiobox": s, "visual": s}, {"hps": 10.0, "visual": 10.0}]
 
 
 def test_audiobox_pool_defaults_to_hf_repo_when_checkpoint_path_is_none(monkeypatch):

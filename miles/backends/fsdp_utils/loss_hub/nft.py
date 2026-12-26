@@ -7,7 +7,7 @@ import torch
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_scalars
+from miles.utils.train_data_utils import stack_train_pair_field
 
 
 def sample_noise(like: torch.Tensor, *, generator: torch.Generator | None = None) -> torch.Tensor:
@@ -38,7 +38,7 @@ def nft_batch(
     bsz = len(batch)
     x0 = torch.stack([pair["x0"] for pair in batch]).to(device=device, dtype=torch.float32)
     t = torch.tensor([float(pair["timestep"]) for pair in batch], device=device, dtype=torch.float32)
-    advantage = stack_train_pair_scalars(batch, "advantage", device)
+    advantage = stack_train_pair_field(batch, "advantage", device)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]

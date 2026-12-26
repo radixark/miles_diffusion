@@ -153,7 +153,7 @@ class Sample:
     reward_max_queue_depth: dict[str, float] | None = None
     peak_memory_mb: float | None = None
 
-    # Scalar from single RM, or flat dict holding raw RM components plus per-StreamView weighted combinations.
+    # Dict holding raw RM components plus per-StreamView weighted combinations (or scalar from a scalar custom RM).
     reward: float | dict[str, Any] | None = None
 
     class Status(Enum):
@@ -192,19 +192,19 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args: Namespace, stream_view_name: str) -> float:
-        if args.reward_key is not None:
-            if not isinstance(self.reward, Mapping):
-                raise TypeError(
-                    f"Expected dict sample.reward for reward key {args.reward_key!r}, got {type(self.reward).__name__}"
+    def get_reward_value(self, args: Namespace, stream_view_name: str | None = None) -> float:
+        if stream_view_name is None:
+            if len(args.reward_weights_by_stream_view) != 1 and args.reward_key is None:
+                raise ValueError(
+                    f"Multiple active stream views {list(args.reward_weights_by_stream_view)} require stream_view_name"
                 )
-            return float(self.reward[args.reward_key])
+            stream_view_name = next(iter(args.reward_weights_by_stream_view))
         if isinstance(self.reward, Mapping):
-            return float(self.reward[stream_view_name])
-        if len(args.reward_weights_by_stream_view) > 1:
+            return float(self.reward[args.reward_key or stream_view_name])
+        if args.reward_key is not None or len(args.reward_weights_by_stream_view) > 1:
             raise TypeError(
-                f"Expected dict sample.reward keyed by active stream views "
-                f"{list(args.reward_weights_by_stream_view)}, got {type(self.reward).__name__}"
+                f"Expected dict sample.reward for {args.reward_key or list(args.reward_weights_by_stream_view)!r}, "
+                f"got {type(self.reward).__name__}"
             )
         return float(self.reward)
 

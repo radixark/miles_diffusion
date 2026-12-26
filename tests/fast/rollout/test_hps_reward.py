@@ -103,10 +103,10 @@ async def test_pickscore_rm_selects_frames_before_shipping(monkeypatch):
 async def test_batched_async_rm_uses_hps_batch_fast_path(monkeypatch):
     hps_rm = AsyncMock(return_value=[3.0, 1.0])
     monkeypatch.setattr(hps_module, "hps_rm", hps_rm)
-    args = Namespace(custom_rm_path=None, rm_type="hps")
+    args = Namespace(custom_rm_path=None, rm_type="hps", reward_weights_by_stream_view={"visual": {"hps": 1.0}})
     samples = [Sample(index=3), Sample(index=1)]
 
-    assert await batched_async_rm(args, samples) == [3.0, 1.0]
+    assert await batched_async_rm(args, samples) == [{"hps": 3.0, "visual": 3.0}, {"hps": 1.0, "visual": 1.0}]
     hps_rm.assert_awaited_once_with(args, samples)
 
 
@@ -114,10 +114,13 @@ async def test_batched_async_rm_uses_hps_batch_fast_path(monkeypatch):
 async def test_batched_async_rm_preserves_order_for_mixed_reward_types(monkeypatch):
     monkeypatch.setattr(hps_module, "hps_rm", AsyncMock(return_value=[10.0]))
     monkeypatch.setattr(pickscore_module, "pickscore_rm", AsyncMock(return_value=[20.0]))
-    args = Namespace(custom_rm_path=None, rm_type=None)
+    args = Namespace(custom_rm_path=None, rm_type=None, reward_weights_by_stream_view={"visual": {}})
     samples = [
         Sample(metadata={"rm_type": "hps"}),
         Sample(metadata={"rm_type": "pickscore"}),
     ]
 
-    assert await batched_async_rm(args, samples) == [10.0, 20.0]
+    assert await batched_async_rm(args, samples) == [
+        {"hps": 10.0, "visual": 10.0},
+        {"pickscore": 20.0, "visual": 20.0},
+    ]

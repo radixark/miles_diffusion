@@ -1729,8 +1729,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "clap / dover / audiobox / custom_api / openai_api / none), or a real-weighted linear combination "
                     "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, or "
                     "'1.0*pickscore-0.2*ocr' for penalty terms). 'none' returns constant 0 and skips decoding "
-                    "training rollouts when no active scorer reads media. Per-sample metadata.rm_type overrides plain "
-                    "scalar --rm-type only; ignored when --custom-rm-path is set."
+                    "training rollouts when no active scorer reads media. Overridable per sample via metadata.rm_type; "
+                    "ignored when --custom-rm-path is set."
                 ),
             )
             for rm_type in ("custom_api", "openai_api"):
