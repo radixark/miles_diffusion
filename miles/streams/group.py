@@ -11,6 +11,7 @@ import torch
 from miles.streams.view import StreamView
 
 STREAM_MODES = ("separate", "flatten")
+STREAM_FILTER_POLICIES = ("any", "all", "primary")
 
 
 def _parse_positive_weight(value: str, raw: str | None) -> float:

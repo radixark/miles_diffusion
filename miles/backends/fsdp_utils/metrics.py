@@ -195,15 +195,17 @@ def emit_stream_mean(
     key: str,
     stream_name: str,
     *,
+    streams: Collection[str],
     total: torch.Tensor,
     count: int,
 ) -> None:
-    """Emit `<key>_<stream_name>` when multi-stream `STREAM_SCHEMA` keys were registered on `metrics`."""
+    """Emit `<key>_<stream_name>` when multiple rollout `streams` are active; validate `stream_name` unconditionally."""
     if key not in STREAM_SCHEMA:
         raise KeyError(f"Unknown stream metric {key!r}; expected one of {sorted(STREAM_SCHEMA)}")
-    suffixed = f"{key}_{stream_name}"
-    if metrics.has_metric(suffixed):
-        metrics.emit_mean(suffixed, total=total, count=count)
+    if stream_name not in streams:
+        raise KeyError(f"Unknown stream {stream_name!r}; expected one of {list(streams)}")
+    if len(streams) > 1:
+        metrics.emit_mean(f"{key}_{stream_name}", total=total, count=count)
 
 
 def emit_stream_view_means(
@@ -232,8 +234,10 @@ def record_rollout_train_abs_diff(
     rollout: torch.Tensor,
     component: str | None = None,
     stream: str | None = None,
+    *,
+    streams: Collection[str] | None = None,
 ) -> None:
-    """Record the train-vs-rollout deviation, also split by `component` and by `stream` when registered."""
+    """Record the train-vs-rollout deviation, also split by `component` and by `stream` when multi-stream."""
     bsz = train.shape[0]
     reference = rollout.reshape(bsz, -1).float()
     diff = (train.reshape(bsz, -1).float() - reference).abs()
@@ -241,6 +245,12 @@ def record_rollout_train_abs_diff(
     metrics.emit_max(f"{prefix}_max_abs_diff", worst)
     metrics.emit_mean(f"{prefix}_mean_abs_diff", total=total, count=count)
     metrics.emit_max(f"{prefix}_rel_max", worst / (reference.abs().max() + 1e-30))
-    for suffix in (component, stream):
-        if suffix is not None and metrics.has_metric(f"{prefix}_mean_abs_diff_{suffix}"):
-            metrics.emit_mean(f"{prefix}_mean_abs_diff_{suffix}", total=total, count=count)
+    if component is not None:
+        metrics.emit_mean(f"{prefix}_mean_abs_diff_{component}", total=total, count=count)
+    if stream is not None:
+        if streams is not None:
+            if stream not in streams:
+                raise KeyError(f"Unknown stream {stream!r}; expected one of {list(streams)}")
+            if len(streams) <= 1:
+                return
+        metrics.emit_mean(f"{prefix}_mean_abs_diff_{stream}", total=total, count=count)

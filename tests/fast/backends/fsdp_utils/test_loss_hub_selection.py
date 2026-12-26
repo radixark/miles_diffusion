@@ -23,7 +23,7 @@ from argparse import Namespace
 
 import pytest
 
-from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, LossHooks, get_loss_hooks
+from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, NFT_STREAM_VIEW_METRIC_KEYS, LossHooks, get_loss_hooks
 from miles.backends.fsdp_utils.loss_hub.flow_grpo import flow_grpo_loss_formula, prepare_flow_grpo_batch
 from miles.utils.misc import function_registry, load_function
 
@@ -35,6 +35,8 @@ HOOK_PATHS_BY_LOSS_TYPE_AND_ROLE = {
     ("nft", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.nft.prepare_nft_batch",
         formula="miles.backends.fsdp_utils.loss_hub.nft.nft_loss_formula",
+        supports_stream_views=True,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     ),
     ("sft_loss", "actor"): dict(
         prepare="miles.backends.fsdp_utils.loss_hub.sft.prepare_sft_batch",
@@ -81,6 +83,8 @@ def test_builtin_hooks_are_the_functions_the_paths_named(loss_type, role):
         train_input=load_function(paths.get("train_input")),
         train_output=load_function(paths.get("train_output")),
         recompute_old=paths.get("recompute_old", False),
+        supports_stream_views=paths.get("supports_stream_views", False),
+        stream_view_metric_keys=paths.get("stream_view_metric_keys", ()),
     )
 
 
@@ -113,7 +117,9 @@ def test_custom_loss_loads_every_path():
         function_registry.temporary("my.train_input", train_input),
         function_registry.temporary("my.train_output", train_output),
     ):
-        assert get_loss_hooks(args, "actor") == LossHooks(prepare, formula, train_input, train_output)
+        assert get_loss_hooks(args, "actor") == LossHooks(
+            prepare, formula, train_input, train_output, supports_stream_views=True
+        )
 
 
 def test_custom_loss_falls_back_to_flow_grpo_for_unset_prepare_and_formula():

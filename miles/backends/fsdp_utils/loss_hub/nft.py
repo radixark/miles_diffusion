@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
@@ -134,6 +136,18 @@ def nft_branch_losses(
     return pos_loss, neg_loss
 
 
+NFT_STREAM_VIEW_METRIC_KEYS: tuple[str, ...] = (
+    "nft_loss",
+    "nft_loss_per_pair",
+    "nft_r_mean",
+    "nft_pos_loss",
+    "nft_neg_loss",
+    "nft_adv_mean",
+    "nft_t_mean",
+    "adv_abs_mean",
+)
+
+
 def nft_loss_formula(
     ctx: DiffusionLossContext,
     batch: list[dict],
@@ -161,9 +175,9 @@ def nft_loss_formula(
     x0_by_stream = prepared.extras["x0"]
     bsz = len(batch)
     num_timesteps = batch[0]["nft_num_timesteps"]
+    forward_streams = (args.primary_stream, *args.forward_extra_streams)
 
     total_loss_sum: torch.Tensor | None = None
-    total_kl_sum: torch.Tensor | None = None
 
     for view, stream_view_adv in group.iter_views(prepared.advantage):
         x0 = view.cat_tensor(x0_by_stream)
@@ -182,21 +196,6 @@ def nft_loss_formula(
         )
         r_b = r.to(dtype=pos_loss.dtype)
         per_pair = (r_b * pos_loss / beta + (1.0 - r_b) * neg_loss / beta) * adv_clip_max
-
-        total_elems = x0[0].numel()
-        for stream_name in view.streams:
-            kl_beta = args.diffusion_kl_beta[stream_name]
-            if kl_beta > 0:
-                stream_pred = new_pred[stream_name]
-                stream_kl = ((stream_pred - ref_pred[stream_name]) ** 2).mean(dim=tuple(range(1, stream_pred.ndim)))
-                elem_share = stream_pred[0].numel() / total_elems
-                kl_scale = kl_beta if elem_share == 1.0 else elem_share * kl_beta
-                per_pair = per_pair + kl_scale * stream_kl
-                with torch.no_grad():
-                    kl_sum = stream_kl.sum()
-                    weighted_kl = view.weight_loss(kl_sum if elem_share == 1.0 else elem_share * kl_sum)
-                    total_kl_sum = weighted_kl if total_kl_sum is None else total_kl_sum + weighted_kl
-                    emit_stream_mean(metrics, "kl_loss", stream_name, total=kl_sum, count=bsz)
 
         view_loss_sum = per_pair.sum()
         weighted_view_loss = view.weight_loss(view_loss_sum)
@@ -223,6 +222,22 @@ def nft_loss_formula(
             )
 
     assert total_loss_sum is not None
+    positive_kl_betas = {
+        stream_name: kl_beta for stream_name, kl_beta in args.diffusion_kl_beta.items() if kl_beta > 0
+    }
+    kl_sum_by_stream: dict[str, torch.Tensor] = {}
+    if positive_kl_betas:
+        if ref_pred is None:
+            raise ValueError("NFT KL requires a reference DiT forward; set --ref-mode lora_base or ref")
+        for stream_name in positive_kl_betas:
+            stream_pred = new_pred[stream_name]
+            stream_kl = ((stream_pred - ref_pred[stream_name]) ** 2).mean(dim=tuple(range(1, stream_pred.ndim)))
+            kl_sum_by_stream[stream_name] = stream_kl.sum()
+        total_loss_sum = total_loss_sum + functools.reduce(
+            torch.add,
+            (kl_beta * kl_sum_by_stream[stream_name] for stream_name, kl_beta in positive_kl_betas.items()),
+        )
+
     with torch.no_grad():
         metrics.emit_mean("loss", total=total_loss_sum * num_timesteps, count=bsz)
         metrics.emit_mean(
@@ -230,7 +245,14 @@ def nft_loss_formula(
             total=torch.tensor(float(num_timesteps), device=ctx.device, dtype=torch.float32),
             count=1,
         )
-        if total_kl_sum is not None:
-            metrics.emit_mean("kl_loss", total=total_kl_sum, count=bsz)
+        if kl_sum_by_stream:
+            metrics.emit_mean("kl_loss", total=functools.reduce(torch.add, kl_sum_by_stream.values()), count=bsz)
+            for stream_name, stream_kl_sum in kl_sum_by_stream.items():
+                emit_stream_mean(
+                    metrics, "kl_loss", stream_name, streams=forward_streams, total=stream_kl_sum, count=bsz
+                )
 
     return total_loss_sum
+
+
+nft_loss_formula.stream_view_metric_keys = NFT_STREAM_VIEW_METRIC_KEYS

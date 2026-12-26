@@ -23,8 +23,10 @@ def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
         keep = all(nonzero_by_stream_view.values())
     elif policy == "primary":
         keep = nonzero_by_stream_view[args.primary_stream]
-    else:
+    elif policy == "any":
         keep = any(nonzero_by_stream_view.values())
+    else:
+        raise ValueError(f"Unknown --stream-filter-policy {policy!r}")
     return DynamicFilterOutput(
         keep=keep,
         reason=None if keep else f"zero_std_{','.join(zero_reasons)}",

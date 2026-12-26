@@ -25,7 +25,7 @@ from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
 from miles.rollout.rm_hub import resolve_reward_weights_by_stream_view
-from miles.streams.group import STREAM_MODES, build_joint_stream_group, build_stream_group
+from miles.streams.group import STREAM_FILTER_POLICIES, STREAM_MODES, build_joint_stream_group, build_stream_group
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -336,7 +336,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--stream-filter-policy",
                 type=str,
-                choices=["any", "all", "primary"],
+                choices=list(STREAM_FILTER_POLICIES),
                 default="any",
                 help=(
                     "Dynamic zero-std prompt-group filter policy when multiple stream views are active (--stream-mode "
@@ -2521,25 +2521,8 @@ def _uses_flow_grpo_formula(args) -> bool:
     return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("policy_loss", "actor")].formula
 
 
-def _uses_nft_formula(args) -> bool:
-    return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("nft", "actor")].formula
-
-
 def validate_kl_beta_forms(args) -> None:
     """Reject a --diffusion-kl-beta the loss would not apply to the streams it is typed for."""
-    # Stream-view losses such as NFT regularize only the supervised stream(s): a beta named for an unsupervised
-    # stream would be dropped while its reference forward still ran.
-    regularized = (None, *args.fsdp_supervised_streams)
-    unapplied = {
-        stream_name: beta
-        for stream_name, beta in args.diffusion_kl_beta.items()
-        if stream_name not in regularized and beta > 0
-    }
-    if unapplied and _uses_nft_formula(args):
-        raise ValueError(
-            f"the NFT loss regularizes the supervised stream(s) {list(args.fsdp_supervised_streams)} alone: "
-            f"got --diffusion-kl-beta {unapplied}"
-        )
     # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
     sde_types = set(args.diffusion_sde_type.values())
     if set(args.diffusion_kl_beta) != {None} or args.diffusion_kl_beta[None] <= 0:
@@ -3476,30 +3459,34 @@ def miles_validate_args(args):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
-    supports_stream_views = loss_supports_stream_views(args.loss_type)
+    supports_stream_views = loss_supports_stream_views(args)
     if not supports_stream_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
         raise ValueError(
             f"--stream-mode and --stream-loss-weight are not supported for --loss-type {args.loss_type!r}; "
-            "only stream-view losses (such as --loss-type nft or custom_loss) consume them"
+            "only stream-view losses (such as --loss-type nft or custom_loss with --custom-loss-function-path) "
+            "consume them"
         )
-    uses_joint_default = not supports_stream_views or (
-        args.loss_type == "custom_loss"
-        and args.custom_loss_function_path is None
-        and args.stream_mode is None
-        and args.stream_loss_weight is None
-    )
     args.stream_group = (
-        build_joint_stream_group(args.fsdp_supervised_streams)
-        if uses_joint_default
-        else build_stream_group(
+        build_stream_group(
             args.fsdp_supervised_streams,
             mode=args.stream_mode,
             raw_loss_weight=args.stream_loss_weight,
         )
+        if supports_stream_views
+        else build_joint_stream_group(args.fsdp_supervised_streams)
     )
+    if args.stream_filter_policy not in STREAM_FILTER_POLICIES:
+        raise ValueError(
+            f"Unknown --stream-filter-policy {args.stream_filter_policy!r}; expected one of {STREAM_FILTER_POLICIES}"
+        )
     if args.stream_filter_policy != "any" and len(args.stream_group.views) == 1:
         raise ValueError(
             f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
             f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
+        )
+    if args.stream_filter_policy == "primary" and args.primary_stream not in args.stream_group.view_names:
+        raise ValueError(
+            f"--stream-filter-policy 'primary' requires primary stream {args.primary_stream!r} among active "
+            f"stream views {list(args.stream_group.view_names)}"
         )
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, args.stream_group.view_names)

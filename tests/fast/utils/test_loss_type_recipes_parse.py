@@ -490,19 +490,14 @@ def test_dmd2_distills_the_named_streams(parse, supervised):
         ),
     ],
 )
-def test_nft_rejects_a_kl_beta_named_for_a_stream_it_does_not_regularize(parse, loss):
-    """NFT reads the primary stream's beta: one named for another stream would be dropped while its reference
-    forward still ran. The check follows the formula, so the NFT formula as a custom loss is covered too."""
+def test_nft_accepts_kl_beta_on_unsupervised_forward_stream(parse, loss):
+    """Self-regularization (--diffusion-kl-beta) is independent of external supervision (--fsdp-supervised-streams)."""
     argv = (
         ARGV_BY_LOSS_TYPE["nft"].replace("--loss-type nft", loss)
         + ECHO_MODEL
         + " --fsdp-supervised-streams main --use-lora --diffusion-kl-beta "
     )
-    with pytest.raises(
-        ValueError,
-        match=r"regularizes the supervised stream\(s\) \['main'\] alone: got .*\{'echo': 0.5\}",
-    ):
-        parse(argv + "main=0,echo=0.5")
+    assert parse(argv + "main=0,echo=0.5").diffusion_kl_beta == {"main": 0.0, "echo": 0.5}
     assert parse(argv + "main=0.5,echo=0").diffusion_kl_beta == {"main": 0.5, "echo": 0.0}
 
 
@@ -510,6 +505,11 @@ def test_stream_mode_and_filter_policy_validation(parse):
     """Catches silent acceptance of --stream-mode on non-stream-view losses or --stream-filter-policy on 1 view."""
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
+        parse(
+            ARGV_BY_LOSS_TYPE["policy_loss"].replace("--loss-type policy_loss", "--loss-type custom_loss")
+            + " --stream-mode flatten"
+        )
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
         parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="require multiple supervised streams"):
