@@ -518,6 +518,7 @@ def test_stream_mode_and_filter_policy_validation(parse):
 
 def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
     """H3 t2va opts into multistream NFT while H3 ref2va keeps its Flow-GRPO / DMD2 restriction."""
+
     def run_real(argv: str) -> Namespace:
         monkeypatch.setattr(sys, "argv", shlex.split(argv))
         args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())

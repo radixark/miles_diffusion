@@ -3485,8 +3485,10 @@ def miles_validate_args(args):
             "only stream-view losses (such as --loss-type nft or custom_loss) consume them"
         )
     effective_mode = args.stream_mode
-    if len(args.fsdp_supervised_streams) > 1 and effective_mode is None and (
-        not supports_views or args.loss_type == "custom_loss"
+    if (
+        len(args.fsdp_supervised_streams) > 1
+        and effective_mode is None
+        and (not supports_views or args.loss_type == "custom_loss")
     ):
         effective_mode = "flatten"
     args.stream_group = build_stream_group(

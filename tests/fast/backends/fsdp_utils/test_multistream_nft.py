@@ -23,14 +23,20 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from torch import nn
 from tests.ci.ci_register import register_cpu_ci
+from torch import nn
 
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.backends.fsdp_utils.loss_hub import NFT_VIEW_METRIC_KEYS
-from miles.backends.fsdp_utils.loss_hub.nft import corrupt, nft_loss_formula, nft_r_from_advantages, prepare_nft_batch, sample_noise
+from miles.backends.fsdp_utils.loss_hub.nft import (
+    corrupt,
+    nft_loss_formula,
+    nft_r_from_advantages,
+    prepare_nft_batch,
+    sample_noise,
+)
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
@@ -56,7 +62,9 @@ class _StubConfig:
 
 
 def _nft_args(*, streams=("visual", "audio"), mode="separate", raw_loss_weight=None, kl_beta=None) -> Namespace:
-    stream_group = build_stream_group(streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight)
+    stream_group = build_stream_group(
+        streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight
+    )
     return Namespace(
         seed=42,
         primary_stream="visual",
@@ -124,7 +132,10 @@ def test_stream_group_and_view_projections():
     assert cat.shape == (2, 6 + 4)
     # Element-count weighted mean: (6 * 1.0 + 4 * 4.0) / 10 = 2.2
     assert torch.allclose(joint.reduce_mean(cat), torch.tensor([2.2, 2.2]))
-    bcast = joint.cat_broadcast({"visual": torch.tensor([0.8, 0.4]), "audio": torch.tensor([0.6, 0.2])}, {"visual": v_tensor, "audio": a_tensor})
+    bcast = joint.cat_broadcast(
+        {"visual": torch.tensor([0.8, 0.4]), "audio": torch.tensor([0.6, 0.2])},
+        {"visual": v_tensor, "audio": a_tensor},
+    )
     assert bcast.shape == (2, 10)
     assert torch.allclose(bcast[0, :6], torch.full((6,), 0.8)) and torch.allclose(bcast[0, 6:], torch.full((4,), 0.6))
 
@@ -137,16 +148,30 @@ def test_dynamic_filter_policies_across_views():
         Sample(prompt="p", view_rewards={"visual": 1.0, "audio": 0.5}),
         Sample(prompt="p", view_rewards={"visual": 3.0, "audio": 0.5}),
     ]
-    assert check_reward_nonzero_std(Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="any"), samples).keep is True
-    all_out = check_reward_nonzero_std(Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="all"), samples)
+    assert (
+        check_reward_nonzero_std(
+            Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="any"), samples
+        ).keep
+        is True
+    )
+    all_out = check_reward_nonzero_std(
+        Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="all"), samples
+    )
     assert all_out.keep is False and all_out.reason == "zero_std_audio:0.5"
-    assert check_reward_nonzero_std(Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), samples).keep is True
+    assert (
+        check_reward_nonzero_std(
+            Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), samples
+        ).keep
+        is True
+    )
 
     flipped = [
         Sample(prompt="p", view_rewards={"visual": 2.0, "audio": 0.1}),
         Sample(prompt="p", view_rewards={"visual": 2.0, "audio": 0.9}),
     ]
-    prim_out = check_reward_nonzero_std(Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), flipped)
+    prim_out = check_reward_nonzero_std(
+        Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), flipped
+    )
     assert prim_out.keep is False and prim_out.reason == "zero_std_visual:2.0"
 
 
@@ -156,7 +181,12 @@ def test_single_stream_nft_bitwise_parity():
     args.forward_extra_streams = []
     sigmas = torch.tensor([0.75, 0.0])
     traj = DiTTrajectory(latents=torch.tensor([[[1.0, 2.0]], [[0.5, -0.5]]]), timesteps=sigmas * 1000.0, sigmas=sigmas)
-    sample = Sample(index=0, prompt="p", dit_trajectory=traj, denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(), neg_cond_kwargs=None))
+    sample = Sample(
+        index=0,
+        prompt="p",
+        dit_trajectory=traj,
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(), neg_cond_kwargs=None),
+    )
 
     pairs = expand_samples_to_train_pairs(args, [sample], {"visual": [1.2]}, {"visual": [0.8]})["train_data"]
     ctx = DiffusionLossContext(
@@ -178,7 +208,14 @@ def test_single_stream_nft_bitwise_parity():
 
     new_v = torch.tensor([[[0.3, -0.2]]])
     old_v = torch.tensor([[[0.1, 0.4]]])
-    metrics = new_metric_buffer(None, torch.device("cpu"), ["transformer"], streams=("visual",), stream_group=args.stream_group, view_metric_keys=NFT_VIEW_METRIC_KEYS)
+    metrics = new_metric_buffer(
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual",),
+        stream_group=args.stream_group,
+        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+    )
     loss = nft_loss_formula(
         ctx,
         pairs,
@@ -402,10 +439,23 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
             true_cfg_scale=None,
         )
     h3_metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=h3_args.stream_group, view_metric_keys=NFT_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=h3_args.stream_group,
+        view_metric_keys=NFT_VIEW_METRIC_KEYS,
     )
     h3_loss = nft_loss_formula(
-        h3_ctx, h3_pairs, h3_prep, new_pred=new_out, old_pred=old_out, ref_pred=None, metrics=h3_metrics, optim_step_idx=0, train_output_inputs=[]
+        h3_ctx,
+        h3_pairs,
+        h3_prep,
+        new_pred=new_out,
+        old_pred=old_out,
+        ref_pred=None,
+        metrics=h3_metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
     )
     h3_loss.backward()
     assert h3_model.proj_out.weight.grad is not None and h3_model.proj_out.weight.grad.abs().sum() > 0
@@ -444,7 +494,9 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
             return video.latent * self.v_weight + cross, audio.latent * self.a_weight
 
     ltx_cfg = LTXAVTrainPipelineConfig()
-    ltx_cfg.configure(Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, diffusion_fps=24))
+    ltx_cfg.configure(
+        Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, diffusion_fps=24)
+    )
     ltx_env = DenoisingEnv(
         pos_cond_kwargs=CondKwargs(
             encoder_hidden_states=[torch.randn(4, 8)],
@@ -466,7 +518,9 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
     ltx_actor, ltx_ema = _TinyLtxAv(0.8, 0.6), _TinyLtxAv(0.3, 0.2)
     ltx_args = _nft_args(streams=("visual",), kl_beta={"visual": 0.0, "audio": 0.0})
     ltx_args.forward_extra_streams = ["audio"]
-    ltx_pairs = expand_samples_to_train_pairs(ltx_args, [ltx_sample], {"visual": [1.0]}, {"visual": [0.5]})["train_data"]
+    ltx_pairs = expand_samples_to_train_pairs(ltx_args, [ltx_sample], {"visual": [1.0]}, {"visual": [0.5]})[
+        "train_data"
+    ]
     # Unsupervised audio stream is still extracted and corrupted so the joint forward receives audio conditioning
     assert set(ltx_pairs[0]["x0"]) == {"visual", "audio"}
     ltx_ctx = DiffusionLossContext(
@@ -504,10 +558,23 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
             true_cfg_scale=None,
         )
     ltx_metrics = new_metric_buffer(
-        None, torch.device("cpu"), ["transformer"], streams=("visual", "audio"), stream_group=ltx_args.stream_group, view_metric_keys=NFT_VIEW_METRIC_KEYS
+        None,
+        torch.device("cpu"),
+        ["transformer"],
+        streams=("visual", "audio"),
+        stream_group=ltx_args.stream_group,
+        view_metric_keys=NFT_VIEW_METRIC_KEYS,
     )
     ltx_loss = nft_loss_formula(
-        ltx_ctx, ltx_pairs, ltx_prep, new_pred=ltx_new, old_pred=ltx_old, ref_pred=None, metrics=ltx_metrics, optim_step_idx=0, train_output_inputs=[]
+        ltx_ctx,
+        ltx_pairs,
+        ltx_prep,
+        new_pred=ltx_new,
+        old_pred=ltx_old,
+        ref_pred=None,
+        metrics=ltx_metrics,
+        optim_step_idx=0,
+        train_output_inputs=[],
     )
     ltx_loss.backward()
     assert ltx_actor.v_weight.grad is not None and ltx_actor.v_weight.grad.abs() > 0

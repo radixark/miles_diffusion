@@ -124,12 +124,16 @@ def nft_branch_losses(
     x0_tgt = x0.to(dtype=new_pred.dtype)
     if use_adaptive:
         with torch.no_grad():
-            weight_pos = view.reduce_mean((x0_pos.detach().double() - x0_tgt.double()).abs(), keepdim=True).clamp(
-                min=1e-5
-            ).to(dtype=new_pred.dtype)
-            weight_neg = view.reduce_mean((x0_neg.detach().double() - x0_tgt.double()).abs(), keepdim=True).clamp(
-                min=1e-5
-            ).to(dtype=new_pred.dtype)
+            weight_pos = (
+                view.reduce_mean((x0_pos.detach().double() - x0_tgt.double()).abs(), keepdim=True)
+                .clamp(min=1e-5)
+                .to(dtype=new_pred.dtype)
+            )
+            weight_neg = (
+                view.reduce_mean((x0_neg.detach().double() - x0_tgt.double()).abs(), keepdim=True)
+                .clamp(min=1e-5)
+                .to(dtype=new_pred.dtype)
+            )
         pos_loss = view.reduce_mean((x0_pos - x0_tgt) ** 2 / weight_pos)
         neg_loss = view.reduce_mean((x0_neg - x0_tgt) ** 2 / weight_neg)
     else:

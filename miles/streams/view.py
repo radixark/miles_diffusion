@@ -56,7 +56,9 @@ class StreamView:
             return scalars_by_stream[self.streams[0]]
         counts = [like_by_stream[stream][0].numel() for stream in self.streams]
         total = float(sum(counts))
-        return sum((count / total) * scalars_by_stream[stream] for stream, count in zip(self.streams, counts, strict=True))
+        return sum(
+            (count / total) * scalars_by_stream[stream] for stream, count in zip(self.streams, counts, strict=True)
+        )
 
     def reduce_mean(self, per_element: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
         """Reduce a `[B, ...]` per-element tensor from `cat_tensor` across non-batch dimensions."""
