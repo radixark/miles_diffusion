@@ -2082,9 +2082,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
-                    "Signature: `def post_process(args, samples) -> tuple[list[float], list[float]]` "
-                    "returning (raw_rewards, normalised_rewards)."
+                    "Replace `RolloutManager._post_process_rewards` (reward-to-advantage post-processing). "
+                    "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
+                    "returning `(rewards_by_view, advantages_by_view)`."
                 ),
             )
             return parser

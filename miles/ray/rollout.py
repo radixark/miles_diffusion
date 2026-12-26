@@ -20,7 +20,7 @@ from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
 from miles.rollout.rm_hub import create_colocated_reward_pools
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
-from miles.rollout.rm_hub.router import normalize_rewards_by_view
+from miles.rollout.rm_hub.router import compute_advantages_by_view
 from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
 from miles.utils.arguments import rollout_merges_lora
@@ -389,18 +389,8 @@ class RolloutManager:
     ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
         # list[list[Sample]] is for custom reward post process function
         if self.custom_reward_post_process_func is not None:
-            raw_out, norm_out = self.custom_reward_post_process_func(self.args, samples)
-            if isinstance(raw_out, dict):
-                return raw_out, norm_out
-            view_names = tuple(self.args.reward_specs) or (self.args.primary_stream,)
-            if len(view_names) > 1:
-                raise ValueError(
-                    "--custom-reward-post-process-path must return dict[view_name, list[float]] "
-                    f"when multiple stream views {list(view_names)} are active"
-                )
-            return {view_names[0]: list(raw_out)}, {view_names[0]: list(norm_out)}
-
-        return normalize_rewards_by_view(self.args, samples)
+            return self.custom_reward_post_process_func(self.args, samples)
+        return compute_advantages_by_view(self.args, samples)
 
     def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
         """
@@ -410,8 +400,8 @@ class RolloutManager:
         if self.conversion.kind == "full":
             return self.conversion.fn(self.args, samples)
 
-        raw_by_view, norm_by_view = self._post_process_rewards(samples)
-        _log_rollout_reward_stats(self.args, self.rollout_id, samples, raw_by_view, norm_by_view)
+        rewards_by_view, advantages_by_view = self._post_process_rewards(samples)
+        _log_rollout_reward_stats(self.args, self.rollout_id, samples, rewards_by_view, advantages_by_view)
 
         if tracking_utils.logs_rollout_media(self.args, self.rollout_id):
             # with the output store on, only the samples the rollout kept for media hold a tensor
@@ -427,7 +417,7 @@ class RolloutManager:
                 reward_key=self.args.reward_key,
             )
 
-        return self.conversion.fn(self.args, samples, norm_by_view, raw_by_view)
+        return self.conversion.fn(self.args, samples, advantages_by_view, rewards_by_view)
 
     def _log_images_async(self, *args, **kwargs) -> None:
         # mp4 encode + wandb upload take ~1min per log round; keep them off the train barrier
@@ -811,33 +801,33 @@ def _log_rollout_reward_stats(
     args,
     rollout_id: int,
     samples: list[Sample],
-    raw_by_view: dict[str, list[float]],
-    norm_by_view: dict[str, list[float]],
+    rewards_by_view: dict[str, list[float]],
+    advantages_by_view: dict[str, list[float]],
 ) -> None:
-    """Compute, print, and log per-view and per-component rollout reward statistics."""
+    """Compute, print, and log per-view and per-component rollout reward and advantage statistics."""
     reward_stats: dict[str, Any] = {}
-    is_multi_view = len(raw_by_view) > 1
-    for view_name, raw_list in raw_by_view.items():
-        norm_list = norm_by_view[view_name]
-        assert len(raw_list) == len(samples) and len(norm_list) == len(samples)
+    is_multi_view = len(rewards_by_view) > 1
+    for view_name, view_rewards in rewards_by_view.items():
+        view_advantages = advantages_by_view[view_name]
+        assert len(view_rewards) == len(samples) and len(view_advantages) == len(samples)
         prefix = f"rollout/reward/{view_name}/" if is_multi_view else "rollout/reward/"
         view_prefix = f"{view_name}/" if is_multi_view else ""
         tag = f"reward stats:{view_name}" if is_multi_view else "reward stats"
-        raw_t = torch.tensor(raw_list, dtype=torch.float)
-        norm_t = torch.tensor(norm_list, dtype=torch.float)
-        reward_stats.update(_compute_shape_metrics(samples, raw_list, view_prefix=view_prefix))
-        reward_stats.update(_reward_stats_dict(raw_t, f"{prefix}raw_"))
-        reward_stats.update(_reward_stats_dict(norm_t, f"{prefix}norm_"))
+        rewards_t = torch.tensor(view_rewards, dtype=torch.float)
+        advantages_t = torch.tensor(view_advantages, dtype=torch.float)
+        reward_stats.update(_compute_shape_metrics(samples, view_rewards, view_prefix=view_prefix))
+        reward_stats.update(_reward_stats_dict(rewards_t, f"{prefix}raw_"))
+        reward_stats.update(_reward_stats_dict(advantages_t, f"{prefix}norm_"))
         if args.advantage_estimator == "grpo" and args.n_samples_per_prompt > 1:
-            groups_raw = raw_t.view(-1, args.n_samples_per_prompt)
-            reward_stats[f"{prefix}group_mean_avg"] = float(groups_raw.mean(dim=-1).mean())
-            if groups_raw.shape[-1] > 1:
-                reward_stats[f"{prefix}group_std_avg"] = float(groups_raw.std(dim=-1, unbiased=False).mean())
+            prompt_rewards = rewards_t.view(-1, args.n_samples_per_prompt)
+            reward_stats[f"{prefix}group_mean_avg"] = float(prompt_rewards.mean(dim=-1).mean())
+            if prompt_rewards.shape[-1] > 1:
+                reward_stats[f"{prefix}group_std_avg"] = float(prompt_rewards.std(dim=-1, unbiased=False).mean())
         print(
-            f"[{tag}] raw mean={raw_t.mean():.4f} std={raw_t.std():.4f} "
-            f"min={raw_t.min():.4f} max={raw_t.max():.4f} | "
-            f"normalized mean={norm_t.mean():.4f} std={norm_t.std():.4f} "
-            f"min={norm_t.min():.4f} max={norm_t.max():.4f}",
+            f"[{tag}] raw mean={rewards_t.mean():.4f} std={rewards_t.std():.4f} "
+            f"min={rewards_t.min():.4f} max={rewards_t.max():.4f} | "
+            f"normalized mean={advantages_t.mean():.4f} std={advantages_t.std():.4f} "
+            f"min={advantages_t.min():.4f} max={advantages_t.max():.4f}",
             flush=True,
         )
 
@@ -850,7 +840,7 @@ def _log_rollout_reward_stats(
         dict_samples = [
             sample
             for sample in samples
-            if isinstance(sample.reward, dict) and not (is_multi_view and set(sample.reward) == set(raw_by_view))
+            if isinstance(sample.reward, dict) and not (is_multi_view and set(sample.reward) == set(rewards_by_view))
         ]
         for key in sorted({key for sample in dict_samples for key in sample.reward}):
             values = [sample.reward[key] for sample in dict_samples if key in sample.reward]

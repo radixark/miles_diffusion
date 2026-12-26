@@ -10,7 +10,7 @@ def own_row(row):
     return row.detach().cpu().clone() if isinstance(row, torch.Tensor) else row
 
 
-def _transpose_view_rewards(
+def _transpose_by_view(
     values: list[float] | dict[str, list[float]],
     num_samples: int,
     default_view: str,
@@ -28,29 +28,29 @@ def _transpose_view_rewards(
     ]
 
 
-def resolve_view_rewards(
+def transpose_view_advantages_and_rewards(
     num_samples: int,
     default_view: str,
+    advantages: list[float] | dict[str, list[float]],
     rewards: list[float] | dict[str, list[float]],
-    raw_rewards: list[float] | dict[str, list[float]],
     *,
     label: str = "convert",
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
-    """Validate and transpose per-view reward lists into per-sample `{view_name: float}` dicts.
+    """Validate and transpose per-view `advantages` and pre-group `rewards` into per-sample `{view_name: float}` dicts.
 
     Args:
         num_samples: Expected number of rollout samples.
         default_view: View key assigned when legacy unit-test callers pass a flat `list[float]`.
-        rewards: Normalized advantages as `{view_name: list[float]}` (or legacy `list[float]`).
-        raw_rewards: Unnormalized rewards matching the shape and view keys of `rewards`.
+        advantages: Post-group advantages as `{view_name: list[float]}` (or legacy `list[float]`).
+        rewards: Pre-group rewards matching the shape and view keys of `advantages`.
         label: Converter name included in length-mismatch error messages.
 
     Returns:
-        Tuple `(view_advantages_per_sample, view_raw_rewards_per_sample)` with `dict[str, float]` per sample.
+        Tuple `(per_sample_view_advantages, per_sample_view_rewards)` with `dict[str, float]` per sample.
     """
     return (
-        _transpose_view_rewards(rewards, num_samples, default_view, label),
-        _transpose_view_rewards(raw_rewards, num_samples, default_view, label),
+        _transpose_by_view(advantages, num_samples, default_view, label),
+        _transpose_by_view(rewards, num_samples, default_view, label),
     )
 
 
