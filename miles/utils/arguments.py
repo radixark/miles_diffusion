@@ -24,7 +24,7 @@ from miles.backends.fsdp_utils.configs import train_pipeline_config
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_supports_stream_views
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub.spec import resolve_reward_specs
+from miles.rollout.rm_hub.router import resolve_reward_weights_by_stream_view
 from miles.streams.group import STREAM_MODES, build_stream_group
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -1795,8 +1795,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Key to extract from a dict-returning reward model: either a single key name (e.g. 'weighted') "
-                    "or per-view 'view=key' mappings when multiple views are active."
+                    "Some reward model may return a dict instead of a value, "
+                    "this is the key to extract the reward value from the dict. "
                 ),
             )
             parser.add_argument(
@@ -3042,7 +3042,7 @@ def miles_validate_args(args):
     if args.micro_batch_size_sample is not None:
         args.micro_batch_size = args.micro_batch_size_sample * args.micro_batch_size_tstep
 
-    if args.eval_reward_key is None and args.reward_key is not None and "=" not in args.reward_key:
+    if args.eval_reward_key is None:
         args.eval_reward_key = args.reward_key
 
     args.update_weight_target_modules = [
@@ -3502,4 +3502,4 @@ def miles_validate_args(args):
             f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
             f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
         )
-    args.reward_specs = resolve_reward_specs(args, args.stream_group.view_names)
+    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, args.stream_group.view_names)
