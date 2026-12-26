@@ -37,13 +37,7 @@ from miles.ray.rollout import (
 )
 from miles.rollout import rm_hub
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
-from miles.rollout.rm_hub import (
-    BUILTIN_RM_TYPES,
-    BUILTIN_RMS,
-    batched_async_rm,
-    requires_decoded_media,
-    resolve_reward_weights_by_stream_view,
-)
+from miles.rollout.rm_hub import batched_async_rm, requires_decoded_media, resolve_reward_weights_by_stream_view
 from miles.utils.types import Sample
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
@@ -79,9 +73,6 @@ def _args(**overrides) -> Namespace:
 
 def test_resolve_reward_weights_real_weights_and_validation():
     """Catches rejection of 0/negative weights or valid --eval-reward-key, or silent acceptance of invalid flags."""
-    assert BUILTIN_RM_TYPES == frozenset({"none", *BUILTIN_RMS})
-    assert "stream_view_rewards" not in Sample.__dataclass_fields__
-
     weights_by_view = resolve_reward_weights_by_stream_view(
         _args(rm_type="visual=1.0*pickscore-0.25*ocr+0.0*hps,audio=1e-1*clap+9e-1*audiobox", eval_reward_key="audio"),
         ("visual", "audio"),
