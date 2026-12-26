@@ -18,7 +18,7 @@ import itertools
 import torch
 
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch
-from miles.backends.fsdp_utils.metrics import record_rollout_train_abs_diff
+from miles.backends.fsdp_utils.metrics import emit_stream_view_means, record_rollout_train_abs_diff
 from miles.utils.iter_utils import group_by
 from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_rollout_debug
@@ -79,7 +79,6 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
             "step (--diffusion-num-sde-steps = --diffusion-num-steps), keep --train-dp-split-mode contiguous "
             "and make --rollout-batch-size divisible by the DP size"
         )
-
     final_x0_by_stream = {
         stream_name: torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples])
         for stream_name in group.streams
@@ -87,7 +86,7 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
     guidance_by_stream_view = {
         view.name: reward_guidance(
             view.cat_tensor(final_x0_by_stream),
-            torch.tensor([float(sample[0]["stream_view_raw_rewards"][view.name]) for sample in samples]),
+            torch.tensor([float(sample[0]["raw_reward"][view.name]) for sample in samples]),
             args.n_samples_per_prompt,
         )
         for view in group.views
@@ -165,7 +164,7 @@ def art_loss_formula(
     bsz = len(batch)
 
     total_loss_sum: torch.Tensor | None = None
-    for view, guidance, suffix in group.iter_views(guidance_by_stream_view):
+    for view, guidance in group.iter_views(guidance_by_stream_view):
         velocity = view.cat_tensor(velocity_by_stream)
         velocity_old = view.cat_tensor(velocity_old_by_stream)
         sigma = view.mean_scalar(sigmas_by_stream, velocity_by_stream)
@@ -198,17 +197,22 @@ def art_loss_formula(
         total_loss_sum = weighted_loss if total_loss_sum is None else total_loss_sum + weighted_loss
 
         with torch.no_grad():
-            tag = "" if suffix is None else f"_{suffix}"
-            if suffix is not None:
-                metrics.emit_mean(f"loss{tag}", total=view_loss_sum, count=bsz)
-            metrics.emit_mean(f"art_guided_frac{tag}", total=has_guidance.sum(), count=bsz)
-            metrics.emit_mean(f"art_masked_frac{tag}", total=masked.sum(), count=bsz)
-            metrics.emit_mean(f"art_step_kl{tag}", total=kl.sum(), count=bsz)
+            emit_stream_view_means(
+                metrics,
+                group,
+                view,
+                {
+                    "art_guided_frac": has_guidance.sum(),
+                    "art_masked_frac": masked.sum(),
+                    "art_step_kl": kl.sum(),
+                },
+                count=bsz,
+                view_loss_total=view_loss_sum,
+            )
 
     assert total_loss_sum is not None
     with torch.no_grad():
         metrics.emit_mean("loss", total=total_loss_sum, count=bsz)
-        multi_stream_run = len(args.forward_extra_streams) > 0
         for stream_name in group.streams:
             rollout_model_output = stack_train_pair_rollout_debug(batch, "rollout_step_model_output", stream_name)
             if rollout_model_output is not None:
@@ -217,7 +221,7 @@ def art_loss_formula(
                     "model_output",
                     velocity_old_by_stream[stream_name],
                     rollout_model_output.to(device=ctx.device, dtype=torch.float32),
-                    stream=stream_name if multi_stream_run else None,
+                    stream=stream_name,
                 )
 
     return total_loss_sum

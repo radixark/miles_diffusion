@@ -512,10 +512,12 @@ def test_stream_mode_and_filter_policy_validation(parse):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
         parse(ARGV_BY_LOSS_TYPE["dmd2"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="require multiple supervised streams"):
+        parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-mode separate")
+    with pytest.raises(ValueError, match="require multiple supervised streams"):
+        parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-filter-policy 'all' requires multiple stream views"):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-filter-policy all")
-    args_art = parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
-    assert args_art.stream_group.view_names == ("main",)
 
 
 def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):

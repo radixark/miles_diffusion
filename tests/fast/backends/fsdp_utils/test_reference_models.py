@@ -187,7 +187,6 @@ def make_actor_forward_harness(
         pos_cond=None,
         neg_cond=None,
         joint_cond=None,
-        advantage=torch.zeros(inputs.shape[0]),
     )
     config = TinyPipelineConfig()
     # Stages a test adds besides the training forward, by name.

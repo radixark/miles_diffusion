@@ -25,7 +25,7 @@ from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
 from miles.rollout.rm_hub import resolve_reward_weights_by_stream_view
-from miles.streams.group import STREAM_MODES, build_stream_group
+from miles.streams.group import STREAM_MODES, build_joint_stream_group, build_stream_group
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -124,8 +124,9 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], cfg_cls: type) -
         if issubclass(cfg_cls, train_pipeline_config.TrainPipelineConfig)
         else frozenset()
     )
-    primary_only = args.loss_type in ("nft", "art") and not (
-        loss_supports_stream_views(args.loss_type) and args.loss_type in multistream_losses
+    actor_hooks = LOSS_HOOKS.get((args.loss_type, "actor"))
+    primary_only = (
+        actor_hooks is not None and actor_hooks.supports_stream_views and args.loss_type not in multistream_losses
     )
     if primary_only and supervised is None and len(streams) > 1:
         raise ValueError(
@@ -2534,13 +2535,9 @@ def validate_kl_beta_forms(args) -> None:
         for stream_name, beta in args.diffusion_kl_beta.items()
         if stream_name not in regularized and beta > 0
     }
-    actor_hooks = LOSS_HOOKS.get((args.loss_type, "actor"))
-    checks_supervised_kl = (actor_hooks is not None and actor_hooks.supports_stream_views) or (
-        bool(unapplied) and _uses_nft_formula(args)
-    )
-    if unapplied and checks_supervised_kl:
+    if unapplied and _uses_nft_formula(args):
         raise ValueError(
-            f"the loss regularizes the supervised stream(s) {list(args.fsdp_supervised_streams)} alone: "
+            f"the NFT loss regularizes the supervised stream(s) {list(args.fsdp_supervised_streams)} alone: "
             f"got --diffusion-kl-beta {unapplied}"
         )
     # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
@@ -3483,19 +3480,22 @@ def miles_validate_args(args):
     if not supports_stream_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
         raise ValueError(
             f"--stream-mode and --stream-loss-weight are not supported for --loss-type {args.loss_type!r}; "
-            "only stream-view losses (such as --loss-type nft or custom_loss) consume them"
+            "only stream-view losses (such as --loss-type nft, art, or custom_loss) consume them"
         )
-    effective_mode = args.stream_mode
-    if (
-        len(args.fsdp_supervised_streams) > 1
-        and effective_mode is None
-        and (not supports_stream_views or args.loss_type == "custom_loss")
-    ):
-        effective_mode = "flatten"
-    args.stream_group = build_stream_group(
-        args.fsdp_supervised_streams,
-        mode=effective_mode,
-        raw_loss_weight=args.stream_loss_weight,
+    uses_joint_default = not supports_stream_views or (
+        args.loss_type == "custom_loss"
+        and args.custom_loss_function_path is None
+        and args.stream_mode is None
+        and args.stream_loss_weight is None
+    )
+    args.stream_group = (
+        build_joint_stream_group(args.fsdp_supervised_streams)
+        if uses_joint_default
+        else build_stream_group(
+            args.fsdp_supervised_streams,
+            mode=args.stream_mode,
+            raw_loss_weight=args.stream_loss_weight,
+        )
     )
     if args.stream_filter_policy != "any" and len(args.stream_group.views) == 1:
         raise ValueError(

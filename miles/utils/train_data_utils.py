@@ -17,15 +17,15 @@ def stack_train_pair_field(batch: list[dict], key: str, device: torch.device) ->
     }
 
 
-def stack_train_pair_stream_view_advantages(batch: list[dict], device: torch.device) -> dict[str, torch.Tensor]:
-    """Stack per-StreamView scalar advantages across `batch`, keyed by `StreamView` name."""
+def stack_train_pair_scalars(batch: list[dict], key: str, device: torch.device) -> dict[str, torch.Tensor]:
+    """Stack one dict-valued scalar pair field (`advantage`, `timestep`, ...) across `batch`."""
     return {
-        stream_view_name: torch.tensor(
-            [float(pair["stream_view_advantages"][stream_view_name]) for pair in batch],
+        entry_name: torch.tensor(
+            [float(pair[key][entry_name]) for pair in batch],
             device=device,
             dtype=torch.float32,
         )
-        for stream_view_name in batch[0]["stream_view_advantages"]
+        for entry_name in batch[0][key]
     }
 
 

@@ -1,6 +1,7 @@
 """Convert DMD2 rollout samples, each stopped at its step i, into one train pair per sample."""
 
 from argparse import Namespace
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from miles.ray.data_conversion_hub import labels_rollout_shape, rollout_shape_labels
@@ -12,8 +13,8 @@ from miles.utils.types import DiTTrajectory, Sample
 def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
-    rewards: list[float] | dict[str, list[float]],
-    raw_rewards: list[float] | dict[str, list[float]],
+    rewards: Mapping[str, Sequence[float]],
+    raw_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """One pair per sample: per stream, the student's input ``x_i`` at the stop step ``i`` and its x0 prediction there.
 
