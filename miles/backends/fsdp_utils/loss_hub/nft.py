@@ -7,11 +7,11 @@ import functools
 import torch
 
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
-from miles.backends.fsdp_utils.metrics import emit_stream_mean, emit_stream_view_means
+from miles.backends.fsdp_utils.metrics import emit_stream_view_means
 from miles.streams.view import StreamView
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_scalars
+from miles.utils.train_data_utils import stack_train_pair_field
 
 
 def sample_noise(like: torch.Tensor, *, generator: torch.Generator | None = None) -> torch.Tensor:
@@ -44,7 +44,7 @@ def nft_batch(
     timesteps_for_model = {
         stream_name: config.process_sigma_as_timesteps_input(sigmas) for stream_name, sigmas in timesteps.items()
     }
-    advantage = stack_train_pair_scalars(batch, "advantage", device)
+    advantage = stack_train_pair_field(batch, "advantage", device)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]
@@ -245,10 +245,9 @@ def nft_loss_formula(
         )
         if kl_sum_by_stream:
             metrics.emit_mean("kl_loss", total=functools.reduce(torch.add, kl_sum_by_stream.values()), count=bsz)
-            for stream_name, stream_kl_sum in kl_sum_by_stream.items():
-                emit_stream_mean(
-                    metrics, "kl_loss", stream_name, streams=forward_streams, total=stream_kl_sum, count=bsz
-                )
+            if len(forward_streams) > 1:
+                for stream_name, stream_kl_sum in kl_sum_by_stream.items():
+                    metrics.emit_mean(f"kl_loss_{stream_name}", total=stream_kl_sum, count=bsz)
 
     return total_loss_sum
 

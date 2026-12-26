@@ -41,12 +41,6 @@ def load_builtin_rm(rm_type: str) -> Callable[..., Any]:
     return getattr(module, attr_name)
 
 
-def is_extended_rm_expression(raw: str | None) -> bool:
-    """Return True when `raw` uses linear-combination (`+`, `-`, `*`) or per-stream-view (`=`) syntax."""
-    text = (raw or "").strip()
-    return bool(text) and any(char in text for char in ("=", "+", "-", "*"))
-
-
 def parse_reward_weights(raw: str) -> dict[str, float]:
     """Parse a reward expression such as `"pickscore"`, `"1.0*pickscore+0.0*hps"`, or `"pickscore-0.2*ocr"`."""
     text = raw.strip()
@@ -100,39 +94,16 @@ def parse_rm_type_by_stream_view(raw: str | None) -> dict[str | None, dict[str, 
     return weights_by_stream_view
 
 
-def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence[str]) -> dict[str, dict[str, float]]:
-    """Resolve `--rm-type` into `{stream_view_name: {rm_name: weight}}`."""
+def _resolve_weights_by_stream_view(
+    raw: str | None,
+    stream_view_names: Sequence[str],
+) -> dict[str, dict[str, float]]:
     names = list(stream_view_names)
-    if args.loss_type == "sft_loss":
-        return {name: {} for name in names}
-
-    if args.custom_rm_path is not None:
-        if len(names) > 1 and args.reward_key is not None:
-            raise ValueError(
-                f"--reward-key={args.reward_key!r} selects one scalar across all views and cannot be combined with "
-                f"multiple stream views {names}; return per-view keys directly from --custom-rm-path"
-            )
-        if len(names) > 1 and args.eval_interval is not None and args.eval_reward_key is None:
-            raise ValueError(
-                "--eval-interval with multiple stream views and --custom-rm-path requires --eval-reward-key"
-            )
-        return {name: {} for name in names}
-
-    if args.reward_key is not None:
-        raise ValueError(
-            f"--reward-key={args.reward_key!r} is only valid with a dict-returning --custom-rm-path; "
-            f"built-in --rm-type={args.rm_type!r} computes stream-view rewards directly"
-        )
-
-    is_extended = is_extended_rm_expression(args.rm_type)
-    if is_extended and args.eval_interval is not None:
-        raise ValueError(f"--eval-interval is not yet supported with weighted or per-view --rm-type={args.rm_type!r}")
-
-    weights_by_stream_view = parse_rm_type_by_stream_view(args.rm_type)
+    weights_by_stream_view = parse_rm_type_by_stream_view(raw)
     if len(names) > 1 and (not weights_by_stream_view or None in weights_by_stream_view):
         raise ValueError(
             f"Multiple stream views {names} require explicit per-view --rm-type='<view>=...' assignments "
-            f"(or --stream-mode flatten for a shared reward), got --rm-type={args.rm_type!r}"
+            f"(or --stream-mode flatten for a shared reward), got --rm-type={raw!r}"
         )
     if weights_by_stream_view and None not in weights_by_stream_view:
         unknown = sorted(set(weights_by_stream_view) - set(names))
@@ -141,20 +112,37 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
         missing = [name for name in names if name not in weights_by_stream_view]
         if missing:
             raise ValueError(f"--rm-type missing reward assignment for stream view(s) {missing}; valid: {names}")
-
     for weights in weights_by_stream_view.values():
         for rm_name in weights:
             if rm_name not in BUILTIN_RM_TYPES:
                 raise ValueError(f"Unknown reward {rm_name!r} in --rm-type; valid: {sorted(BUILTIN_RM_TYPES)}")
 
     resolved = {name: dict(weights_by_stream_view.get(name, weights_by_stream_view.get(None, {}))) for name in names}
-    if is_extended:
-        scored_rms = {rm for weights in resolved.values() for rm in weights if rm != "none"}
-        for view, weights in resolved.items():
-            if view in scored_rms and weights != {view: 1.0}:
-                raise ValueError(
-                    f"Stream view {view!r} collides with built-in reward {view!r} in --rm-type={args.rm_type!r}"
-                )
+    scored_rms = {rm for weights in resolved.values() for rm in weights if rm != "none"}
+    for view, weights in resolved.items():
+        if view in scored_rms and weights != {view: 1.0}:
+            raise ValueError(f"Stream view {view!r} collides with built-in reward {view!r} in --rm-type={raw!r}")
+    return resolved
+
+
+def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence[str]) -> dict[str, dict[str, float]]:
+    """Resolve `--rm-type` into `{stream_view_name: {rm_name: weight}}`."""
+    names = list(stream_view_names)
+    if len(names) > 1 and args.reward_key is not None:
+        raise ValueError(
+            f"--reward-key={args.reward_key!r} selects one scalar across all views and cannot be combined with "
+            f"multiple stream views {names}"
+        )
+    if args.loss_type == "sft_loss" or args.custom_rm_path is not None:
+        return {name: {} for name in names}
+
+    resolved = _resolve_weights_by_stream_view(args.rm_type, names)
+    if args.reward_key is not None and any(resolved.values()):
+        valid_keys = {rm for weights in resolved.values() for rm in weights if rm != "none"} | set(names)
+        if args.reward_key not in valid_keys:
+            raise ValueError(
+                f"--reward-key={args.reward_key!r} must be one of {sorted(valid_keys)} for --rm-type={args.rm_type!r}"
+            )
     return resolved
 
 
@@ -165,13 +153,13 @@ def requires_decoded_media(args: Any) -> bool:
     return any(rm_name != "none" for weights in args.reward_weights_by_stream_view.values() for rm_name in weights)
 
 
-def _resolve_rm_type(args, sample: Sample) -> str:
+def _sample_metadata_rm_type(sample: Sample) -> str:
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
-    return (metadata.get("rm_type") or args.rm_type or "").strip()
+    return (metadata.get("rm_type") or "").strip()
 
 
 async def async_rm(args, sample: Sample, **kwargs):
-    rm_type = _resolve_rm_type(args, sample)
+    rm_type = _sample_metadata_rm_type(sample) or (args.rm_type or "").strip()
     if rm_type == "none":
         return 0.0
     return (await load_builtin_rm(rm_type)(args, [sample]))[0]
@@ -211,58 +199,57 @@ def create_colocated_reward_pools(args, placement_group, slots) -> list:
     return pools
 
 
-async def _score_builtin_by_sample_rm_type(args, samples: list[Sample]) -> list[Any]:
-    indices_by_rm: dict[str, list[int]] = {}
-    for idx, sample in enumerate(samples):
-        indices_by_rm.setdefault(_resolve_rm_type(args, sample), []).append(idx)
-    if len(indices_by_rm) == 1:
-        (sole_rm,) = indices_by_rm
-        return [0.0] * len(samples) if sole_rm == "none" else list(await load_builtin_rm(sole_rm)(args, samples))
-    rm_names = [rm for rm in indices_by_rm if rm != "none"]
-    batches = await asyncio.gather(
-        *(load_builtin_rm(rm)(args, [samples[i] for i in indices_by_rm[rm]]) for rm in rm_names)
-    )
-    out: list[Any] = [0.0] * len(samples)
-    for rm, batch in zip(rm_names, batches, strict=True):
-        for idx, score in zip(indices_by_rm[rm], batch, strict=True):
-            out[idx] = score
-    return out
-
-
 async def batched_async_rm(
     args,
     samples: list[Sample],
     **kwargs,
-) -> list[int | float | dict[str, float]]:
+) -> list[float | dict[str, float]]:
     if not samples:
         return []
     if args.custom_rm_path is not None:
         return await load_function(args.custom_rm_path)(args, samples, **kwargs)
-    if not is_extended_rm_expression(args.rm_type):
-        return await _score_builtin_by_sample_rm_type(args, samples)
 
-    for sample in samples:
-        if isinstance(sample.metadata, dict) and (sample.metadata.get("rm_type") or "").strip():
+    base_weights_by_view = args.reward_weights_by_stream_view
+    view_names = tuple(base_weights_by_view)
+    weights_per_sample = [
+        (
+            _resolve_weights_by_stream_view(override, view_names)
+            if (override := _sample_metadata_rm_type(sample))
+            else base_weights_by_view
+        )
+        for sample in samples
+    ]
+    indices_by_rm: dict[str, list[int]] = {}
+    for idx, weights_by_view in enumerate(weights_per_sample):
+        if any(not weights for weights in weights_by_view.values()):
             raise ValueError(
-                f"Per-sample metadata.rm_type={sample.metadata['rm_type']!r} cannot override "
-                f"weighted or per-view --rm-type={args.rm_type!r}"
+                "Sample has no reward configured; pass --rm-type, --custom-rm-path, or per-sample metadata.rm_type"
             )
-    weights_by_view = args.reward_weights_by_stream_view
-    rms = list(
-        dict.fromkeys(rm_name for weights in weights_by_view.values() for rm_name in weights if rm_name != "none")
+        for rm_name in dict.fromkeys(rm for weights in weights_by_view.values() for rm in weights if rm != "none"):
+            indices_by_rm.setdefault(rm_name, []).append(idx)
+
+    rm_names = list(indices_by_rm)
+    batches = await asyncio.gather(
+        *(
+            load_builtin_rm(rm)(
+                args,
+                samples if len(indices_by_rm[rm]) == len(samples) else [samples[i] for i in indices_by_rm[rm]],
+            )
+            for rm in rm_names
+        )
     )
-    batches = await asyncio.gather(*(load_builtin_rm(rm)(args, samples) for rm in rms))
-    batches_by_rm = dict(zip(rms, batches, strict=True))
+    scores_per_sample: list[dict[str, float]] = [{} for _ in samples]
+    for rm, batch in zip(rm_names, batches, strict=True):
+        for idx, score in zip(indices_by_rm[rm], batch, strict=True):
+            scores_per_sample[idx][rm] = float(score)
+
     return [
         {
-            **{rm: float(batches_by_rm[rm][i]) for rm in rms},
+            **raw_scores,
             **{
-                view: sum(
-                    weight * (0.0 if rm_name == "none" else float(batches_by_rm[rm_name][i]))
-                    for rm_name, weight in weights.items()
-                )
+                view: sum(weight * (0.0 if rm == "none" else raw_scores[rm]) for rm, weight in weights.items())
                 for view, weights in weights_by_view.items()
             },
         }
-        for i in range(len(samples))
+        for raw_scores, weights_by_view in zip(scores_per_sample, weights_per_sample, strict=True)
     ]

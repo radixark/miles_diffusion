@@ -25,7 +25,7 @@ from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
 from miles.rollout.rm_hub import resolve_reward_weights_by_stream_view
-from miles.streams.group import STREAM_FILTER_POLICIES, STREAM_MODES, build_joint_stream_group, build_stream_group
+from miles.streams.group import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_group
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -1774,8 +1774,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
                     "'1.0*pickscore-0.2*ocr' for penalty terms), or per-view assignments under --stream-mode "
                     "separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and "
-                    "skips decoding training rollouts when no active scorer reads media. Per-sample metadata.rm_type "
-                    "overrides plain scalar --rm-type only; ignored when --custom-rm-path is set."
+                    "skips decoding training rollouts when no active scorer reads media. Overridable per sample via "
+                    "metadata.rm_type; ignored when --custom-rm-path is set."
                 ),
             )
             for rm_type in ("custom_api", "openai_api"):
@@ -3463,14 +3463,13 @@ def miles_validate_args(args):
             "only stream-view losses (such as --loss-type nft or custom_loss with --custom-loss-function-path) "
             "consume them"
         )
-    args.stream_group = (
-        build_stream_group(
-            args.fsdp_supervised_streams,
-            mode=args.stream_mode,
-            raw_loss_weight=args.stream_loss_weight,
-        )
-        if supports_stream_views
-        else build_joint_stream_group(args.fsdp_supervised_streams)
+    stream_mode = (
+        args.stream_mode if supports_stream_views else ("flatten" if len(args.fsdp_supervised_streams) > 1 else None)
+    )
+    args.stream_group = build_stream_group(
+        args.fsdp_supervised_streams,
+        mode=stream_mode,
+        raw_loss_weight=args.stream_loss_weight,
     )
     if args.stream_filter_policy is not None:
         if args.stream_filter_policy not in STREAM_FILTER_POLICIES:

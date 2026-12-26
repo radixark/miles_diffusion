@@ -77,15 +77,15 @@ async def test_dover_passes_video_tensors_and_records_its_queue(monkeypatch):
 async def test_batch_dispatch_and_metadata_override_preserve_order(monkeypatch):
     dover_rm = AsyncMock(return_value=[0.2, 0.8])
     monkeypatch.setattr(dover_module, "dover_rm", dover_rm)
-    args = Namespace(custom_rm_path=None, rm_type="dover")
+    args = Namespace(custom_rm_path=None, rm_type="dover", reward_weights_by_stream_view={"visual": {"dover": 1.0}})
     samples = [Sample(), Sample()]
-    assert await batched_async_rm(args, samples) == [0.2, 0.8]
+    assert await batched_async_rm(args, samples) == [{"dover": 0.2, "visual": 0.2}, {"dover": 0.8, "visual": 0.8}]
     dover_rm.assert_awaited_once_with(args, samples)
 
     dover_rm.return_value = [0.2]
     monkeypatch.setattr(pickscore_module, "pickscore_rm", AsyncMock(return_value=[0.9]))
     samples[1].metadata = {"rm_type": "pickscore"}
-    assert await batched_async_rm(args, samples) == [0.2, 0.9]
+    assert await batched_async_rm(args, samples) == [{"dover": 0.2, "visual": 0.2}, {"pickscore": 0.9, "visual": 0.9}]
 
 
 def test_colocated_dover_pool_uses_the_managers_shared_slots(monkeypatch):
