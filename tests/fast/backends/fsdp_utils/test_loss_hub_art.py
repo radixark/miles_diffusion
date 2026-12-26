@@ -331,7 +331,7 @@ def _rank_pairs():
                 "sample_index": 10 + position,
                 "prompt": f"prompt {position // 4}",
                 "raw_reward": reward,
-                "view_raw_rewards": {STREAM: reward},
+                "view_rewards": {STREAM: reward},
                 # The opposite sign: a direction taken from the advantages would point down the reward.
                 "advantage": -reward,
                 "next_latent": {STREAM: torch.randn(*LATENT, generator=generator), OTHER: torch.tensor(math.nan)},

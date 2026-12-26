@@ -87,7 +87,7 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
     guidance_by_view = {
         view.name: reward_guidance(
             view.cat_tensor(final_x0_by_stream),
-            torch.tensor([float(sample[0]["view_raw_rewards"][view.name]) for sample in samples]),
+            torch.tensor([float(sample[0]["view_rewards"][view.name]) for sample in samples]),
             args.n_samples_per_prompt,
         )
         for view in group.views
