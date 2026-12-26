@@ -7,24 +7,24 @@ __all__ = ["check_reward_nonzero_std"]
 
 
 def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
-    view_names = tuple(args.reward_specs) or (args.primary_stream,)
-    is_multi_view = len(view_names) > 1
-    nonzero_by_view: dict[str, bool] = {}
+    stream_view_names = tuple(args.reward_specs) or (args.primary_stream,)
+    is_multi_stream_view = len(stream_view_names) > 1
+    nonzero_by_stream_view: dict[str, bool] = {}
     zero_reasons: list[str] = []
-    for view_name in view_names:
-        rewards = [sample.get_view_reward(args, view_name) for sample in samples]
+    for stream_view_name in stream_view_names:
+        rewards = [sample.get_stream_view_reward(args, stream_view_name) for sample in samples]
         nonzero = bool(torch.tensor(rewards, dtype=torch.float).std() > 0.0)
-        nonzero_by_view[view_name] = nonzero
+        nonzero_by_stream_view[stream_view_name] = nonzero
         if not nonzero:
             rounded = round(rewards[0], 1)
-            zero_reasons.append(f"{view_name}:{rounded}" if is_multi_view else str(rounded))
-    policy = args.stream_filter_policy if is_multi_view else "any"
+            zero_reasons.append(f"{stream_view_name}:{rounded}" if is_multi_stream_view else str(rounded))
+    policy = args.stream_filter_policy if is_multi_stream_view else "any"
     if policy == "all":
-        keep = all(nonzero_by_view.values())
+        keep = all(nonzero_by_stream_view.values())
     elif policy == "primary":
-        keep = nonzero_by_view[args.primary_stream]
+        keep = nonzero_by_stream_view[args.primary_stream]
     else:
-        keep = any(nonzero_by_view.values())
+        keep = any(nonzero_by_stream_view.values())
     return DynamicFilterOutput(
         keep=keep,
         reason=None if keep else f"zero_std_{','.join(zero_reasons)}",

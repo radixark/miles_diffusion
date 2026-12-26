@@ -289,12 +289,12 @@ declares `required_media` and implements `score_batch(outputs: list[GeneratedMed
 
 ### `--custom-reward-post-process-path`
 
-Replace GRPO advantage computation in
+Replace GRPO advantage normalization in
 `RolloutManager._post_process_rewards`.
 
 ```python
 def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
-    # Returns (rewards_by_view, advantages_by_view)
+    # Returns (raw_rewards_by_stream_view, rewards_by_stream_view)
     ...
 ```
 

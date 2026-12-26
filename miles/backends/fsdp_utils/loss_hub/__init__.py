@@ -26,6 +26,7 @@ from miles.utils.misc import load_function
 
 __all__ = [
     "LOSS_HOOKS",
+    "NFT_STREAM_VIEW_METRIC_KEYS",
     "DiffusionLossContext",
     "LossHooks",
     "PreparedBatch",
@@ -58,10 +59,10 @@ class LossHooks:
     train_output: Callable[[DiffusionLossContext, list, list], Any] | None = None
     recompute_old: bool = False
     supports_stream_views: bool = False
-    view_metric_keys: tuple[str, ...] = ()
+    stream_view_metric_keys: tuple[str, ...] = ()
 
 
-NFT_VIEW_METRIC_KEYS = (
+NFT_STREAM_VIEW_METRIC_KEYS = (
     "nft_loss",
     "nft_loss_per_pair",
     "nft_r_mean",
@@ -79,7 +80,7 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
         prepare_nft_batch,
         nft_loss_formula,
         supports_stream_views=True,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     ),
     ("sft_loss", "actor"): LossHooks(prepare_sft_batch, sft_loss_formula),
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
@@ -108,12 +109,12 @@ def get_loss_hooks(args: Namespace, role: str) -> LossHooks:
     flow_grpo_hooks = LOSS_HOOKS[("policy_loss", "actor")]
     prepare = load_function(args.custom_prepare_train_batch_path)
     formula = load_function(args.custom_loss_function_path)
-    custom_view_keys = tuple(vars(formula).get("view_metric_keys", ())) if formula is not None else ()
+    custom_stream_view_keys = tuple(vars(formula).get("stream_view_metric_keys", ())) if formula is not None else ()
     return LossHooks(
         prepare=flow_grpo_hooks.prepare if prepare is None else prepare,
         formula=flow_grpo_hooks.formula if formula is None else formula,
         train_input=load_function(args.custom_train_input_postprocess_path),
         train_output=load_function(args.custom_train_output_function_path),
         supports_stream_views=True,
-        view_metric_keys=custom_view_keys,
+        stream_view_metric_keys=custom_stream_view_keys,
     )

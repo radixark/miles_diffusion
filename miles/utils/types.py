@@ -154,8 +154,8 @@ class Sample:
 
     # Scalar from single RM, raw dict from dict-returning RM, or {rm_name: score} when multiple RMs run.
     reward: float | dict[str, Any] | None = None
-    # Per-view scalar rewards populated by route_rewards via linear combination, keyed by StreamView.name.
-    view_rewards: dict[str, float] = field(default_factory=dict)
+    # Per-StreamView scalar rewards populated by route_rewards via linear combination, keyed by StreamView.name.
+    stream_view_rewards: dict[str, float] = field(default_factory=dict)
 
     class Status(Enum):
         PENDING = "pending"
@@ -196,16 +196,16 @@ class Sample:
     def get_reward_value(self, args: Namespace) -> float:
         return self.reward if not args.reward_key else self.reward[args.reward_key]
 
-    def get_view_reward(self, args: Namespace, view_name: str) -> float:
-        if view_name in self.view_rewards:
-            return self.view_rewards[view_name]
+    def get_stream_view_reward(self, args: Namespace, stream_view_name: str) -> float:
+        if stream_view_name in self.stream_view_rewards:
+            return self.stream_view_rewards[stream_view_name]
         if not isinstance(self.reward, dict):
             return float(self.reward)
-        spec = args.reward_specs.get(view_name)
-        for key in (None if spec is None else spec.reward_key, args.reward_key, view_name):
+        spec = args.reward_specs.get(stream_view_name)
+        for key in (None if spec is None else spec.reward_key, args.reward_key, stream_view_name):
             if key and key in self.reward:
                 return float(self.reward[key])
-        raise KeyError(f"Reward dict keys {sorted(self.reward)} contain no entry for view {view_name!r}")
+        raise KeyError(f"Reward dict keys {sorted(self.reward)} contain no entry for stream view {stream_view_name!r}")
 
     @property
     def generated_media(self) -> GeneratedMedia:

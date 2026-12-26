@@ -2130,9 +2130,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Replace `RolloutManager._post_process_rewards` (reward-to-advantage post-processing). "
+                    "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
                     "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
-                    "returning `(rewards_by_view, advantages_by_view)`."
+                    "returning `(raw_rewards_by_stream_view, rewards_by_stream_view)`."
                 ),
             )
             return parser
@@ -3479,8 +3479,8 @@ def miles_validate_args(args):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
-    supports_views = loss_supports_stream_views(args.loss_type)
-    if not supports_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
+    supports_stream_views = loss_supports_stream_views(args.loss_type)
+    if not supports_stream_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
         raise ValueError(
             f"--stream-mode and --stream-loss-weight are not supported for --loss-type {args.loss_type!r}; "
             "only stream-view losses (such as --loss-type nft or custom_loss) consume them"
@@ -3489,7 +3489,7 @@ def miles_validate_args(args):
     if (
         len(args.fsdp_supervised_streams) > 1
         and effective_mode is None
-        and (not supports_views or args.loss_type == "custom_loss")
+        and (not supports_stream_views or args.loss_type == "custom_loss")
     ):
         effective_mode = "flatten"
     args.stream_group = build_stream_group(

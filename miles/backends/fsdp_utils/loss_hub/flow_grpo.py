@@ -19,7 +19,7 @@ from miles.utils.metric_buffer import MetricBuffer
 from miles.utils.train_data_utils import (
     stack_train_pair_field,
     stack_train_pair_rollout_debug,
-    stack_train_pair_view_advantages,
+    stack_train_pair_stream_view_advantages,
 )
 
 if TYPE_CHECKING:
@@ -78,12 +78,12 @@ def flow_grpo_batch(
         dtype=torch.float32,
     )
     advantage = torch.clamp(advantage, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
-    view_advantages = (
+    stream_view_advantages = (
         {
             name: torch.clamp(vals, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
-            for name, vals in stack_train_pair_view_advantages(batch, device).items()
+            for name, vals in stack_train_pair_stream_view_advantages(batch, device).items()
         }
-        if "view_advantages" in batch[0]
+        if "stream_view_advantages" in batch[0]
         else {}
     )
 
@@ -145,7 +145,7 @@ def flow_grpo_batch(
         neg_cond=neg_cond,
         joint_cond=joint_cond,
         advantage=advantage,
-        view_advantages=view_advantages,
+        stream_view_advantages=stream_view_advantages,
         extras={
             "next_latents": next_latents,
             "sigmas": sigmas,

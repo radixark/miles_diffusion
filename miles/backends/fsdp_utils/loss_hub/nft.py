@@ -8,7 +8,7 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, Prepa
 from miles.streams.view import StreamView
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_view_advantages
+from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_stream_view_advantages
 
 
 def sample_noise(like: torch.Tensor, *, generator: torch.Generator | None = None) -> torch.Tensor:
@@ -49,7 +49,7 @@ def nft_batch(
         stream_name: config.process_sigma_as_timesteps_input(sigmas) for stream_name, sigmas in timesteps.items()
     }
     advantage = torch.tensor([float(pair["advantage"]) for pair in batch], device=device, dtype=torch.float32)
-    view_advantages = stack_train_pair_view_advantages(batch, device)
+    stream_view_advantages = stack_train_pair_stream_view_advantages(batch, device)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]
@@ -80,7 +80,7 @@ def nft_batch(
         neg_cond=None,
         joint_cond=None,
         advantage=advantage,
-        view_advantages=view_advantages,
+        stream_view_advantages=stream_view_advantages,
         extras={"x0": x0_by_stream},
     )
 
@@ -173,11 +173,11 @@ def nft_loss_formula(
     total_loss_sum: torch.Tensor | None = None
     total_kl_sum: torch.Tensor | None = None
 
-    for view, view_adv, suffix in args.stream_group.iter_views(prepared.view_advantages):
+    for view, stream_view_adv, suffix in args.stream_group.iter_views(prepared.stream_view_advantages):
         x0 = view.cat_tensor(x0_by_stream)
         xt = view.cat_tensor(prepared.latents)
         t_exp = view.cat_broadcast(prepared.timesteps, x0_by_stream)
-        r = nft_r_from_advantages(view_adv, adv_clip_max=adv_clip_max)
+        r = nft_r_from_advantages(stream_view_adv, adv_clip_max=adv_clip_max)
         pos_loss, neg_loss = nft_branch_losses(
             view=view,
             x0=x0,
@@ -221,9 +221,9 @@ def nft_loss_formula(
             metrics.emit_mean(f"nft_r_mean{tag}", total=r.sum(), count=bsz)
             metrics.emit_mean(f"nft_pos_loss{tag}", total=pos_loss.sum(), count=bsz)
             metrics.emit_mean(f"nft_neg_loss{tag}", total=neg_loss.sum(), count=bsz)
-            metrics.emit_mean(f"nft_adv_mean{tag}", total=view_adv.sum(), count=bsz)
+            metrics.emit_mean(f"nft_adv_mean{tag}", total=stream_view_adv.sum(), count=bsz)
             metrics.emit_mean(f"nft_t_mean{tag}", total=t_view.sum(), count=bsz)
-            metrics.emit_mean(f"adv_abs_mean{tag}", total=view_adv.abs().sum(), count=bsz)
+            metrics.emit_mean(f"adv_abs_mean{tag}", total=stream_view_adv.abs().sum(), count=bsz)
 
     assert total_loss_sum is not None
     with torch.no_grad():
