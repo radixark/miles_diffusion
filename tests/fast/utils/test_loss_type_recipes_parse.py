@@ -526,8 +526,8 @@ def test_stream_mode_and_filter_policy_validation(parse):
         parse(ARGV_BY_LOSS_TYPE["nft"] + dyn_filter + " --stream-filter-policy any")
 
 
-def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
-    """H3 t2va opts into multistream NFT while H3 ref2va keeps its Flow-GRPO / DMD2 restriction."""
+def test_h3_t2va_accepts_multistream_nft_and_art_and_ref2va_rejects_them(monkeypatch):
+    """H3 t2va opts into multistream NFT and ART while H3 ref2va keeps its Flow-GRPO / DMD2 restriction."""
 
     def run_real(argv: str) -> Namespace:
         monkeypatch.setattr(sys, "argv", shlex.split(argv))
