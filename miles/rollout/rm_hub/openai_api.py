@@ -6,12 +6,18 @@ import json
 import math
 import os
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
 from miles.utils.api_rm_config import OpenAIImageRewardConfig
-from miles.utils.processing_utils import encode_image_as_png_data_url, generated_output_to_rgb_hwc_uint8_frames
+from miles.utils.output_store import StoredTensor
+from miles.utils.processing_utils import (
+    encode_image_as_png_data_url,
+    generated_output_to_rgb_hwc_uint8_frames,
+    sample_frame_indices,
+)
 from miles.utils.types import GeneratedMedia, Sample
 
 from .api import ApiRewardActor, AsyncApiRewardPool
@@ -37,7 +43,8 @@ _RESPONSE_FORMAT = {
 
 
 class OpenAIImageRewardActor(ApiRewardActor):
-    """Score prompt/image pairs using the OpenAI-compatible Chat Completions API."""
+    """Score a prompt with its image, or with sampled frames of its video, using the OpenAI-compatible Chat
+    Completions API."""
 
     required_media = frozenset({"visual"})
 
@@ -53,19 +60,23 @@ class OpenAIImageRewardActor(ApiRewardActor):
         )
 
     def build_request(self, output: GeneratedMedia, prompt: str) -> dict[str, Any]:
-        (frame,) = generated_output_to_rgb_hwc_uint8_frames(output.visual, None, round_normalized=True)
-        image = Image.fromarray(frame)
+        num_frames = self.config.num_frames
+        if num_frames is None and output.visual.ndim == 4 and output.visual.shape[1] > 1:
+            raise ValueError(
+                f"The OpenAI API reward got a video of {output.visual.shape[1]} frames: set num_frames in its config "
+                "to score evenly spaced frames"
+            )
+        # In temporal order, so a rubric can refer to the frames as one clip.
+        frames = generated_output_to_rgb_hwc_uint8_frames(output.visual, num_frames, round_normalized=True)
+        images = [
+            {"type": "image_url", "image_url": {"url": encode_image_as_png_data_url(Image.fromarray(frame))}}
+            for frame in frames
+        ]
         return {
             "model": self.config.model,
             "messages": [
                 {"role": "system", "content": self.config.prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": encode_image_as_png_data_url(image)}},
-                    ],
-                },
+                {"role": "user", "content": [{"type": "text", "text": prompt}, *images]},
             ],
             "response_format": _RESPONSE_FORMAT,
         }
@@ -91,6 +102,16 @@ class AsyncOpenAIPool(AsyncApiRewardPool):
 
 async def openai_api_rm(args, samples: Sequence[Sample], **kwargs) -> list[float]:
     pool = AsyncOpenAIPool(args)
-    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], [s.prompt for s in samples])
+    # pick num_frames here so only the scored frames cross the object store; a stored output is not here to pick
+    # from, so its actor picks them
+    num_frames = args._openai_api_rm_config.actor_kwargs.get("num_frames")
+    outputs = []
+    for sample in samples:
+        output = sample.generated_media
+        if num_frames is not None and not isinstance(output.visual, StoredTensor):
+            frame_indices = sample_frame_indices(output.visual.shape[1], num_frames)
+            output = replace(output, visual=output.visual[:, frame_indices])
+        outputs.append(output)
+    scores, max_queue_depth = await pool.score(outputs, [s.prompt for s in samples])
     record_reward_queue_depth(samples, "openai_api", max_queue_depth)
     return scores

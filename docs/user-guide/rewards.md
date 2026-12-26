@@ -415,8 +415,16 @@ taken as the `actor_kwargs` of the default actor.
 OpenAI-compatible Chat Completions endpoint, with the config `prompt` as the system rubric, and asks
 for a JSON `score`. Its kwargs are `model` and `api_key_env` (required), `base_url`, `prompt` or
 `prompt_path` (resolved relative to the config file, not allowed in an inline `base64:` config; with neither, a
-built-in 0–4 rubric is used), `score_min` / `score_max` (default 0 / 4), and `timeout_s`; scores outside that range
-raise. It accepts image outputs only (one frame).
+built-in 0–4 rubric is used), `score_min` / `score_max` (default 0 / 4; a score outside that range raises),
+`timeout_s`, and `num_frames`.
+
+By default it accepts image outputs only (one frame) and rejects a video before any request is sent. With
+`num_frames: N` it scores a video on up to `N` evenly spaced frames, picked the way `--pickscore-num-frames` picks
+them (`1` takes the middle frame) and sent in temporal order as the images of one request, for one score per clip.
+Two differences from PickScore: an unset `num_frames` does not mean every frame, and the frames are not scored one
+by one. `num_frames` needs a `prompt` of its own, since the built-in rubric describes a single image. Each frame
+is a full-resolution PNG, so keep `N` within the endpoint's request size and images-per-request limits, and
+`timeout_s` above the time such a request takes.
 
 An `ApiRewardActor` subclass declares `required_media`, the `GeneratedMedia` fields its requests use
 (`OpenAIImageRewardActor`: `frozenset({"visual"})`), and its `build_request(output, prompt)` receives only those; a pool
