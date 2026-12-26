@@ -87,10 +87,12 @@ def launch_server_process(
     )
     p.start()
 
-    _wait_server_healthy(
-        base_url=server_args.url(),
-        is_process_alive=lambda: p.is_alive(),
-    )
+    # Only the engine's first node serves HTTP; it is healthy once the workers of every node have joined it.
+    if server_args.node_rank == 0:
+        _wait_server_healthy(
+            base_url=server_args.url(),
+            is_process_alive=lambda: p.is_alive(),
+        )
 
     return p
 
@@ -122,8 +124,6 @@ class SGLangDiffusionEngine(RayActor):
         self.base_gpu_id = base_gpu_id
 
     def init(self, dist_init_addr, port, nccl_port, host=None):
-        # SGL-D runs single-node per engine; accept dist_init_addr for caller compat, then drop.
-        del dist_init_addr
         self.router_ip = self.args.sglang_router_ip
         self.router_port = self.args.sglang_router_port
 
@@ -146,6 +146,8 @@ class SGLangDiffusionEngine(RayActor):
             host=host,
             port=port,
             nccl_port=nccl_port,
+            dist_init_addr=dist_init_addr,
+            node_rank=self.rank % _nodes_per_engine(self.args),
         )
 
         self.node_rank = server_args_dict.get("node_rank", 0)
@@ -183,7 +185,7 @@ class SGLangDiffusionEngine(RayActor):
     def _pin_to_assigned_gpu(self):
         if self.base_gpu_id is None:
             return
-        span = self.args.rollout_num_gpus_per_engine
+        span = min(self.args.rollout_num_gpus_per_engine, self.args.num_gpus_per_node)
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
         if not cvd:
             # No ambient device list (full-node multi-node ray start): pin to the physical GPUs.
@@ -363,7 +365,11 @@ class SGLangDiffusionEngine(RayActor):
         self.shutdown()
 
 
-def _compute_server_args(args, host, port, nccl_port):
+def _nodes_per_engine(args) -> int:
+    return max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
+
+
+def _compute_server_args(args, host, port, nccl_port, dist_init_addr=None, node_rank=0):
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     # Only set fields SGL-D's ServerArgs actually accepts. GPU pinning is done
@@ -376,7 +382,7 @@ def _compute_server_args(args, host, port, nccl_port):
         "nccl_port": nccl_port,
         # Distinct per engine so concurrent settle_port() probes don't race on the default.
         "master_port": nccl_port + 10000 if nccl_port is not None else None,
-        # SGL-D runs one worker per num_gpus; tp_size * sp_degree splits that span.
+        # SGL-D runs one worker per num_gpus, across all the engine's nodes; tp_size * sp_degree splits that span.
         "num_gpus": args.rollout_num_gpus_per_engine,
         "tp_size": args.sglang_tp_size,
         "sp_degree": args.sglang_sp_degree,
@@ -387,6 +393,11 @@ def _compute_server_args(args, host, port, nccl_port):
         # offload by the startup free memory, and its layerwise DiT offload breaks TP>1 full-weight sync.
         "performance_mode": "manual",
     }
+
+    nodes_per_engine = _nodes_per_engine(args)
+    if nodes_per_engine > 1:
+        # Every node of the engine launches its own share of the workers and joins them at dist_init_addr.
+        kwargs.update(nnodes=nodes_per_engine, node_rank=node_rank, dist_init_addr=dist_init_addr)
 
     if getattr(args, "diffusion_flow_shift", None) is not None:
         kwargs["flow_shift"] = float(args.diffusion_flow_shift)
