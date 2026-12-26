@@ -27,6 +27,7 @@ from miles.utils.train_data_utils import (
 )
 
 from . import checkpoint
+from .decoder_hub import create_trainer_decoder
 from .device_move import move_model, move_optimizer, sleep_frozen_model, wake_up_frozen_model
 from .diffusion_update_weight_utils import (
     DiffusionUpdateWeightFromDistributed,
@@ -265,6 +266,7 @@ class FSDPTrainRayActor(TrainRayActor):
         checkpoint.finalize_load(self, checkpoint_payload)
         self._actor_weights_on_gpu = True
         self._train_state_on_gpu = True
+        self._trainer_decoder = None
 
         if self.args.offload_train:
             self.sleep()
@@ -351,6 +353,37 @@ class FSDPTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
     @timer
+    def _decode_trainer_rollout_batch(
+        self,
+        local_tasks: list,
+        results: list[TrainerRolloutResult],
+        final_latents_by_sample: dict[int, dict[str, torch.Tensor]],
+        *,
+        device: torch.device,
+    ) -> None:
+        """Lazily load and run the family VAE decoder once per batch (CPU -> GPU -> CPU)."""
+        task_by_index = {task.sample_index: task for task in local_tasks}
+        decode_entries: list[tuple[TrainerRolloutResult, Any, dict[str, torch.Tensor]]] = []
+        for result in results:
+            task = task_by_index[result.sample_index]
+            if task.decode_media:
+                decode_entries.append((result, task, final_latents_by_sample[result.sample_index]))
+        if not decode_entries:
+            return
+        if self._trainer_decoder is None:
+            self._trainer_decoder = create_trainer_decoder(self.args)
+        decoded_outputs = self._trainer_decoder.decode_batch(
+            [(task, latents) for _res, task, latents in decode_entries],
+            device=device,
+            video_dtype=self.args.rollout_video_dtype,
+        )
+        for (result, _task, _latents), (media, elapsed_s) in zip(decode_entries, decoded_outputs, strict=True):
+            result.generated_output = media.visual
+            result.generated_audio = media.audio
+            result.audio_sample_rate = media.audio_sample_rate
+            result.decode_time_s = elapsed_s
+
+    @timer
     def rollout_denoise(
         self,
         dp_shard_refs: list[Any],
@@ -381,7 +414,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 for ctx_mgr in eval_contexts:
                     ctx_mgr.__enter__()
                 try:
-                    results = run_trainer_rollout_denoise(
+                    results, final_latents_by_sample = run_trainer_rollout_denoise(
                         local_tasks=local_tasks,
                         fallback_task=fallback_task,
                         args=self.args,
@@ -393,12 +426,14 @@ class FSDPTrainRayActor(TrainRayActor):
                         ),
                         device=device,
                         distributed=True,
+                        return_final_latents=True,
                     )
                 finally:
                     for ctx_mgr in reversed(eval_contexts):
                         ctx_mgr.__exit__(None, None, None)
         finally:
             if offload_after:
+                # Sleep actor DiT BEFORE waking VAE so peak GPU memory is max(DiT, VAE), not DiT + VAE.
                 self._sleep_after_rollout()
             elif (
                 self.args.offload_train
@@ -410,6 +445,18 @@ class FSDPTrainRayActor(TrainRayActor):
                 # Keep actor weights hot for immediate train(), return EMA until wake_up() restores full train state.
                 move_optimizer(self.ema_optimizer, "cpu")
                 clear_memory()
+
+        # Decode on sp_rank == 0 only (every SP rank holds the same full final latents, avoiding redundant work).
+        any_decode = any(task.decode_media for task in local_tasks)
+        if any_decode and sp_rank == 0:
+            self._decode_trainer_rollout_batch(
+                local_tasks,
+                results,
+                final_latents_by_sample,
+                device=device,
+            )
+        # Ensure every rank has returned its VAE to CPU before colocated RM or next trainer group wakes.
+        dist.barrier(group=get_gloo_group())
 
         return results if sp_rank == 0 else None
 

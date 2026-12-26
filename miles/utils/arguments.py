@@ -2634,15 +2634,20 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
             f"--rollout-denoise-backend trainer requires --rollout-function-path in {list(allowed_rollout_fns)}, "
             f"got {args.rollout_function_path!r}"
         )
-    if args.rm_type != "none" or args.custom_rm_path is not None or args.eval_interval is not None:
-        raise ValueError(
-            "--rollout-denoise-backend trainer does not yet support trainer-side VAE decoding for reward models "
-            "or online evaluation; use --rm-type none without --custom-rm-path or --eval-interval"
-        )
     args.rollout_skips_dit = True
     encode_uses_vae = cfg_cls.rollout_encode_uses_vae(args)
     args.rollout_skips_vae = not encode_uses_vae
     args.rollout_skips_vae_decoder = encode_uses_vae and cfg_cls.supports_skip_vae_decoder_load
+    needs_trainer_decode = args.rm_type != "none" or args.custom_rm_path is not None or args.eval_interval is not None
+    if needs_trainer_decode:
+        from miles.backends.fsdp_utils.decoder_hub import has_trainer_decoder, registered_trainer_decoders
+
+        if not has_trainer_decoder(args.diffusion_model_family):
+            raise ValueError(
+                f"--rollout-denoise-backend trainer needs a trainer-side VAE decoder for model family "
+                f"{args.diffusion_model_family!r} (required by reward model or online eval); "
+                f"supported decoders: {list(registered_trainer_decoders())}"
+            )
 
 
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
