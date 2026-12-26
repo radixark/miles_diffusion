@@ -17,7 +17,6 @@ from tqdm import tqdm
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.rm_hub.router import requires_decoded_media, route_rewards
 from miles.rollout.shape_strategy_hub import RolloutShape
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
@@ -34,7 +33,7 @@ from miles.utils.output_store import StoredTensor, StoredTensorReader, connect_o
 from miles.utils.tracking_utils import logs_rollout_media
 from miles.utils.types import Sample
 
-from .rm_hub import batched_async_rm
+from .rm_hub import batched_async_rm, requires_decoded_media
 
 __all__ = ["generate_rollout"]
 
@@ -388,7 +387,7 @@ async def generate_and_rm_microgroup(
     # calculate the reward for the microgroup
     st = hooks.StageTimer()
     with st.stage("reward"):
-        rewards = await route_rewards(args, microgroup, evaluation=evaluation, batched_rm_fn=batched_async_rm)
+        rewards = await batched_async_rm(args, microgroup)
     st.attach(microgroup)
     for sample, reward in zip(microgroup, rewards, strict=True):
         sample.reward = reward
@@ -504,7 +503,7 @@ async def generate_and_rm_group(
 
     # for the rm that need the whole group, we will do the rm here
     if args.group_rm:
-        rewards = await route_rewards(args, group, evaluation=evaluation, batched_rm_fn=batched_async_rm)
+        rewards = await batched_async_rm(args, group)
         for sample, reward in zip(group, rewards, strict=False):
             sample.reward = reward
         await release_generated_outputs(state, group)

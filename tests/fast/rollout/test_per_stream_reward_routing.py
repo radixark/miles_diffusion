@@ -1,4 +1,4 @@
-"""Single RM registry, per-stream-view reward weight parsing, and unified dict `sample.reward` routing.
+"""Single RM registry, per-stream-view reward weight parsing, and `batched_async_rm` union routing.
 
     CLI flags (--rm-type)
         │
@@ -9,13 +9,13 @@
     requires_decoded_media ────────────────────────────► [2] test_requires_decoded_media_training_only
         │                                                    all-none skips decode; active / 0-weight monitor keeps decode
         ▼
-    route_rewards -> sample.reward (scalar for plain single RM; flat dict of raw RMs + per-view entries otherwise)
-        ├── union dedup, 0/neg weights, rm:key, eval ──► [3] test_two_step_union_scoring_and_linear_combination
+    batched_async_rm -> sample.reward (scalar for plain single RM; flat dict of raw RMs + per-view entries otherwise)
+        ├── union dedup, 0/neg weights, rm:key, eval ──► [3] test_batched_async_rm_union_scoring_and_linear_combination
         ├── per-sample metadata.rm_type batching ──────► [4] test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended
         └── custom multi-metric dict linear comb ──────► [5] test_custom_rm_dict_supports_per_stream_view_linear_combination
         │
         ▼
-    normalize_rewards_by_stream_view & filter & logging
+    RolloutManager._post_process_rewards & filter & logging
         ├── always-dict normalization + custom hook ───► [6] test_always_dict_normalization_filter_and_custom_post_process
         └── component & eval logging from sample.reward► [7] test_rollout_and_eval_component_logging_from_sample_reward
 """
@@ -35,13 +35,14 @@ from miles.ray.rollout import (
     _log_eval_rollout_data,
     _log_rollout_reward_stats,
 )
+from miles.rollout import rm_hub
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
-from miles.rollout.rm_hub import BUILTIN_RM_TYPES, BUILTIN_RMS
-from miles.rollout.rm_hub.router import (
-    normalize_rewards_by_stream_view,
+from miles.rollout.rm_hub import (
+    BUILTIN_RM_TYPES,
+    BUILTIN_RMS,
+    batched_async_rm,
     requires_decoded_media,
     resolve_reward_weights_by_stream_view,
-    route_rewards,
 )
 from miles.utils.types import Sample
 
@@ -106,25 +107,30 @@ def test_requires_decoded_media_training_only():
     assert requires_decoded_media(_args(loss_type="dmd2", rm_type="pickscore")) is True
 
 
-def test_two_step_union_scoring_and_linear_combination():
+def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
     """Catches duplicate RM calls, missing monitor/subkey entries in sample.reward, or wrong 0/negative/subkey sums."""
     calls: list[str] = []
+    scores = {
+        "pickscore": [2.0, 3.0],
+        "ocr": [0.4, 0.8],
+        "audiobox": [{"ce": 4.0, "pq": 6.0}, {"ce": 5.0, "pq": 7.0}],
+        "hps": [0.3, 0.5],
+    }
 
-    async def fake_rm(rm_args, samples, *, rm_type=None):
-        calls.append(rm_type)
-        scores = {
-            "pickscore": [2.0, 3.0],
-            "ocr": [0.4, 0.8],
-            "audiobox": [{"ce": 4.0, "pq": 6.0}, {"ce": 5.0, "pq": 7.0}],
-            "hps": [0.3, 0.5],
-        }
-        return scores[rm_type][: len(samples)]
+    def fake_load_builtin_rm(rm_type: str):
+        async def scorer(rm_args, samples):
+            calls.append(rm_type)
+            return scores[rm_type][: len(samples)]
+
+        return scorer
+
+    monkeypatch.setattr(rm_hub, "load_builtin_rm", fake_load_builtin_rm)
 
     args = _args(rm_type="visual=1.0*pickscore-0.5*ocr+0.0*hps,audio=0.25*pickscore+0.5*audiobox:ce+0.25*audiobox:pq")
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, ("visual", "audio"))
     samples = [Sample(prompt="p0"), Sample(prompt="p1")]
 
-    routed = asyncio.run(route_rewards(args, samples, batched_rm_fn=fake_rm))
+    routed = asyncio.run(batched_async_rm(args, samples))
     for sample, reward in zip(samples, routed, strict=True):
         sample.reward = reward
 
@@ -144,7 +150,7 @@ def test_two_step_union_scoring_and_linear_combination():
     calls.clear()
     eval_args = _args(loss_type="dmd2", rm_type="0.5*pickscore+0.5*audiobox:ce")
     eval_samples = [Sample(prompt="e0"), Sample(prompt="e1")]
-    eval_routed = asyncio.run(route_rewards(eval_args, eval_samples, evaluation=True, batched_rm_fn=fake_rm))
+    eval_routed = asyncio.run(batched_async_rm(eval_args, eval_samples))
     for sample, reward in zip(eval_samples, eval_routed, strict=True):
         sample.reward = reward
     assert calls == ["pickscore", "audiobox"]
@@ -157,13 +163,18 @@ def test_two_step_union_scoring_and_linear_combination():
     assert eval_samples[0].get_reward_value(eval_args, evaluation=True) == pytest.approx(3.0)
 
 
-def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended():
+def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypatch):
     """Catches broken metadata.rm_type routing on scalar/unset --rm-type or silent override on extended --rm-type."""
-    seen: list[tuple[str | None, list[str]]] = []
+    seen: list[tuple[str, list[str]]] = []
 
-    async def fake_rm(rm_args, samples, *, rm_type=None):
-        seen.append((rm_type, [s.prompt for s in samples]))
-        return [1.0 if rm_type == "pickscore" else 2.5 for _ in samples]
+    def fake_load_builtin_rm(rm_type: str):
+        async def scorer(rm_args, samples):
+            seen.append((rm_type, [s.prompt for s in samples]))
+            return [1.0 if rm_type == "pickscore" else 2.5 for _ in samples]
+
+        return scorer
+
+    monkeypatch.setattr(rm_hub, "load_builtin_rm", fake_load_builtin_rm)
 
     scalar_args = _args(rm_type="pickscore")
     scalar_args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(scalar_args, ("visual",))
@@ -172,7 +183,7 @@ def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended():
         Sample(prompt="p1", metadata={"rm_type": "hps"}),
         Sample(prompt="p2"),
     ]
-    raw_out = asyncio.run(route_rewards(scalar_args, mixed, batched_rm_fn=fake_rm))
+    raw_out = asyncio.run(batched_async_rm(scalar_args, mixed))
     for sample, reward in zip(mixed, raw_out, strict=True):
         sample.reward = reward
     assert seen == [("pickscore", ["p0", "p2"]), ("hps", ["p1"])]
@@ -182,10 +193,10 @@ def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended():
     ext_args = _args(rm_type="0.6*pickscore+0.4*hps")
     ext_args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(ext_args, ("visual",))
     with pytest.raises(ValueError, match="metadata.rm_type='hps' cannot override extended"):
-        asyncio.run(route_rewards(ext_args, mixed, batched_rm_fn=fake_rm))
+        asyncio.run(batched_async_rm(ext_args, mixed))
 
 
-def test_custom_rm_dict_supports_per_stream_view_linear_combination():
+def test_custom_rm_dict_supports_per_stream_view_linear_combination(monkeypatch):
     """Catches custom multi-metric RMs being blocked from per-stream-view --rm-type weighting or aliasing raw keys."""
 
     async def fake_custom_rm(rm_args, samples):
@@ -194,11 +205,13 @@ def test_custom_rm_dict_supports_per_stream_view_linear_combination():
             {"visual": 0.1, "aes": 2.0, "ocr": 0.5, "sync": 0.9},
         ]
 
+    monkeypatch.setattr(rm_hub, "load_function", lambda path: fake_custom_rm)
+
     args = _args(custom_rm_path="pkg.rm", rm_type="visual=1.0*aes-0.4*ocr,audio=sync")
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, ("visual", "audio"))
     samples = [Sample(prompt="p", group_index=0), Sample(prompt="p", group_index=0)]
 
-    routed = asyncio.run(route_rewards(args, samples, batched_rm_fn=fake_custom_rm))
+    routed = asyncio.run(batched_async_rm(args, samples))
     for sample, reward in zip(samples, routed, strict=True):
         sample.reward = reward
 
@@ -208,7 +221,8 @@ def test_custom_rm_dict_supports_per_stream_view_linear_combination():
 
 
 def test_always_dict_normalization_filter_and_custom_post_process():
-    """Catches accidental len==1 scalar folding in normalize_rewards_by_stream_view, custom post-process, or transpose."""
+    """Catches accidental len==1 scalar folding in _post_process_rewards, custom post-process, or transpose."""
+    raw_cls = RolloutManager.__ray_metadata__.modified_class
     weights_by_view = {"visual": {"pickscore": 1.0}, "audio": {"clap": 1.0}}
     args = _args(reward_weights_by_stream_view=weights_by_view)
     samples = [
@@ -217,7 +231,9 @@ def test_always_dict_normalization_filter_and_custom_post_process():
     ]
     assert check_reward_nonzero_std(args, samples).keep is True
 
-    raw_rewards, rewards = normalize_rewards_by_stream_view(args, samples)
+    raw_rewards, rewards = raw_cls._post_process_rewards(
+        Namespace(args=args, custom_reward_post_process_func=None), samples
+    )
     assert raw_rewards == {"visual": [1.0, 3.0], "audio": [0.5, 0.5]}
     assert rewards["visual"][0] < 0.0 < rewards["visual"][1]
     assert rewards["audio"] == pytest.approx([0.0, 0.0])
@@ -227,7 +243,9 @@ def test_always_dict_normalization_filter_and_custom_post_process():
         Sample(prompt="p", reward={"joint": 0.5}),
         Sample(prompt="p", reward={"joint": 0.5}),
     ]
-    single_raw_rewards, single_rewards = normalize_rewards_by_stream_view(single_args, single_samples)
+    single_raw_rewards, single_rewards = raw_cls._post_process_rewards(
+        Namespace(args=single_args, custom_reward_post_process_func=None), single_samples
+    )
     assert single_raw_rewards == {"joint": [0.5, 0.5]}
     assert single_rewards == {"joint": [0.0, 0.0]}
     tied_out = check_reward_nonzero_std(single_args, single_samples)
@@ -237,7 +255,6 @@ def test_always_dict_normalization_filter_and_custom_post_process():
         args=single_args,
         custom_reward_post_process_func=lambda a, s: ({"joint": [0.2, 0.8]}, {"joint": [-0.5, 0.5]}),
     )
-    raw_cls = RolloutManager.__ray_metadata__.modified_class
     assert raw_cls._post_process_rewards(custom_mgr, single_samples) == (
         {"joint": [0.2, 0.8]},
         {"joint": [-0.5, 0.5]},
