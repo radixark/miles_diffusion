@@ -302,8 +302,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT optimizes them via "
-                    "--stream-mode. A stream left out is still fed to the DiT, keeping its native joint input, but "
+                    "them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT / DiffusionART optimize them "
+                    "via --stream-mode. A stream left out is still fed to the DiT, keeping its native joint input, but "
                     "the main objective skips it. SFT defaults to visual,audio among the streams the pair carries; a "
                     "rollout loss on a model whose forward reads several streams must name them."
                 ),
@@ -315,11 +315,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "How multiple --fsdp-supervised-streams project into StreamView(s) for losses that support stream "
-                    "views (such as --loss-type nft): 'separate' gives each supervised stream its own StreamView, "
-                    "advantage, and loss term summed as sum_i w_i * L_i (weighted by --stream-loss-weight without "
-                    "dividing by sum_i w_i); 'flatten' concatenates all supervised streams into one 'joint' "
-                    "StreamView with one shared advantage and per-element mean reduction (weighting each stream by "
-                    "its latent element count)."
+                    "views (such as --loss-type nft or art): 'separate' gives each supervised stream its own "
+                    "StreamView, advantage/guidance, and loss term summed as sum_i w_i * L_i (weighted by "
+                    "--stream-loss-weight without dividing by sum_i w_i); 'flatten' concatenates all supervised "
+                    "streams into one 'joint' StreamView with one shared advantage/guidance and per-element mean "
+                    "reduction (weighting each stream by its latent element count)."
                 ),
             )
             parser.add_argument(

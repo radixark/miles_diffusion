@@ -112,7 +112,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     supports_cfg_training = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
-    multistream_rl_losses = frozenset({"nft"})
+    multistream_rl_losses = frozenset({"nft", "art"})
     # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta
     # regularizes it, so its LoRA may hold no optimizer state.
     optimizer_state_allowed_missing = ["audio"]
