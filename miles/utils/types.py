@@ -152,13 +152,10 @@ class Sample:
     reward_max_queue_depth: dict[str, float] | None = None
     peak_memory_mb: float | None = None
 
-    # Scalar from single RM (e.g. pickscore) or dict when combining multiple RMs
-    # (--reward-key selects the scalar used for GRPO / logging).
+    # Scalar from single RM, raw dict from dict-returning RM, or {rm_name: score} when multiple RMs run.
     reward: float | dict[str, Any] | None = None
-    # Explicit per-view scalar rewards populated by route_rewards, keyed by StreamView.name.
+    # Per-view scalar rewards populated by route_rewards via linear combination, keyed by StreamView.name.
     view_rewards: dict[str, float] = field(default_factory=dict)
-    # Per-RM raw scores populated when union routing evaluates multiple built-in RMs.
-    rm_scores: dict[str, float] = field(default_factory=dict)
 
     class Status(Enum):
         PENDING = "pending"

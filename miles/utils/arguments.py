@@ -24,7 +24,7 @@ from miles.backends.fsdp_utils.configs import train_pipeline_config
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_supports_stream_views
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub.spec import resolve_eval_reward_specs, resolve_reward_specs
+from miles.rollout.rm_hub.spec import resolve_reward_specs
 from miles.streams.group import STREAM_MODES, build_stream_group
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -1772,11 +1772,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
-                    "clap / dover / audiobox / custom_api / openai_api / none), a weighted sum "
-                    "(e.g. '0.6*pickscore+0.4*clap'), or per-view assignments under --stream-mode separate "
-                    "(e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and skips "
-                    "decoding training rollouts when no active scorer reads media. Per-sample metadata.rm_type "
-                    "overrides plain scalar --rm-type only. Ignored when --custom-rm-path is set."
+                    "clap / dover / audiobox / custom_api / openai_api / none), a real-weighted linear combination "
+                    "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
+                    "'1.0*pickscore-0.2*ocr' for penalty terms, 'audiobox:ce' for dict subkeys), or per-view "
+                    "assignments under --stream-mode separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox:ce'). "
+                    "'none' returns constant 0 and skips decoding training rollouts when no active scorer reads media. "
+                    "Per-sample metadata.rm_type overrides plain scalar --rm-type only."
                 ),
             )
             for rm_type in ("custom_api", "openai_api"):
@@ -3502,4 +3503,3 @@ def miles_validate_args(args):
             f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
         )
     args.reward_specs = resolve_reward_specs(args, args.stream_group.view_names)
-    args.eval_reward_specs = resolve_eval_reward_specs(args)

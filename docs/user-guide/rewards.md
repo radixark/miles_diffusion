@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a weighted sum (`0.6*pickscore+0.4*clap`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`, `audiobox:ce`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts) |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides plain scalar `--rm-type` |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -501,6 +501,7 @@ JSONL `metadata.rm_type` overrides a plain scalar `--rm-type` for that sample:
 metadata.get("rm_type") or args.rm_type
 ```
 
-Mixed `rm_type`s within one microgroup fall back to per-sample dispatch (no
-batched fast path). Combining `metadata.rm_type` with a weighted or per-view
-`--rm-type` expression raises `ValueError` instead of silently ignoring either side.
+Samples within a microgroup are grouped by resolved `rm_type` so each unique
+scorer runs batched once. Combining `metadata.rm_type` with a linear-combination,
+subkey, or per-view `--rm-type` expression raises `ValueError` instead of silently
+ignoring either side.
