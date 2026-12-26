@@ -6,7 +6,6 @@ from typing import Any
 import ray
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 from miles.ray.train_actor import TrainRayActor
 from miles.utils import tracking_utils, train_metric_utils
@@ -36,6 +35,7 @@ from .diffusion_update_weight_utils import (
     DiffusionUpdateWeightLoRADistributed,
 )
 from .ema import EMAOptimizer, reshard_model
+from .gradients import average_expert_grads, clip_grad_norm
 from .input_dtype_policy import InputDtypes
 from .loss_hub import DiffusionLossContext, PreparedBatches, get_loss_hooks
 from .lr_scheduler import get_lr_scheduler
@@ -485,16 +485,8 @@ class FSDPTrainRayActor(TrainRayActor):
                         self.scaler.scale(loss_sum / float(num_local_pairs)).backward()
 
                 if not self.args.debug_skip_optimizer_step:
-                    self.scaler.unscale_(self.optimizer)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.clip_grad)
-                    if isinstance(grad_norm, DTensor):
-                        # clip returns a lazily-reduced partial norm; materialize it,
-                        # otherwise the logged metric leaks the local shard's value.
-                        grad_norm = grad_norm.full_tensor()
+                    grad_norm = self._apply_step()
                     metrics.emit_replicated("grad_norm", grad_norm)
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-                    self.lr_scheduler.step()
                     # Peak since the last reset, so a rollout's first step also covers scoring and wake-up before it.
                     metrics.emit_max("peak_memory_allocated_gb", torch.cuda.max_memory_allocated() / 2**30)
                     # Device-wide, so it also counts the other processes on this GPU (sleeping groups, the engine).
@@ -511,6 +503,16 @@ class FSDPTrainRayActor(TrainRayActor):
         if self.loss_hooks.train_output is not None:
             with torch.no_grad():
                 return self.loss_hooks.train_output(loss_ctx, train_pairs, train_output_inputs)
+
+    def _apply_step(self) -> torch.Tensor:
+        """Clip the accumulated gradients and take one optimizer step; returns the gradient norm before clipping."""
+        self.scaler.unscale_(self.optimizer)
+        average_expert_grads(self.model)
+        grad_norm = clip_grad_norm(self.model.parameters(), self.args.clip_grad)
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        self.lr_scheduler.step()
+        return grad_norm
 
     def _maybe_legacy_window_pad_len(self, train_pairs: list, microbatch_ranges: list) -> int | None:
         """LEGACY 2D parity: the whole-window max cond seq_len (like the legacy tile path), or

@@ -16,8 +16,10 @@ def build_fsdp_meshes(
     world_size: int,
     dp_replicate: int,
     sp_size: int,
+    ep_size: int,
+    expert_fsdp_size: int,
 ) -> dict[str, DeviceMesh]:
-    """Build the FSDP hybrid-shard and DP/SP views."""
+    """Build the FSDP hybrid-shard, DP/SP and expert views; the expert view does not depend on the hybrid-shard one."""
     world_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("world",))
 
     shard_view = world_mesh._unflatten(0, (dp_replicate, world_size // dp_replicate), ("dp_replicate", "fsdp"))
@@ -29,6 +31,14 @@ def build_fsdp_meshes(
         dp_sp_view = world_mesh._unflatten(0, (world_size // sp_size, sp_size), ("dp", "sp"))
         meshes["dp"] = dp_sp_view["dp"]
         meshes["sp"] = dp_sp_view["sp"]
+    if ep_size > 1:
+        expert_replicate = world_size // (expert_fsdp_size * ep_size)
+        shape = (expert_replicate, expert_fsdp_size, ep_size)
+        expert_view = world_mesh._unflatten(0, shape, ("expert_replicate", "expert_fsdp", "ep"))
+        shard_view = expert_view["expert_fsdp", "ep"]
+        # With a flat view of both axes, DTensor reduces an expert gradient norm in one step instead of two.
+        shard_view._flatten()
+        meshes["experts"] = expert_view if expert_replicate > 1 else shard_view
     return meshes
 
 
@@ -50,12 +60,14 @@ def build_sp_groups(
 
 
 def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
-    """ParallelState for FSDP with optional hybrid sharding and SP."""
+    """ParallelState for FSDP with optional hybrid sharding, SP and EP."""
     world_size = dist.get_world_size()
     sp_size = args.sequence_parallel_size
     ulysses_degree = args.ulysses_degree or sp_size
     ring_degree = sp_size // ulysses_degree
-    meshes = build_fsdp_meshes("cuda", world_size, args.dp_replicate_size, sp_size)
+    meshes = build_fsdp_meshes(
+        "cuda", world_size, args.dp_replicate_size, sp_size, args.expert_parallel_size, args.expert_fsdp_size
+    )
     ulysses_group, ring_group = build_sp_groups(meshes.get("sp"), ring_degree, ulysses_degree)
     dp_mesh = meshes["dp"]
     sp_mesh = meshes.get("sp")
@@ -63,7 +75,8 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
     logger.info(
         f"[Rank {meshes['world'].get_local_rank()}] mesh dp={dp_mesh.size()} "
         f"(replicate={args.dp_replicate_size}) "
-        f"sp={sp_size} (ulysses={ulysses_degree} ring={ring_degree}), "
+        f"sp={sp_size} (ulysses={ulysses_degree} ring={ring_degree}) ep={args.expert_parallel_size} "
+        f"(expert_fsdp={args.expert_fsdp_size}), "
         f"dp_rank={dp_mesh.get_local_rank()}"
     )
 

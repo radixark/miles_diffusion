@@ -23,7 +23,7 @@ def mesh_group_ranks(mesh):
 
 def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree):
     sp_size = ring_degree * ulysses_degree
-    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate, sp_size)
+    meshes = build_fsdp_meshes("cpu", world_size, dp_replicate, sp_size, ep_size=1, expert_fsdp_size=1)
     sp_mesh = meshes.get("sp")
     ulysses_group, ring_group = build_sp_groups(sp_mesh, ring_degree, ulysses_degree)
     dp_mesh = meshes["dp"]
@@ -72,12 +72,35 @@ def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree)
         assert fsdp.size() == dp_shard * sp_size
 
 
+def check_expert_view(rank, world_size):
+    """(expert_replicate, expert_fsdp, ep) with ep innermost, whatever the hybrid-shard view is."""
+    ep_ranks, across_ep = [rank // 2 * 2, rank // 2 * 2 + 1], [rank % 2, rank % 2 + 2]
+    # One copy of the experts, sharded over the ranks that split them.
+    for dp_replicate in (1, 2):
+        experts = build_fsdp_meshes("cpu", world_size, dp_replicate, sp_size=1, ep_size=2, expert_fsdp_size=2)
+        assert experts["experts"].mesh_dim_names == ("expert_fsdp", "ep")
+        assert mesh_group_ranks(experts["experts"]["ep"]) == ep_ranks
+        assert mesh_group_ranks(experts["experts"]["expert_fsdp"]) == across_ep
+
+    # Two whole copies, also under a dense view without replicas.
+    experts = build_fsdp_meshes("cpu", world_size, dp_replicate=1, sp_size=1, ep_size=2, expert_fsdp_size=1)["experts"]
+    assert experts.mesh_dim_names == ("expert_replicate", "expert_fsdp", "ep")
+    assert mesh_group_ranks(experts["ep"]) == ep_ranks
+    assert mesh_group_ranks(experts["expert_fsdp"]) == [rank]
+    assert mesh_group_ranks(experts["expert_replicate"]) == across_ep
+
+    # An EP group wider than a replica of the dense view.
+    experts = build_fsdp_meshes("cpu", world_size, dp_replicate=2, sp_size=1, ep_size=4, expert_fsdp_size=1)["experts"]
+    assert mesh_group_ranks(experts["ep"]) == list(range(world_size))
+
+
 def main():
     dist.init_process_group("gloo")
     rank, world_size = dist.get_rank(), dist.get_world_size()
     for config in CONFIGS:
         assert config[0] * config[1] * config[2] * config[3] == world_size, config
         check(rank, world_size, *config)
+    check_expert_view(rank, world_size)
     dist.destroy_process_group()
     if rank == 0:
         print("OK", flush=True)
