@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from miles.ray.data_conversion_hub.streams import resolve_view_rewards
+from miles.ray.data_conversion_hub.streams import transpose_view_advantages_and_rewards
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.types import DiTTrajectory, Sample
@@ -82,10 +82,14 @@ def expand_samples_to_train_pairs(
     if not samples:
         raise ValueError("NFT convert received empty samples")
     primary_view = args.stream_group.views[0].name
-    adv_by_sample, raw_by_sample = resolve_view_rewards(len(samples), primary_view, rewards, raw_rewards)
+    per_sample_advantages, per_sample_rewards = transpose_view_advantages_and_rewards(
+        len(samples), primary_view, rewards, raw_rewards
+    )
     select_train_steps = load_function(args.diffusion_nft_timestep_strategy_path)
     train_data: list[dict[str, Any]] = []
-    for position, (sample, view_adv, view_raw) in enumerate(zip(samples, adv_by_sample, raw_by_sample, strict=True)):
+    for position, (sample, view_advantages, view_rewards) in enumerate(
+        zip(samples, per_sample_advantages, per_sample_rewards, strict=True)
+    ):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
         trajs = _sample_trajectories(args, sample)
@@ -118,8 +122,8 @@ def expand_samples_to_train_pairs(
         generator = torch.Generator().manual_seed(stable_hash("nft_sigma_shuffle", int(args.seed), int(seed_index)))
         train_steps = select_train_steps(args, num_steps, generator)
         num_timesteps = len(train_steps)
-        scalar_adv = view_adv.get(args.primary_stream, view_adv[primary_view])
-        scalar_raw = view_raw.get(args.primary_stream, view_raw[primary_view])
+        scalar_advantage = view_advantages.get(args.primary_stream, view_advantages[primary_view])
+        scalar_reward = view_rewards.get(args.primary_stream, view_rewards[primary_view])
         for step_idx in train_steps:
             train_data.append(
                 {
@@ -129,10 +133,10 @@ def expand_samples_to_train_pairs(
                         for stream_name, step_sigmas in sigmas_by_stream.items()
                     },
                     "denoising_env": sample.denoising_env,
-                    "advantage": scalar_adv,
-                    "raw_reward": scalar_raw,
-                    "view_advantages": view_adv,
-                    "view_raw_rewards": view_raw,
+                    "advantage": scalar_advantage,
+                    "raw_reward": scalar_reward,
+                    "view_advantages": view_advantages,
+                    "view_rewards": view_rewards,
                     "sample_index": sample.index,
                     "prompt": sample.prompt,
                     "nft_num_timesteps": num_timesteps,
