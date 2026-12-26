@@ -390,7 +390,7 @@ class RolloutManager:
         if self.custom_reward_post_process_func is not None:
             return self.custom_reward_post_process_func(self.args, samples)
 
-        stream_view_names = tuple(self.args.reward_weights_by_stream_view) or (self.args.primary_stream,)
+        stream_view_names = tuple(self.args.reward_weights_by_stream_view)
         raw_rewards_by_stream_view: dict[str, list[float]] = {}
         rewards_by_stream_view: dict[str, list[float]] = {}
         for stream_view_name in stream_view_names:
@@ -920,12 +920,7 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
 
 def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
     all_sample_groups = group_by(all_samples, lambda sample: sample.group_index)
-    configured_stream_views = tuple(args.reward_weights_by_stream_view) or (args.primary_stream,)
-    target_stream_views = (
-        configured_stream_views
-        if (not evaluation and len(configured_stream_views) > 1)
-        else (configured_stream_views[0],)
-    )
+    target_stream_views = tuple(args.reward_weights_by_stream_view)
     is_multi_stream_view = len(target_stream_views) > 1
 
     metrics: dict[str, int] = {}

@@ -70,7 +70,10 @@ def _args(**overrides) -> Namespace:
         global_batch_size=2,
     )
     base.update(overrides)
-    return Namespace(**base)
+    ns = Namespace(**base)
+    if not ns.reward_weights_by_stream_view and ns.rm_type and "=" not in ns.rm_type and ns.loss_type != "sft_loss":
+        ns.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(ns, (ns.primary_stream,))
+    return ns
 
 
 def test_resolve_reward_weights_real_weights_subkeys_and_validation():
@@ -98,11 +101,18 @@ def test_resolve_reward_weights_real_weights_subkeys_and_validation():
     with pytest.raises(ValueError, match="Reward weight must be finite"):
         resolve_reward_weights_by_stream_view(_args(rm_type="inf*pickscore"), ("visual",))
 
+    with pytest.raises(ValueError, match="--reward-key='ce' cannot be combined"):
+        resolve_reward_weights_by_stream_view(
+            _args(rm_type="0.5*pickscore+0.5*audiobox:ce", reward_key="ce"), ("visual",)
+        )
+
 
 def test_requires_decoded_media_training_only():
     """Catches unnecessary VAE decode on all-none runs or skipped decode when an active/monitor scorer runs."""
+    none_multi = _args(rm_type="visual=none,audio=none")
+    none_multi.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(none_multi, ("visual", "audio"))
     assert requires_decoded_media(_args(loss_type="dmd2", rm_type="none")) is False
-    assert requires_decoded_media(_args(rm_type="visual=none,audio=none")) is False
+    assert requires_decoded_media(none_multi) is False
     assert requires_decoded_media(_args(rm_type="none+0.0*hps")) is True
     assert requires_decoded_media(_args(loss_type="dmd2", rm_type="pickscore")) is True
 
@@ -160,7 +170,7 @@ def test_batched_async_rm_union_scoring_and_linear_combination(monkeypatch):
         "audiobox:pq": 6.0,
         "visual": pytest.approx(3.0),
     }
-    assert eval_samples[0].get_reward_value(eval_args, evaluation=True) == pytest.approx(3.0)
+    assert eval_samples[0].get_reward_value(eval_args, "visual", evaluation=True) == pytest.approx(3.0)
 
 
 def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypatch):
@@ -192,7 +202,7 @@ def test_per_sample_metadata_rm_type_batches_by_rm_and_rejects_extended(monkeypa
 
     ext_args = _args(rm_type="0.6*pickscore+0.4*hps")
     ext_args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(ext_args, ("visual",))
-    with pytest.raises(ValueError, match="metadata.rm_type='hps' cannot override extended"):
+    with pytest.raises(ValueError, match="metadata.rm_type='hps' cannot override"):
         asyncio.run(batched_async_rm(ext_args, mixed))
 
 
@@ -260,7 +270,7 @@ def test_always_dict_normalization_filter_and_custom_post_process():
         {"joint": [-0.5, 0.5]},
     )
 
-    adv_dicts, raw_dicts = transpose_stream_view_rewards(2, "joint", {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})
+    adv_dicts, raw_dicts = transpose_stream_view_rewards(2, {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})
     assert adv_dicts == [{"joint": -1.0}, {"joint": 1.0}]
     assert raw_dicts == [{"joint": 0.2}, {"joint": 0.9}]
 
@@ -271,13 +281,14 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
 
     logged: dict = {}
     monkeypatch.setattr(rollout_mod.tracking_utils, "log", lambda args, d, step_key: logged.update(d))
+    log_args = _args(reward_weights_by_stream_view={"visual": {}})
 
     samples = [
         Sample(prompt="p0", group_index=0, reward={"pickscore": 2.0, "hps": 0.3, "audiobox:ce": 4.0, "visual": 1.6}),
         Sample(prompt="p1", group_index=0, reward={"pickscore": 3.0, "hps": 0.5, "audiobox:ce": 6.0, "visual": 2.4}),
     ]
     _log_rollout_reward_stats(
-        _args(),
+        log_args,
         rollout_id=0,
         samples=samples,
         raw_rewards={"visual": [1.6, 2.4]},
@@ -290,7 +301,7 @@ def test_rollout_and_eval_component_logging_from_sample_reward(monkeypatch):
     assert logged["rollout/reward/raw_mean"] == pytest.approx(2.0)
 
     logged.clear()
-    out = _log_eval_rollout_data(0, _args(), {"ds": {"rewards": [1.6, 2.4], "samples": samples}})
+    out = _log_eval_rollout_data(0, log_args, {"ds": {"rewards": [1.6, 2.4], "samples": samples}})
     assert out["eval/ds"] == pytest.approx(2.0)
     assert out["eval/ds/pickscore"] == pytest.approx(2.5)
     assert out["eval/ds/hps"] == pytest.approx(0.4)

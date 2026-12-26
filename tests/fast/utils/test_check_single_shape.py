@@ -69,12 +69,16 @@ def test_a_fixed_resolution_run_writes_no_labels():
             extra_streams={},
         )
 
-    fixed = expand_samples_to_train_pairs(args, [sample()], [1.0], [1.0])["train_data"][0]
+    fixed = expand_samples_to_train_pairs(args, [sample()], {"visual": [1.0]}, {"visual": [1.0]})["train_data"][0]
     assert "resolution" not in fixed and "log_prob_rollout" not in fixed
 
-    drawn = expand_samples_to_train_pairs(args, [sample(672, 384)], [1.0], [1.0])["train_data"][0]
+    drawn = expand_samples_to_train_pairs(args, [sample(672, 384)], {"visual": [1.0]}, {"visual": [1.0]})[
+        "train_data"
+    ][0]
     assert drawn["resolution"] == (672, 384) and "log_prob_rollout" in drawn
 
     # a drawn length alone labels the pair and keeps the rollout log-prob its metric reads
-    long = expand_samples_to_train_pairs(args, [sample(num_frames=192)], [1.0], [1.0])["train_data"][0]
+    long = expand_samples_to_train_pairs(args, [sample(num_frames=192)], {"visual": [1.0]}, {"visual": [1.0]})[
+        "train_data"
+    ][0]
     assert long["num_frames"] == 192 and "resolution" not in long and "log_prob_rollout" in long

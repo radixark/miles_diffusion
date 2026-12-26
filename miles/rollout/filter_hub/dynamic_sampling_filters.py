@@ -7,7 +7,7 @@ __all__ = ["check_reward_nonzero_std"]
 
 
 def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
-    stream_view_names = tuple(args.reward_weights_by_stream_view) or (args.primary_stream,)
+    stream_view_names = tuple(args.reward_weights_by_stream_view)
     is_multi_stream_view = len(stream_view_names) > 1
     nonzero_by_stream_view: dict[str, bool] = {}
     zero_reasons: list[str] = []

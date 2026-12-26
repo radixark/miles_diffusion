@@ -1,10 +1,12 @@
 """Convert DiffusionNFT rollout samples into timestep-expanded train pairs."""
 
 from argparse import Namespace
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 
+from miles.ray.data_conversion_hub.streams import transpose_stream_view_rewards
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
@@ -53,20 +55,18 @@ def drop_final_steps(args: Namespace, num_steps: int, generator: torch.Generator
 def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
-    rewards: list[float],
-    raw_rewards: list[float],
+    rewards: Mapping[str, Sequence[float]],
+    raw_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Expand NFT rollout samples into K ``(x0, t)`` train pairs."""
     if not samples:
         raise ValueError("NFT convert received empty samples")
-    if len(samples) != len(rewards) or len(samples) != len(raw_rewards):
-        raise ValueError(
-            f"NFT convert length mismatch: samples={len(samples)} "
-            f"rewards={len(rewards)} raw_rewards={len(raw_rewards)}"
-        )
+    advantages_list, raw_rewards_list = transpose_stream_view_rewards(
+        len(samples), rewards, raw_rewards, label="NFT convert"
+    )
     select_train_steps = load_function(args.diffusion_nft_timestep_strategy_path)
     train_data: list[dict[str, Any]] = []
-    for position, (sample, adv, raw) in enumerate(zip(samples, rewards, raw_rewards, strict=True)):
+    for position, (sample, adv, raw) in enumerate(zip(samples, advantages_list, raw_rewards_list, strict=True)):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
         x0 = _clean_x0_from_sample(sample)
@@ -87,8 +87,8 @@ def expand_samples_to_train_pairs(
                     "x0": x0,
                     "timestep": float(t),
                     "denoising_env": sample.denoising_env,
-                    "advantage": float(adv),
-                    "raw_reward": float(raw),
+                    "advantage": dict(adv),
+                    "raw_reward": dict(raw),
                     "sample_index": sample.index,
                     "prompt": sample.prompt,
                     "nft_num_timesteps": num_timesteps,
