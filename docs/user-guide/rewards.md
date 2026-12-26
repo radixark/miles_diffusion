@@ -494,14 +494,7 @@ JSONL `metadata.rm_type` overrides a plain scalar `--rm-type` for that sample:
 metadata.get("rm_type") or args.rm_type
 ```
 
-<<<<<<< HEAD
 Samples within a microgroup are grouped by resolved `rm_type` so each unique
-scorer runs batched once. Combining `metadata.rm_type` with a linear-combination,
-subkey, or per-view `--rm-type` expression raises `ValueError` instead of silently
+scorer runs batched once. Combining `metadata.rm_type` with a linear-combination
+or per-view `--rm-type` expression raises `ValueError` instead of silently
 ignoring either side.
-=======
-JSONL `metadata.rm_type` overrides a plain scalar `--rm-type` for that sample,
-grouping samples by resolved `rm_type` so each unique scorer still runs batched.
-Combining `metadata.rm_type` with a linear-combination or per-view
-`--rm-type` expression raises `ValueError` instead of silently ignoring either side.
->>>>>>> feat/per-stream-reward-routing

@@ -432,7 +432,7 @@ class TestValidateArgs:
             ("art", False),
         ],
     )
-    def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
+    def test_the_audio_video_family_accepts_only_validated_losses(self, loss_type, accepted):
         args = self._args([], loss_type=loss_type)
         if accepted:
             LTXAVTrainPipelineConfig.validate_args(args)
