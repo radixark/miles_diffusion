@@ -22,7 +22,7 @@ import yaml
 
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub.router import resolve_reward_weights_by_stream_view
+from miles.rollout.rm_hub import resolve_reward_weights_by_stream_view
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
