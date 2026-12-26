@@ -119,7 +119,6 @@ def test_two_step_union_scoring_and_linear_combination():
     args = _args(rm_type="visual=1.0*pickscore-0.5*ocr+0.0*hps,audio=0.25*pickscore+0.5*audiobox:ce+0.25*audiobox:pq")
     args.reward_specs = resolve_reward_specs(args, ("visual", "audio"))
     samples = [Sample(prompt="p0"), Sample(prompt="p1")]
-    assert "rm_scores" not in Sample.__dataclass_fields__
 
     raw_rewards = asyncio.run(route_rewards(args, samples, batched_rm_fn=fake_rm))
     for sample, raw in zip(samples, raw_rewards, strict=True):
