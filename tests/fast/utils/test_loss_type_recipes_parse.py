@@ -511,9 +511,11 @@ def test_stream_mode_and_filter_policy_validation(parse):
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
         parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-mode and --stream-loss-weight are not supported"):
-        parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
+        parse(ARGV_BY_LOSS_TYPE["dmd2"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="--stream-filter-policy 'all' requires multiple stream views"):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-filter-policy all")
+    args_art = parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
+    assert args_art.stream_group.view_names == ("main",)
 
 
 def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
@@ -541,6 +543,30 @@ def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
         + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
     )
     assert args.stream_group.view_names == ("visual", "audio")
+
+    h3_art = (
+        "test --hf-checkpoint MiniMaxAI/MiniMax-H3 --diffusion-model-family h3 "
+        "--update-weight-target-module transformer --prompt-data prompts.jsonl "
+        "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 2 --num-steps-per-rollout 2 --num-rollout 1 "
+        "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 --micro-batch-size 1 "
+        "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        "--diffusion-height 768 --diffusion-width 1344 --diffusion-output-num-frames 96 --diffusion-guidance-scale 1.0 "
+        "--loss-type art --diffusion-sde-type ode --diffusion-num-steps 4 --diffusion-num-sde-steps 4 "
+        "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window"
+    )
+    art_args = run_real(
+        h3_art
+        + " --diffusion-task t2va --hf-checkpoint-component transformer=transformer"
+        + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
+    )
+    assert art_args.stream_group.view_names == ("visual", "audio")
+
+    with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
+        run_real(
+            h3_art
+            + " --diffusion-task ref2va --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
+            + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
+        )
 
     with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
         run_real(

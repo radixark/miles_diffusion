@@ -379,7 +379,12 @@ steps' pairs that `--diffusion-recompute-old-log-prob` runs for Flow-GRPO, and t
 needs an `ode` rollout from the actor's weights with every step trained through `sde_window`, no reference
 model, plain `--micro-batch-size` without a shape strategy, at most 2 optimizer steps per rollout, at least 2
 samples per prompt split evenly over those steps, and the contiguous DP split with whole prompts per rank; it
-trains the primary stream only and does not run under `train_diffusion_async.py`.
+does not run under `train_diffusion_async.py`. On multi-stream audio-video families (`ltx_av`, `h3` `t2va`), pass
+`--stream-mode separate` to compute an independent `G_s(c)`, guidance check, and trust-region mask per supervised
+stream (logged under `art_*_<stream>`), or `--stream-mode flatten` to concatenate supervised streams into one `joint`
+view sharing a single scalar reward, a single `has_guidance` flag, and a single joint trust-region `masked` boolean
+(so non-zero guidance on one modality trains the concatenated vector, and exceeding `--diffusion-art-mask-threshold`
+masks both streams together).
 
 DiT forward always stays in the FSDP actor; the loss hook only computes the
 objective.

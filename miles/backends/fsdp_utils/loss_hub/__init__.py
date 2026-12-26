@@ -25,6 +25,7 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, Prepa
 from miles.utils.misc import load_function
 
 __all__ = [
+    "ART_STREAM_VIEW_METRIC_KEYS",
     "LOSS_HOOKS",
     "NFT_STREAM_VIEW_METRIC_KEYS",
     "DiffusionLossContext",
@@ -74,6 +75,13 @@ NFT_STREAM_VIEW_METRIC_KEYS = (
 )
 
 
+ART_STREAM_VIEW_METRIC_KEYS = (
+    "art_guided_frac",
+    "art_masked_frac",
+    "art_step_kl",
+)
+
+
 LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("policy_loss", "actor"): LossHooks(prepare_flow_grpo_batch, flow_grpo_loss_formula),
     ("nft", "actor"): LossHooks(
@@ -86,7 +94,12 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),
     ("art", "actor"): LossHooks(
-        prepare_flow_grpo_batch, art_loss_formula, train_input=attach_reward_guidance, recompute_old=True
+        prepare_flow_grpo_batch,
+        art_loss_formula,
+        train_input=attach_reward_guidance,
+        recompute_old=True,
+        supports_stream_views=True,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     ),
 }
 

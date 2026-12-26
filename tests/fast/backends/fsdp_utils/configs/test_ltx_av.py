@@ -10,7 +10,7 @@
     an ltx_av command line        --> passes the real parser and asks the engine for the audio stream; it names the
                                      streams it trains, and can train the video alone with the audio written as ode
     audio-video streams on ltx    --> the error names the config the checkpoint name resolved
-    ltx_av under dmd2 / sft / art --> rejected by its validate_args; Flow-GRPO, NFT and a custom loss are taken
+    ltx_av under dmd2 / sft --> rejected by its validate_args; Flow-GRPO, NFT, ART and a custom loss are taken
     ltx_av with patch group ltx   --> rejected on the real parser too (the parser calls the checks)
 
 ltx_core is replaced by a stand-in, so the file runs without it.
@@ -420,7 +420,7 @@ class TestValidateArgs:
         with pytest.raises(ValueError, match=r"LTXTrainPipelineConfig's forward reads, \['visual'\]"):
             _parse(monkeypatch, "--fsdp-supervised-streams visual,audio")
 
-    # Audio-video DMD2, SFT and DiffusionART are not validated yet; Flow-GRPO, NFT and custom losses are accepted.
+    # Audio-video DMD2 and SFT are not validated yet; Flow-GRPO, NFT, ART and custom losses are accepted.
     @pytest.mark.parametrize(
         ("loss_type", "accepted"),
         [
@@ -429,7 +429,7 @@ class TestValidateArgs:
             ("nft", True),
             ("dmd2", False),
             ("sft_loss", False),
-            ("art", False),
+            ("art", True),
         ],
     )
     def test_the_audio_video_family_trains_under_flow_grpo_or_a_custom_loss(self, loss_type, accepted):
@@ -455,6 +455,17 @@ class TestValidateArgs:
             f"--rm-type visual=pickscore,audio=clap {nft}",
         )
         assert parsed_nft.stream_group.view_names == ("visual", "audio")
+        art = (
+            "--loss-type art --diffusion-sde-type ode --diffusion-num-steps 4 --diffusion-num-sde-steps 4 "
+            "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.sde_window "
+            "--num-steps-per-rollout 2 --global-batch-size 2"
+        )
+        parsed_art = _parse(
+            monkeypatch,
+            f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --stream-mode flatten "
+            f"--rm-type 0.6*pickscore+0.4*clap {art}",
+        )
+        assert parsed_art.stream_group.view_names == ("joint",)
         dmd2 = (
             "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 "
             "--dmd2-critic-steps-per-rollout 2 --fsdp-flow-shift visual=3.0,audio=1.5 --diffusion-sde-type ode "

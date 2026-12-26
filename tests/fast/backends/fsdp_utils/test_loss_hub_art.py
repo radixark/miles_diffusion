@@ -35,6 +35,7 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.sde_step_backend import FlowSdeStepBackend
 from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
+from miles.streams.group import build_stream_group
 from miles.utils.types import DenoisingEnv, DiTTrajectory, Sample
 
 # A name no model gives a stream: the hooks must take it from args.primary_stream.
@@ -170,7 +171,12 @@ def _loss(step, velocity, *, batch=None, metrics=None, mask_threshold=math.inf, 
     nan = torch.full((4,), math.nan)
     return art_loss_formula(
         SimpleNamespace(
-            args=Namespace(primary_stream=STREAM, diffusion_art_mask_threshold=mask_threshold),
+            args=Namespace(
+                primary_stream=STREAM,
+                forward_extra_streams=[],
+                stream_group=build_stream_group((STREAM,)),
+                diffusion_art_mask_threshold=mask_threshold,
+            ),
             device=torch.device("cpu"),
         ),
         _batch(step) if batch is None else batch,
@@ -305,7 +311,12 @@ def test_debug_mode_compares_v_old_with_the_engines_velocity(step):
 
 def _hook_ctx(num_steps_per_rollout=1):
     return SimpleNamespace(
-        args=Namespace(primary_stream=STREAM, n_samples_per_prompt=4, num_steps_per_rollout=num_steps_per_rollout)
+        args=Namespace(
+            primary_stream=STREAM,
+            stream_group=build_stream_group((STREAM,)),
+            n_samples_per_prompt=4,
+            num_steps_per_rollout=num_steps_per_rollout,
+        )
     )
 
 
@@ -320,6 +331,7 @@ def _rank_pairs():
                 "sample_index": 10 + position,
                 "prompt": f"prompt {position // 4}",
                 "raw_reward": reward,
+                "stream_view_raw_rewards": {STREAM: reward},
                 # The opposite sign: a direction taken from the advantages would point down the reward.
                 "advantage": -reward,
                 "next_latent": {STREAM: torch.randn(*LATENT, generator=generator), OTHER: torch.tensor(math.nan)},
@@ -420,6 +432,7 @@ def test_converted_pairs_run_through_the_hooks_in_the_trunks_order():
         args=Namespace(
             primary_stream=STREAM,
             forward_extra_streams=[],
+            stream_group=build_stream_group((STREAM,)),
             n_samples_per_prompt=2,
             num_steps_per_rollout=2,
             diffusion_art_mask_threshold=MASK_THRESHOLD,

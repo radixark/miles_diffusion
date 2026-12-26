@@ -1,9 +1,10 @@
 """DiffusionART (arXiv:2610.12572, reference code vanzll/DiffusionART) train-input hook and loss formula.
 
 An ODE rollout's steps are Flow-GRPO's train pairs, so Flow-GRPO's conversion and prepare hook serve unchanged.
-Per prompt c, the rewards and final x0s of its samples are aggregated into one direction, the reward guidance G(c)
-(unrelated to CFG's guidance scale). Every pair then regresses the velocity toward the frozen target
-``v_old - G(c)``, where ``v_old`` is the trainer's own prediction before the rollout's first optimizer step.
+Per prompt c and optimization `StreamView`, the raw rewards and final x0s of its samples are aggregated into one
+direction, the reward guidance G(c) (unrelated to CFG's guidance scale). Every pair then regresses the velocity
+toward the frozen target ``v_old - G(c)``, where ``v_old`` is the trainer's own prediction before the rollout's
+first optimizer step.
 
 The guidance, the trust-region mask and the loss are adapted from vanzll/DiffusionART@8ba7cf6
 ``src/visual_rl/algorithms/{covariance,art}.py`` (Apache-2.0, Copyright 2026 DiffusionART contributors): fp32 and
@@ -59,21 +60,18 @@ def reward_guidance(x0: torch.Tensor, rewards: torch.Tensor, samples_per_prompt:
 
 
 def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -> list[dict]:
-    """Give every pair its prompt's ``reward_guidance`` and deal the rank's samples to the rollout's optimizer
-    steps.
-
-    Dealt round-robin, every optimizer step trains an equal share of each prompt's samples, as the reference's
-    split does.
-    """
+    """Give every pair its prompt's per-view ``reward_guidance`` and deal the rank's samples to optimizer steps."""
     args = ctx.args
-    stream_name = args.primary_stream
+    group = args.stream_group
     samples = list(group_by(train_pairs, key=lambda pair: pair["sample_index"]).values())
     prompts = list(itertools.batched(samples, args.n_samples_per_prompt))
     # A sample's final x0 is its last step's next latent, so the rollout's last step has to be a pair.
     if any(
         len(prompt_samples) != args.n_samples_per_prompt
         or len({sample[0]["prompt"] for sample in prompt_samples}) != 1
-        or any(sample[-1]["next_sigma"][stream_name] != 0 for sample in prompt_samples)
+        or any(
+            sample[-1]["next_sigma"][stream_name] != 0 for sample in prompt_samples for stream_name in group.streams
+        )
         for prompt_samples in prompts
     ):
         raise ValueError(
@@ -81,13 +79,21 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
             "step (--diffusion-num-sde-steps = --diffusion-num-steps), keep --train-dp-split-mode contiguous "
             "and make --rollout-batch-size divisible by the DP size"
         )
-    guidance = reward_guidance(
-        torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples]),
-        torch.tensor([sample[0]["raw_reward"] for sample in samples]),
-        args.n_samples_per_prompt,
-    )
-    for prompt_samples, prompt_guidance in zip(prompts, guidance, strict=True):
-        shared = {stream_name: prompt_guidance}
+
+    final_x0_by_stream = {
+        stream_name: torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples])
+        for stream_name in group.streams
+    }
+    guidance_by_stream_view = {
+        view.name: reward_guidance(
+            view.cat_tensor(final_x0_by_stream),
+            torch.tensor([float(sample[0]["stream_view_raw_rewards"][view.name]) for sample in samples]),
+            args.n_samples_per_prompt,
+        )
+        for view in group.views
+    }
+    for prompt_idx, prompt_samples in enumerate(prompts):
+        shared = {view.name: guidance_by_stream_view[view.name][prompt_idx] for view in group.views}
         for pair in itertools.chain.from_iterable(prompt_samples):
             pair["reward_guidance"] = shared
     num_optim_steps = args.num_steps_per_rollout
@@ -137,54 +143,81 @@ def art_loss_formula(
     write_old_log_prob: bool = False,
     old_log_prob_from_new: bool = False,
 ) -> torch.Tensor | None:
-    """``sigma * mean((v_old - G(c) - v_new)^2)`` per pair, zero for a pair the trust region masks.
-
-    The recompute pass (``write_old_log_prob``) runs before the rollout's first optimizer step and stores each
-    pair's ``velocity_old``; the first step's own forward is still ``v_old`` (``old_log_prob_from_new``). A pair is
-    masked when its velocity has moved from ``v_old`` by --diffusion-art-mask-threshold and the update would push
-    it further out; masked pairs and pairs of a prompt without guidance stay in the mean.
-    """
-    stream_name = ctx.args.primary_stream
-    velocity = new_pred[stream_name].float()
+    """``sigma * mean((v_old - G(c) - v_new)^2)`` per pair and `StreamView`, zero when trust-region masked."""
+    args = ctx.args
+    group = args.stream_group
     if write_old_log_prob:
-        for pair, pair_velocity in zip(batch, velocity, strict=True):
-            pair["velocity_old"] = {stream_name: pair_velocity.cpu()}
+        for idx, pair in enumerate(batch):
+            pair["velocity_old"] = {
+                stream_name: new_pred[stream_name][idx].float().cpu() for stream_name in group.streams
+            }
         return None
-    velocity_old = (
-        velocity.detach()
+
+    velocity_by_stream = {stream_name: new_pred[stream_name].float() for stream_name in group.streams}
+    velocity_old_by_stream = (
+        {stream_name: vel.detach() for stream_name, vel in velocity_by_stream.items()}
         if old_log_prob_from_new
-        else stack_train_pair_field(batch, "velocity_old", ctx.device)[stream_name]
+        else stack_train_pair_field(batch, "velocity_old", ctx.device)
     )
-    guidance = stack_train_pair_field(batch, "reward_guidance", ctx.device)[stream_name]
-    sigma = prepared.extras["sigmas"][stream_name]
-    per_pair = (-1,) + (1,) * (velocity.ndim - 1)
+    guidance_by_stream_view = stack_train_pair_field(batch, "reward_guidance", ctx.device)
+    sigmas_by_stream = prepared.extras["sigmas"]
+    next_sigmas_by_stream = prepared.extras["next_sigmas"]
+    bsz = len(batch)
 
-    # The reference normalizes the guidance once more where it uses it; the DiT predicts noise - x0, so the target
-    # that moves x0 along G(c) is v_old - G(c).
-    guidance_rms = guidance.square().flatten(1).mean(dim=1).sqrt()
-    residual = (velocity_old - guidance / guidance_rms.clamp_min(_EPS).reshape(per_pair)).detach() - velocity
+    total_loss_sum: torch.Tensor | None = None
+    for view, guidance, suffix in group.iter_views(guidance_by_stream_view):
+        velocity = view.cat_tensor(velocity_by_stream)
+        velocity_old = view.cat_tensor(velocity_old_by_stream)
+        sigma = view.mean_scalar(sigmas_by_stream, velocity_by_stream)
+        per_pair = (-1,) + (1,) * (velocity.ndim - 1)
+
+        # The reference normalizes the guidance once more where it uses it; the DiT predicts noise - x0, so the target
+        # that moves x0 along G(c) is v_old - G(c).
+        guidance_rms = guidance.square().flatten(1).mean(dim=1).sqrt()
+        residual = (velocity_old - guidance / guidance_rms.clamp_min(_EPS).reshape(per_pair)).detach() - velocity
+        with torch.no_grad():
+            velocity_gap = velocity - velocity_old
+            kl_by_stream = {
+                stream_name: sde_step_kl(
+                    (velocity_by_stream[stream_name] - velocity_old_by_stream[stream_name])
+                    .square()
+                    .flatten(1)
+                    .mean(dim=1),
+                    sigmas_by_stream[stream_name],
+                    next_sigmas_by_stream[stream_name],
+                )
+                for stream_name in view.streams
+            }
+            kl = view.mean_scalar(kl_by_stream, velocity_by_stream)
+            has_guidance = guidance_rms != 0
+            moves_outward = (velocity_gap * residual).flatten(1).mean(dim=1) > 0
+            masked = has_guidance & moves_outward & (kl >= args.diffusion_art_mask_threshold)
+        pair_loss = sigma * residual.square().flatten(1).mean(dim=1)
+        view_loss_sum = torch.where(has_guidance & ~masked, pair_loss, 0.0).sum()
+        weighted_loss = view.weight_loss(view_loss_sum)
+        total_loss_sum = weighted_loss if total_loss_sum is None else total_loss_sum + weighted_loss
+
+        with torch.no_grad():
+            tag = "" if suffix is None else f"_{suffix}"
+            if suffix is not None:
+                metrics.emit_mean(f"loss{tag}", total=view_loss_sum, count=bsz)
+            metrics.emit_mean(f"art_guided_frac{tag}", total=has_guidance.sum(), count=bsz)
+            metrics.emit_mean(f"art_masked_frac{tag}", total=masked.sum(), count=bsz)
+            metrics.emit_mean(f"art_step_kl{tag}", total=kl.sum(), count=bsz)
+
+    assert total_loss_sum is not None
     with torch.no_grad():
-        velocity_gap = velocity - velocity_old
-        kl = sde_step_kl(
-            velocity_gap.square().flatten(1).mean(dim=1), sigma, prepared.extras["next_sigmas"][stream_name]
-        )
-        has_guidance = guidance_rms != 0
-        moves_outward = (velocity_gap * residual).flatten(1).mean(dim=1) > 0
-        masked = has_guidance & moves_outward & (kl >= ctx.args.diffusion_art_mask_threshold)
-    pair_loss = sigma * residual.square().flatten(1).mean(dim=1)
-    loss_sum = torch.where(has_guidance & ~masked, pair_loss, 0.0).sum()
+        metrics.emit_mean("loss", total=total_loss_sum, count=bsz)
+        multi_stream_run = len(args.forward_extra_streams) > 0
+        for stream_name in group.streams:
+            rollout_model_output = stack_train_pair_rollout_debug(batch, "rollout_step_model_output", stream_name)
+            if rollout_model_output is not None:
+                record_rollout_train_abs_diff(
+                    metrics,
+                    "model_output",
+                    velocity_old_by_stream[stream_name],
+                    rollout_model_output.to(device=ctx.device, dtype=torch.float32),
+                    stream=stream_name if multi_stream_run else None,
+                )
 
-    with torch.no_grad():
-        bsz = len(batch)
-        metrics.emit_mean("loss", total=loss_sum, count=bsz)
-        metrics.emit_mean("art_guided_frac", total=has_guidance.sum(), count=bsz)
-        metrics.emit_mean("art_masked_frac", total=masked.sum(), count=bsz)
-        metrics.emit_mean("art_step_kl", total=kl.sum(), count=bsz)
-        # With --diffusion-debug-mode: how far the trainer's v_old is from the velocity the engine stepped with.
-        rollout_model_output = stack_train_pair_rollout_debug(batch, "rollout_step_model_output", stream_name)
-        if rollout_model_output is not None:
-            record_rollout_train_abs_diff(
-                metrics, "model_output", velocity_old, rollout_model_output.to(device=ctx.device, dtype=torch.float32)
-            )
-
-    return loss_sum
+    return total_loss_sum
