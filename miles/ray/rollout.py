@@ -20,7 +20,6 @@ from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
 from miles.rollout.rm_hub import create_colocated_reward_pools
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
-from miles.rollout.rm_hub.router import normalize_rewards_by_stream_view
 from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
 from miles.utils.arguments import rollout_merges_lora
@@ -390,7 +389,23 @@ class RolloutManager:
         # list[list[Sample]] is for custom reward post process function
         if self.custom_reward_post_process_func is not None:
             return self.custom_reward_post_process_func(self.args, samples)
-        return normalize_rewards_by_stream_view(self.args, samples)
+
+        stream_view_names = tuple(self.args.reward_weights_by_stream_view) or (self.args.primary_stream,)
+        raw_rewards_by_stream_view: dict[str, list[float]] = {}
+        rewards_by_stream_view: dict[str, list[float]] = {}
+        for stream_view_name in stream_view_names:
+            raw_rewards = [sample.get_reward_value(self.args, stream_view_name) for sample in samples]
+            rewards_flat = torch.tensor(raw_rewards, dtype=torch.float)
+            rewards = rewards_flat.view(-1, self.args.n_samples_per_prompt)
+            mean = rewards_flat.mean() if self.args.globalize_reward_mean else rewards.mean(dim=-1, keepdim=True)
+            rewards = rewards - mean
+            if self.args.grpo_std_normalization:
+                std = rewards_flat.std() if self.args.globalize_reward_std else rewards.std(dim=-1, keepdim=True)
+                # matches flow_grpo's `+ 1e-4` in both stat_tracking branches
+                rewards = rewards / (std + 1e-4)
+            raw_rewards_by_stream_view[stream_view_name] = raw_rewards
+            rewards_by_stream_view[stream_view_name] = rewards.flatten().tolist()
+        return raw_rewards_by_stream_view, rewards_by_stream_view
 
     def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
         """
