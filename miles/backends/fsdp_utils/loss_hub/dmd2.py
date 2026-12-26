@@ -454,9 +454,7 @@ def _record_rollout_parity(
     per_pair_diff = 0.0
     for stream_name, x0 in x0_by_stream.items():
         rollout_x0 = rollout_x0_by_stream[stream_name]
-        record_rollout_train_abs_diff(
-            metrics, "x0", x0, rollout_x0, stream=stream_name if len(x0_by_stream) > 1 else None
-        )
+        record_rollout_train_abs_diff(metrics, "x0", x0, rollout_x0, stream=stream_name, streams=x0_by_stream)
         stream_diff = (x0 - rollout_x0).abs().mean(dim=tuple(range(1, x0.ndim)))
         per_pair_diff = per_pair_diff + (x0[0].numel() / num_elements) * stream_diff
     for index, pair in enumerate(batch):

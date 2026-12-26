@@ -119,6 +119,8 @@ def test_stream_group_and_view_projections():
         build_stream_group(("visual",), mode="flatten")
     with pytest.raises(ValueError, match="expected stream=weight"):
         build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="0.5")
+    with pytest.raises(ValueError, match="Empty entry in --stream-loss-weight"):
+        build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,")
 
     sep = build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,audio=0.25")
     assert sep.view_names == ("visual", "audio")
@@ -238,6 +240,68 @@ def test_single_stream_nft_bitwise_parity():
 
     reduced = metrics.reduce()
     assert "nft_r_mean" in reduced and "nft_r_mean_visual" not in reduced
+
+    # Multi-pair bf16 + kl_beta > 0 must match (per_pair + kl_beta * kl).sum() bit-for-bit.
+    kl_beta = 0.37
+    kl_args = _nft_args(streams=("visual",), kl_beta={"visual": kl_beta})
+    kl_args.forward_extra_streams = []
+    kl_args.diffusion_nft_adaptive_weight = False
+    kl_ctx = DiffusionLossContext(
+        models={"transformer": nn.Identity()},
+        train_pipeline_config=_StubConfig(),
+        sde_backends={},
+        args=kl_args,
+        forward_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+    )
+    samples_b4 = [
+        Sample(
+            index=idx,
+            prompt="p",
+            dit_trajectory=DiTTrajectory(
+                latents=torch.randn(2, 2, 3, generator=torch.Generator().manual_seed(20 + idx)),
+                timesteps=sigmas * 1000.0,
+                sigmas=sigmas,
+            ),
+            denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(), neg_cond_kwargs=None),
+        )
+        for idx in range(4)
+    ]
+    pairs_b4 = expand_samples_to_train_pairs(
+        kl_args, samples_b4, {"visual": [-1.3, 0.7, 2.1, -0.4]}, {"visual": [0.1, 0.5, 0.9, 0.3]}
+    )["train_data"]
+    prep_b4 = prepare_nft_batch(kl_ctx, pairs_b4, microbatch_id=1, optim_step_idx=0).actor
+    gen_b4 = torch.Generator().manual_seed(99)
+    new_bf16 = torch.randn(4, 2, 3, generator=gen_b4, dtype=torch.bfloat16)
+    old_bf16 = torch.randn(4, 2, 3, generator=gen_b4, dtype=torch.bfloat16)
+    ref_bf16 = torch.randn(4, 2, 3, generator=gen_b4, dtype=torch.bfloat16)
+    got_bf16 = nft_loss_formula(
+        kl_ctx,
+        pairs_b4,
+        prep_b4,
+        new_pred={"visual": new_bf16},
+        old_pred={"visual": old_bf16},
+        ref_pred={"visual": ref_bf16},
+        metrics=new_metric_buffer(
+            None,
+            torch.device("cpu"),
+            ["transformer"],
+            streams=("visual",),
+            stream_group=kl_args.stream_group,
+            stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
+        ),
+        optim_step_idx=0,
+        train_output_inputs=[],
+    )
+    x0_b4 = prep_b4.extras["x0"]["visual"].to(torch.bfloat16)
+    xt_b4 = prep_b4.latents["visual"].to(torch.bfloat16)
+    t_b4 = prep_b4.timesteps["visual"].view(4, 1, 1).to(torch.bfloat16)
+    r_b4 = nft_r_from_advantages(prep_b4.advantage["visual"], adv_clip_max=clip).to(torch.bfloat16)
+    pos_b4 = ((xt_b4 - t_b4 * (beta * new_bf16 + (1.0 - beta) * old_bf16) - x0_b4) ** 2).mean(dim=(1, 2))
+    neg_b4 = ((xt_b4 - t_b4 * ((1.0 + beta) * old_bf16 - beta * new_bf16) - x0_b4) ** 2).mean(dim=(1, 2))
+    per_pair_b4 = (r_b4 * pos_b4 / beta + (1.0 - r_b4) * neg_b4 / beta) * clip
+    kl_b4 = ((new_bf16 - ref_bf16) ** 2).mean(dim=(1, 2))
+    assert torch.equal(got_bf16, (per_pair_b4 + kl_beta * kl_b4).sum())
 
 
 def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():

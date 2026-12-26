@@ -37,6 +37,7 @@ def args(monkeypatch: pytest.MonkeyPatch) -> Namespace:
         model_backend_path = "external.Backend"
         primary_stream = "visual"
         forward_extra_streams = ()
+        multistream_rl_losses = frozenset()
         supports_cfg_training = True
         tasks = ("t2v",)
 

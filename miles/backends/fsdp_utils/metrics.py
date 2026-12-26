@@ -235,7 +235,7 @@ def record_rollout_train_abs_diff(
     component: str | None = None,
     stream: str | None = None,
     *,
-    streams: Collection[str] | None = None,
+    streams: Collection[str] = (),
 ) -> None:
     """Record the train-vs-rollout deviation, also split by `component` and by `stream` when multi-stream."""
     bsz = train.shape[0]
@@ -248,9 +248,7 @@ def record_rollout_train_abs_diff(
     if component is not None:
         metrics.emit_mean(f"{prefix}_mean_abs_diff_{component}", total=total, count=count)
     if stream is not None:
-        if streams is not None:
-            if stream not in streams:
-                raise KeyError(f"Unknown stream {stream!r}; expected one of {list(streams)}")
-            if len(streams) <= 1:
-                return
-        metrics.emit_mean(f"{prefix}_mean_abs_diff_{stream}", total=total, count=count)
+        if stream not in streams:
+            raise KeyError(f"Unknown stream {stream!r}; expected one of {list(streams)}")
+        if len(streams) > 1:
+            metrics.emit_mean(f"{prefix}_mean_abs_diff_{stream}", total=total, count=count)

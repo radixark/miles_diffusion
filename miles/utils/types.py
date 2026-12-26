@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -191,13 +192,17 @@ class Sample:
 
         return sample
 
-    def get_reward_value(
-        self, args: Namespace, stream_view_name: str | None = None, *, evaluation: bool = False
-    ) -> float:
-        if not isinstance(self.reward, dict):
-            return float(self.reward)
-        key = (args.eval_reward_key if evaluation else args.reward_key) or stream_view_name
-        return float(self.reward[key])
+    def get_reward_value(self, args: Namespace, stream_view_name: str, *, evaluation: bool = False) -> float:
+        key = args.eval_reward_key if evaluation else args.reward_key
+        if key is not None:
+            if not isinstance(self.reward, Mapping):
+                raise TypeError(
+                    f"Expected dict sample.reward for reward key {key!r}, got {type(self.reward).__name__}"
+                )
+            return float(self.reward[key])
+        if isinstance(self.reward, Mapping):
+            return float(self.reward[stream_view_name])
+        return float(self.reward)
 
     @property
     def generated_media(self) -> GeneratedMedia:

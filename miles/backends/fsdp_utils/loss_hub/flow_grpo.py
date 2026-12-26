@@ -349,7 +349,8 @@ def flow_grpo_loss_formula(
                     new_pred[stream_name].float(),
                     rollout_model_output.to(device=ctx.device, dtype=torch.float32),
                     component=prepared.component_name if len(ctx.models) > 1 else None,
-                    stream=stream_name if multi_stream else None,
+                    stream=stream_name,
+                    streams=prepared.latents,
                 )
 
     return loss_sum

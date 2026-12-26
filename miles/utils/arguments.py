@@ -119,11 +119,7 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], cfg_cls: type) -
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    multistream_losses = (
-        cfg_cls.multistream_rl_losses
-        if issubclass(cfg_cls, train_pipeline_config.TrainPipelineConfig)
-        else frozenset()
-    )
+    multistream_losses = cfg_cls.multistream_rl_losses
     actor_hooks = LOSS_HOOKS.get((args.loss_type, "actor"))
     primary_only = args.loss_type == "art" or (
         actor_hooks is not None and actor_hooks.supports_stream_views and args.loss_type not in multistream_losses
@@ -337,10 +333,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--stream-filter-policy",
                 type=str,
                 choices=list(STREAM_FILTER_POLICIES),
-                default="any",
+                default=None,
                 help=(
-                    "Dynamic zero-std prompt-group filter policy when multiple stream views are active (--stream-mode "
-                    "separate): 'any' keeps a prompt group when at least one view has non-zero reward std; 'all' "
+                    "Dynamic zero-std prompt-group filter policy when multiple stream views and "
+                    "--dynamic-sampling-filter-path are active (--stream-mode separate; defaults to 'any'): "
+                    "'any' keeps a prompt group when at least one view has non-zero reward std; 'all' "
                     "requires every view to have non-zero std; 'primary' checks only the primary stream view."
                 ),
             )
@@ -1775,10 +1772,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
                     "clap / dover / audiobox / custom_api / openai_api / none), a real-weighted linear combination "
                     "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
-                    "'1.0*pickscore-0.2*ocr' for penalty terms, 'audiobox:ce' for dict subkeys), or per-view "
-                    "assignments under --stream-mode separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox:ce'). "
-                    "'none' returns constant 0 and skips decoding training rollouts when no active scorer reads media. "
-                    "Per-sample metadata.rm_type overrides plain scalar --rm-type only."
+                    "'1.0*pickscore-0.2*ocr' for penalty terms), or per-view assignments under --stream-mode "
+                    "separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and "
+                    "skips decoding training rollouts when no active scorer reads media. Per-sample metadata.rm_type "
+                    "overrides plain scalar --rm-type only; ignored when --custom-rm-path is set."
                 ),
             )
             for rm_type in ("custom_api", "openai_api"):
@@ -2109,7 +2106,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Replace the built-in reward dispatch with a user-supplied batched function. "
-                    "Signature: `async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]`. "
+                    "Signature: `async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float | dict[str, float]]`. "
                     "Wired in batched_async_rm only — per-sample async_rm dispatch was deliberately "
                     "removed to avoid the (args, sample) vs (args, list) signature ambiguity. "
                     "If you want per-sample routing, do it inside your batched function. "
@@ -3475,18 +3472,23 @@ def miles_validate_args(args):
         if supports_stream_views
         else build_joint_stream_group(args.fsdp_supervised_streams)
     )
-    if args.stream_filter_policy not in STREAM_FILTER_POLICIES:
-        raise ValueError(
-            f"Unknown --stream-filter-policy {args.stream_filter_policy!r}; expected one of {STREAM_FILTER_POLICIES}"
-        )
-    if args.stream_filter_policy != "any" and len(args.stream_group.views) == 1:
-        raise ValueError(
-            f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
-            f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
-        )
-    if args.stream_filter_policy == "primary" and args.primary_stream not in args.stream_group.view_names:
-        raise ValueError(
-            f"--stream-filter-policy 'primary' requires primary stream {args.primary_stream!r} among active "
-            f"stream views {list(args.stream_group.view_names)}"
-        )
+    if args.stream_filter_policy is not None:
+        if args.stream_filter_policy not in STREAM_FILTER_POLICIES:
+            raise ValueError(
+                f"Unknown --stream-filter-policy {args.stream_filter_policy!r}; expected one of {STREAM_FILTER_POLICIES}"
+            )
+        if args.dynamic_sampling_filter_path is None:
+            raise ValueError("--stream-filter-policy requires --dynamic-sampling-filter-path")
+        if len(args.stream_group.views) == 1:
+            raise ValueError(
+                f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
+                f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
+            )
+        if args.stream_filter_policy == "primary" and args.primary_stream not in args.stream_group.view_names:
+            raise ValueError(
+                f"--stream-filter-policy 'primary' requires primary stream {args.primary_stream!r} among active "
+                f"stream views {list(args.stream_group.view_names)}"
+            )
+    else:
+        args.stream_filter_policy = "any"
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, args.stream_group.view_names)
