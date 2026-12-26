@@ -15,7 +15,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 |---|---|---|
 | Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
-| Per-sample override | `metadata.rm_type` in JSONL | Overrides plain scalar `--rm-type` |
+| Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
 
 ## 2. Built-in reward models
@@ -434,11 +434,9 @@ function that reads `args.rm_url`.
 ```
 generate_and_rm_microgroup()
   → batched_async_rm(args, microgroup)          # rm_hub/__init__.py
-    → custom_rm_path?         user batched function -> float or dict[str, float]
-    → plain scalar rm_type?   group samples by (metadata.rm_type or args.rm_type)
-                              and call each load_builtin_rm(rm) batch once -> float
-    → weighted / per-view?    score unique RM union once via asyncio.gather,
-                              record raw RM entries + linear-combination view entries -> dict[str, float]
+    → custom_rm_path?   user batched function -> float or dict[str, float]
+    → built-in union    score unique RMs needed across samples once via asyncio.gather,
+                        record raw RM entries + per-view weighted sums -> dict[str, float]
   → sample.reward = score
 
 # after the rollout, in the RolloutManager Ray actor:

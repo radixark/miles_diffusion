@@ -4,7 +4,6 @@ from miles.streams.group import (
     STREAM_FILTER_POLICIES,
     STREAM_MODES,
     StreamGroup,
-    build_joint_stream_group,
     build_stream_group,
     parse_stream_loss_weights,
 )
@@ -15,7 +14,6 @@ __all__ = [
     "STREAM_MODES",
     "StreamGroup",
     "StreamView",
-    "build_joint_stream_group",
     "build_stream_group",
     "parse_stream_loss_weights",
 ]

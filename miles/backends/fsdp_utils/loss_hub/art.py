@@ -230,8 +230,7 @@ def art_loss_formula(
                     "model_output",
                     velocity_old_by_stream[stream_name],
                     rollout_model_output.to(device=ctx.device, dtype=torch.float32),
-                    stream=stream_name,
-                    streams=forward_streams,
+                    stream=stream_name if len(forward_streams) > 1 else None,
                 )
 
     return total_loss_sum

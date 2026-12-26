@@ -18,7 +18,7 @@ def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
         if not nonzero:
             rounded = round(rewards[0], 1)
             zero_reasons.append(f"{stream_view_name}:{rounded}" if is_multi_stream_view else str(rounded))
-    policy = args.stream_filter_policy if is_multi_stream_view else "any"
+    policy = args.stream_filter_policy
     if policy == "all":
         keep = all(nonzero_by_stream_view.values())
     elif policy == "primary":

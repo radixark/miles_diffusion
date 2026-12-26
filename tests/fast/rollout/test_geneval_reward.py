@@ -345,10 +345,12 @@ async def test_geneval_rm_rejects_a_row_it_cannot_score(monkeypatch, metadata, m
 async def test_batched_async_rm_uses_geneval_batch_fast_path(monkeypatch):
     geneval_rm = AsyncMock(return_value=[1.0, 0.5])
     monkeypatch.setattr(geneval_module, "geneval_rm", geneval_rm)
-    args = Namespace(custom_rm_path=None, rm_type="geneval")
+    args = Namespace(
+        custom_rm_path=None, rm_type="geneval", reward_weights_by_stream_view={"visual": {"geneval": 1.0}}
+    )
     samples = [Sample(index=3), Sample(index=1)]
 
-    assert await batched_async_rm(args, samples) == [1.0, 0.5]
+    assert await batched_async_rm(args, samples) == [{"geneval": 1.0, "visual": 1.0}, {"geneval": 0.5, "visual": 0.5}]
     geneval_rm.assert_awaited_once_with(args, samples)
 
 

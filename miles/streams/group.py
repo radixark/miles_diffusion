@@ -70,15 +70,6 @@ class StreamGroup:
             yield view, values_by_view[view.name]
 
 
-def build_joint_stream_group(streams: Sequence[str]) -> StreamGroup:
-    """Build the fixed single-view `StreamGroup` for joint-only losses (`policy_loss`, `dmd2`, `sft_loss`)."""
-    stream_tuple = tuple(streams)
-    if not stream_tuple:
-        raise ValueError("StreamGroup requires at least one supervised stream")
-    view_name = stream_tuple[0] if len(stream_tuple) == 1 else "joint"
-    return StreamGroup(streams=stream_tuple, views=(StreamView(name=view_name, streams=stream_tuple),))
-
-
 def build_stream_group(
     streams: Sequence[str],
     *,
@@ -91,15 +82,12 @@ def build_stream_group(
         raise ValueError("StreamGroup requires at least one supervised stream")
     if mode is not None and mode not in STREAM_MODES:
         raise ValueError(f"Unknown --stream-mode {mode!r}; expected one of {STREAM_MODES}")
-    if len(stream_tuple) == 1:
-        if mode is not None or raw_loss_weight is not None:
-            raise ValueError(
-                "--stream-mode and --stream-loss-weight require multiple supervised streams; "
-                f"got single stream {list(stream_tuple)}"
-            )
-        sole = stream_tuple[0]
-        return StreamGroup(streams=stream_tuple, views=(StreamView(name=sole, streams=(sole,)),))
-    if mode is None:
+    if len(stream_tuple) == 1 and (mode is not None or raw_loss_weight is not None):
+        raise ValueError(
+            "--stream-mode and --stream-loss-weight require multiple supervised streams; "
+            f"got single stream {list(stream_tuple)}"
+        )
+    if len(stream_tuple) > 1 and mode is None:
         raise ValueError(
             f"Multiple supervised streams {list(stream_tuple)} require explicit --stream-mode "
             f"({' or '.join(STREAM_MODES)})"
