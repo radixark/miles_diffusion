@@ -27,6 +27,7 @@ from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelin
 from miles.backends.fsdp_utils.loss_hub.nft import corrupt, nft_batch, nft_loss_formula, nft_r_from_advantages
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
+from miles.streams.group import build_stream_group
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import function_registry
 from miles.utils.types import Sample
@@ -39,6 +40,9 @@ def _args(**overrides):
         globalize_reward_std=False,
         grpo_std_normalization=True,
         reward_key=None,
+        primary_stream="visual",
+        forward_extra_streams=[],
+        stream_group=build_stream_group(("visual",)),
         diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_final_steps",
         diffusion_nft_num_dropped_timesteps=0,
         seed=42,
@@ -65,10 +69,11 @@ class TestNftMath:
         torch.manual_seed(0)
         new_pred, old_pred = {"visual": torch.randn(2, 4)}, {"visual": torch.randn(2, 4)}
         prepared = SimpleNamespace(
-            extras={"x0": torch.randn(2, 4)},
+            extras={"x0": {"visual": torch.randn(2, 4)}},
             latents={"visual": torch.randn(2, 4)},
             timesteps={"visual": torch.tensor([0.3, 0.7])},
             advantage=torch.tensor([1.0, -1.0]),
+            view_advantages={"visual": torch.tensor([1.0, -1.0])},
         )
         batch = [{"nft_num_timesteps": 1}, {"nft_num_timesteps": 1}]
         metrics = SimpleNamespace(emit_mean=lambda *args, **kwargs: None)
@@ -80,6 +85,8 @@ class TestNftMath:
                 diffusion_nft_adaptive_weight=True,
                 diffusion_kl_beta={"visual": kl_beta},
                 primary_stream="visual",
+                forward_extra_streams=[],
+                stream_group=build_stream_group(("visual",)),
             )
             ctx = SimpleNamespace(args=args, device=torch.device("cpu"))
             return nft_loss_formula(
@@ -115,7 +122,7 @@ class TestNftHooks:
 
         samples = [Sample(index=0, prompt="a", dit_trajectory=_Traj(), denoising_env=_Env())]
         out = expand_samples_to_train_pairs(_args(diffusion_nft_num_dropped_timesteps=2), samples, [0.0], [0.0])
-        assert [pair["timestep"] for pair in out["train_data"]] == pytest.approx([1.0, 0.8, 0.6])
+        assert [pair["timestep"]["visual"] for pair in out["train_data"]] == pytest.approx([1.0, 0.8, 0.6])
 
     def test_custom_timestep_strategy_picks_the_train_steps(self):
         # grid [1.0, 0.75, 0.5, 0.25, 0.0], strategy keeps steps {0, 3} -> trains at {1.0, 0.25}
@@ -137,7 +144,7 @@ class TestNftHooks:
         args = _args(diffusion_nft_timestep_strategy_path="test:keep_first_and_last")
         with function_registry.temporary("test:keep_first_and_last", keep_first_and_last):
             out = expand_samples_to_train_pairs(args, samples, [0.0], [0.0])
-        assert [pair["timestep"] for pair in out["train_data"]] == [1.0, 0.25]
+        assert [pair["timestep"]["visual"] for pair in out["train_data"]] == [1.0, 0.25]
 
     def test_convert_expands_k_timestep_pairs(self):
         class _Traj:
@@ -160,8 +167,8 @@ class TestNftHooks:
         rewards = [-1.0, 1.0]
         out = expand_samples_to_train_pairs(args, samples, rewards, raw_rewards)
         assert len(out["train_data"]) == 4
-        assert {p["timestep"] for p in out["train_data"]} == {1.0, 0.5}
-        assert out["train_data"][0]["x0"] is out["train_data"][1]["x0"]
+        assert {p["timestep"]["visual"] for p in out["train_data"]} == {1.0, 0.5}
+        assert out["train_data"][0]["x0"]["visual"] is out["train_data"][1]["x0"]["visual"]
         assert out["train_data"][0]["advantage"] == rewards[0]
         assert out["train_data"][2]["advantage"] == rewards[1]
 
@@ -186,7 +193,7 @@ class TestNftHooks:
         out = expand_samples_to_train_pairs(_args(), samples, [1.0, 2.0], [1.0, 2.0])
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
         assert per_sample == {0: [1.0, 0.5], 1: [1.0, pytest.approx(0.3)]}
 
     def test_convert_requires_rollout_sigmas(self):
@@ -248,7 +255,7 @@ class TestPrepareNftBatch:
             models={"transformer": torch.nn.Identity()},
             train_pipeline_config=config,
             sde_backends={},
-            args=Namespace(seed=42),
+            args=Namespace(seed=42, primary_stream="visual"),
             forward_dtype=torch.float32,
             device=torch.device("cpu"),
         )
@@ -256,10 +263,11 @@ class TestPrepareNftBatch:
     def _batch(self):
         return [
             {
-                "x0": torch.zeros(2, 2),
-                "timestep": sigma,
+                "x0": {"visual": torch.zeros(2, 2)},
+                "timestep": {"visual": sigma},
                 "denoising_env": self._Env(),
                 "advantage": 1.0,
+                "view_advantages": {"visual": 1.0},
                 "nft_num_timesteps": len(self.SIGMAS),
             }
             for sigma in self.SIGMAS
@@ -317,8 +325,8 @@ class TestNftDeterminism:
         args = _args(diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_random_steps")
         first = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
         second = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
-        got = [p["timestep"] for p in first["train_data"]]
-        assert got == [p["timestep"] for p in second["train_data"]]
+        got = [p["timestep"]["visual"] for p in first["train_data"]]
+        assert got == [p["timestep"]["visual"] for p in second["train_data"]]
         # Shuffled, not just handed back in grid order.
         assert got[: len(got) // 2] != sorted(got[: len(got) // 2], reverse=True)
 
@@ -335,7 +343,7 @@ class TestNftDeterminism:
         out = expand_samples_to_train_pairs(args, samples, [0.0] * len(samples), [0.0] * len(samples))
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
         assert all(len(set(sigmas)) == 3 for sigmas in per_sample.values())
         assert set().union(*per_sample.values()) == {1.0, 0.75, 0.5, 0.25}
         # The recorded NFT e2e standards depend on this exact per-sample order.
@@ -349,7 +357,7 @@ class TestNftDeterminism:
         out = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
         per_sample = {}
         for pair in out["train_data"]:
-            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"])
+            per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
         assert len(per_sample) == 2
         assert list(per_sample.values())[0] != list(per_sample.values())[1]
 

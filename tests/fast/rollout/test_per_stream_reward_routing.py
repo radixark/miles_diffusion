@@ -65,6 +65,7 @@ def _args(**overrides) -> Namespace:
         globalize_reward_mean=False,
         globalize_reward_std=False,
         custom_eval_rollout_log_function_path=None,
+        stream_filter_policy="any",
         num_steps_per_rollout=1,
         rollout_batch_size=2,
         global_batch_size=2,
