@@ -166,6 +166,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--lr` | float | `1e-6` | |
 | `--adam-beta1` / `--adam-beta2` | float | `0.9` / `0.999` | β₂ matches flow_grpo, not the LLM-side `0.95`. |
 | `--adam-eps` | float | `1e-8` | |
+| `--optimizer-offload` | enum | `none` | `none` / `between-steps`. `between-steps` keeps AdamW's state in pinned host memory (8 bytes per fp32 parameter) and updates chunk by chunk on the GPU: the same results, less GPU memory, a slower optimizer step. Not with `--fsdp-cpu-offload`. |
 | `--weight-decay` | float | `0.0` | |
 | `--clip-grad` | float | `1.0` | |
 | `--lr-decay-style` | str | `constant` | `constant` / `linear` / `cosine` / `inverse-square-root` / `WSD`. |

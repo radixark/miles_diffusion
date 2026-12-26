@@ -89,7 +89,7 @@ swap them back afterward, dropping FSDP's gathered copies on both sides so no fo
 reads stale weights; the actor's backward re-gathers its restored shards.
 
 EMA state lives on the same device as its actor parameter. Sleep moves it to
-pinned CPU memory together with AdamW state, and wake moves both back.
+pinned CPU memory, and wake moves it back.
 
 Rollout publication pushes the current actor weights unless
 `--rollout-weights ema` asks for the EMA weights.
@@ -127,6 +127,7 @@ gradients instead of transferring them. Transfers use pinned CPU
 storage and enqueue asynchronous copies before synchronization; Parameter objects
 and optimizer bindings are preserved. A natively CPU-offloaded model never sleeps,
 as in miles: its parameter shards stay on CPU and its buffers stay on GPU.
+With `--optimizer-offload between-steps` AdamW state is on the CPU already, and wake leaves it there.
 
 Sleep retains the model's own CPU tensors, without a second actor backup. Reference and
 teacher weights never change, so waking keeps their pinned host copies and each

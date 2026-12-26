@@ -13,6 +13,8 @@ one value. They separate at step 3. Two rollouts would exercise none of that.
 The NFT-side metrics are what the GRPO e2e cannot cover: NFT has no log-prob ratio, its
 loss is the two-branch x0-MSE, and nft_t_mean tracks the sigma grid the prepare hook feeds
 the DiT.
+
+--optimizer-offload between-steps changes no metric. Here it meets EMA, sleep / wake and the skipped step.
 """
 
 from tests.ci.e2e_metrics_registry import register_e2e_ci
@@ -26,7 +28,8 @@ register_e2e_ci(
         "--num-rollout",
         "4",
         "--extra-args",
-        "--use-output-store --output-store-mooncake-master 127.0.0.1:50066 --output-store-protocol rdma",
+        "--use-output-store --output-store-mooncake-master 127.0.0.1:50066 --output-store-protocol rdma "
+        "--optimizer-offload between-steps",
     ],
     metrics=[
         "rollout/reward/raw_num_samples",
