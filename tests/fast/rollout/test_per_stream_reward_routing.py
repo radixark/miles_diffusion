@@ -57,6 +57,7 @@ def _args(**overrides) -> Namespace:
         custom_rm_path=None,
         reward_key=None,
         eval_reward_key=None,
+        eval_datasets=(),
         reward_weights_by_stream_view={},
         n_samples_per_prompt=2,
         advantage_estimator="grpo",
@@ -104,6 +105,18 @@ def test_resolve_reward_weights_real_weights_subkeys_and_validation():
     with pytest.raises(ValueError, match="--reward-key='ce' cannot be combined"):
         resolve_reward_weights_by_stream_view(
             _args(rm_type="0.5*pickscore+0.5*audiobox:ce", reward_key="ce"), ("visual",)
+        )
+    with pytest.raises(ValueError, match="selects one scalar across all views"):
+        resolve_reward_weights_by_stream_view(
+            _args(custom_rm_path="pkg.rm", reward_key="weighted"), ("visual", "audio")
+        )
+    with pytest.raises(ValueError, match="Eval dataset 'gen' sets rm_type='geneval'"):
+        resolve_reward_weights_by_stream_view(
+            _args(
+                rm_type="0.5*pickscore+0.5*hps",
+                eval_datasets=[Namespace(name="gen", rm_type="geneval", metadata_overrides={})],
+            ),
+            ("visual",),
         )
 
 
@@ -229,6 +242,19 @@ def test_custom_rm_dict_supports_per_stream_view_linear_combination(monkeypatch)
     assert samples[1].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.9, "visual": pytest.approx(1.8), "audio": 0.9}
     assert _compute_zero_std_metrics(args, samples) == {"zero_std/visual/count_1.8": 1}
 
+    async def scalar_custom_rm(rm_args, batch):
+        return [0.75 for _ in batch]
+
+    monkeypatch.setattr(rm_hub, "load_function", lambda path: scalar_custom_rm)
+    # Plain scalar --rm-type inherited from a stock launcher is ignored when --custom-rm-path is set.
+    for inherited_rm in ("none", "ocr"):
+        plain_custom = _args(custom_rm_path="pkg.scalar_rm", rm_type=inherited_rm)
+        assert asyncio.run(batched_async_rm(plain_custom, [Sample(prompt="p")])) == [0.75]
+
+    ext_custom = _args(custom_rm_path="pkg.scalar_rm", rm_type="1.0*aes")
+    with pytest.raises(TypeError, match="must return a Mapping per sample"):
+        asyncio.run(batched_async_rm(ext_custom, [Sample(prompt="p")]))
+
 
 def test_always_dict_normalization_filter_and_custom_post_process():
     """Catches accidental len==1 scalar folding in _post_process_rewards, custom post-process, or transpose."""
@@ -269,6 +295,12 @@ def test_always_dict_normalization_filter_and_custom_post_process():
         {"joint": [0.2, 0.8]},
         {"joint": [-0.5, 0.5]},
     )
+    bad_mgr = Namespace(
+        args=single_args,
+        custom_reward_post_process_func=lambda a, s: ({"wrong": [0.2, 0.8]}, {"wrong": [-0.5, 0.5]}),
+    )
+    with pytest.raises(ValueError, match="keyed by active stream views"):
+        raw_cls._post_process_rewards(bad_mgr, single_samples)
 
     adv_dicts, raw_dicts = transpose_stream_view_rewards(2, {"joint": [-1.0, 1.0]}, {"joint": [0.2, 0.9]})
     assert adv_dicts == [{"joint": -1.0}, {"joint": 1.0}]

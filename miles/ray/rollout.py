@@ -5,7 +5,7 @@ import multiprocessing
 import random
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -387,10 +387,24 @@ class RolloutManager:
         self, samples: list[Sample] | list[list[Sample]]
     ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
         # list[list[Sample]] is for custom reward post process function
-        if self.custom_reward_post_process_func is not None:
-            return self.custom_reward_post_process_func(self.args, samples)
-
         stream_view_names = tuple(self.args.reward_weights_by_stream_view)
+        if self.custom_reward_post_process_func is not None:
+            raw_rewards_by_stream_view, rewards_by_stream_view = self.custom_reward_post_process_func(
+                self.args, samples
+            )
+            expected_views = set(stream_view_names)
+            if (
+                not isinstance(raw_rewards_by_stream_view, Mapping)
+                or not isinstance(rewards_by_stream_view, Mapping)
+                or set(raw_rewards_by_stream_view) != expected_views
+                or set(rewards_by_stream_view) != expected_views
+            ):
+                raise ValueError(
+                    "--custom-reward-post-process-path must return (raw_rewards, rewards) dicts keyed by active "
+                    f"stream views {list(stream_view_names)}, got raw={list(raw_rewards_by_stream_view) if isinstance(raw_rewards_by_stream_view, Mapping) else type(raw_rewards_by_stream_view).__name__} "
+                    f"and rewards={list(rewards_by_stream_view) if isinstance(rewards_by_stream_view, Mapping) else type(rewards_by_stream_view).__name__}"
+                )
+            return raw_rewards_by_stream_view, rewards_by_stream_view
         raw_rewards_by_stream_view: dict[str, list[float]] = {}
         rewards_by_stream_view: dict[str, list[float]] = {}
         for stream_view_name in stream_view_names:
@@ -478,9 +492,7 @@ class RolloutManager:
                     t = s.generated_output
                     if t is None or t.ndim != 4:
                         continue
-                    reward = (
-                        s.reward.get(reward_key, s.reward) if (reward_key and isinstance(s.reward, dict)) else s.reward
-                    )
+                    reward = s.reward[reward_key] if (reward_key and isinstance(s.reward, dict)) else s.reward
                     caption = f"{str(s.prompt)[:160]} | reward={reward}"
                     stem = os.path.join(media_dir, f"{media_key.replace('/', '_')}_{sample_index}")
                     path = write_sample_media(s, stem, fps=fps)
@@ -928,7 +940,7 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bo
         prefix = f"zero_std/{stream_view_name}/count_" if is_multi_stream_view else "zero_std/count_"
         zero_std_values: list[str] = []
         for sample_group in all_sample_groups.values():
-            if not sample_group or any(sample.reward is None for sample in sample_group):
+            if not sample_group:
                 continue
             rewards = [
                 sample.get_reward_value(args, stream_view_name, evaluation=evaluation) for sample in sample_group

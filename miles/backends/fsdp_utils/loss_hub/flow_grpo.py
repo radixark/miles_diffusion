@@ -73,8 +73,8 @@ def flow_grpo_batch(
         stack_train_pair_field(batch, "log_prob_rollout", device) if "log_prob_rollout" in batch[0] else None
     )
     advantage = {
-        name: torch.clamp(vals, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
-        for name, vals in stack_train_pair_scalars(batch, "advantage", device).items()
+        stream_view_name: torch.clamp(view_advantages, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+        for stream_view_name, view_advantages in stack_train_pair_scalars(batch, "advantage", device).items()
     }
 
     guidance_scale = args.diffusion_guidance_scale
