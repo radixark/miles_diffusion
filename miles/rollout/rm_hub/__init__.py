@@ -130,6 +130,11 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
         _reject_eval_dataset_rm_overrides(args, f"cannot override weighted or per-view --rm-type={args.rm_type!r}")
 
     weights_by_stream_view = parse_rm_type_by_stream_view(args.rm_type)
+    if len(names) > 1 and (not weights_by_stream_view or None in weights_by_stream_view):
+        raise ValueError(
+            f"Multiple stream views {names} require explicit per-view --rm-type='<view>=...' assignments "
+            f"(or --stream-mode flatten for a shared reward), got --rm-type={args.rm_type!r}"
+        )
     if weights_by_stream_view and None not in weights_by_stream_view:
         unknown = sorted(set(weights_by_stream_view) - set(names))
         if unknown:

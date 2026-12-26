@@ -932,7 +932,11 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
 
 def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
     all_sample_groups = group_by(all_samples, lambda sample: sample.group_index)
-    target_stream_views = tuple(args.reward_weights_by_stream_view)
+    target_stream_views = (
+        (args.eval_reward_key,)
+        if (evaluation and args.eval_reward_key is not None)
+        else tuple(args.reward_weights_by_stream_view)
+    )
     is_multi_stream_view = len(target_stream_views) > 1
 
     metrics: dict[str, int] = {}
