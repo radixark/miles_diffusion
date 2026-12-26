@@ -202,6 +202,11 @@ class Sample:
             return float(self.reward[key])
         if isinstance(self.reward, Mapping):
             return float(self.reward[stream_view_name])
+        if len(args.reward_weights_by_stream_view) > 1:
+            raise TypeError(
+                f"Expected dict sample.reward keyed by active stream views "
+                f"{list(args.reward_weights_by_stream_view)}, got {type(self.reward).__name__}"
+            )
         return float(self.reward)
 
     @property

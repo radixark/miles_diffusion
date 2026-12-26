@@ -97,6 +97,8 @@ def test_resolve_reward_weights_real_weights_and_validation():
         resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore,other=clap"), ("visual", "audio"))
     with pytest.raises(ValueError, match="missing reward assignment"):
         resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore"), ("visual", "audio"))
+    with pytest.raises(ValueError, match="require explicit per-view"):
+        resolve_reward_weights_by_stream_view(_args(rm_type="pickscore"), ("visual", "audio"))
     with pytest.raises(ValueError, match="Empty entry in --rm-type"):
         resolve_reward_weights_by_stream_view(_args(rm_type="visual=pickscore,"), ("visual",))
     with pytest.raises(ValueError, match="Unknown reward 'clip'"):
@@ -258,6 +260,16 @@ def test_custom_rm_replaces_rm_type_and_supports_per_view_dicts(monkeypatch):
 
     assert samples[0].reward == {"aes": 2.0, "ocr": 0.5, "sync": 0.4, "visual": 1.8, "audio": 0.4}
     assert _compute_zero_std_metrics(args, samples) == {"zero_std/visual/count_1.8": 1}
+    eval_key_args = _args(
+        custom_rm_path="pkg.rm",
+        eval_reward_key="aes",
+        reward_weights_by_stream_view={"visual": {}, "audio": {}},
+    )
+    assert _compute_zero_std_metrics(eval_key_args, samples, evaluation=True) == {"zero_std/count_2.0": 1}
+
+    scalar_multi = Sample(prompt="p", reward=0.75)
+    with pytest.raises(TypeError, match="Expected dict sample.reward keyed by active stream views"):
+        scalar_multi.get_reward_value(_args(reward_weights_by_stream_view={"visual": {}, "audio": {}}), "visual")
 
     async def scalar_custom_rm(rm_args, batch):
         return [0.75 for _ in batch]
