@@ -13,9 +13,9 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a weighted sum (`0.6*pickscore+0.4*clap`), or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
-| Per-sample override | `metadata.rm_type` in JSONL | Overrides global `--rm-type` |
+| Per-sample override | `metadata.rm_type` in JSONL | Overrides plain scalar `--rm-type` |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
 
 ## 2. Built-in reward models
@@ -494,12 +494,13 @@ Dataset repo: [`rockdu/miles-diffusion-datasets`](https://huggingface.co/dataset
 
 ### Per-sample rm_type override
 
-JSONL `metadata.rm_type` overrides the global `--rm-type` for that sample:
+JSONL `metadata.rm_type` overrides a plain scalar `--rm-type` for that sample:
 
 ```python
 # rm_hub/__init__.py
 metadata.get("rm_type") or args.rm_type
 ```
 
-Mixed rm_types within one microgroup fall back to per-sample dispatch (no
-batched fast path).
+Mixed `rm_type`s within one microgroup fall back to per-sample dispatch (no
+batched fast path). Combining `metadata.rm_type` with a weighted `--rm-type`
+expression raises `ValueError` instead of silently ignoring either side.

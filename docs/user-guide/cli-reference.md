@@ -267,7 +267,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--n-samples-per-eval-prompt` | int | `1` | |
 | `--diffusion-eval-num-steps` | int | – | Defaults to `--diffusion-num-steps`. |
 | `--skip-eval-before-train` | flag | off | |
-| `--eval-reward-key` | str | – | Defaults to `--reward-key`. |
+| `--eval-reward-key` | str | – | Defaults to `--reward-key` when scalar (per-view `view=key` strings are not copied). |
 
 ### Algorithm and loss
 
@@ -315,14 +315,14 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api` / `none`), or a weighted sum (`0.6*pickscore+0.4*clap`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type` when `--rm-type` is a plain scalar. Ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
 | `--custom-rm-path` | str | – | `async def rm(args, samples) -> list[float]`. Batched only; replaces the `--rm-type` dispatch entirely. Shipped: `miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm` (weighted sum of built-in rewards). |
 | `--custom-rm-args` | str | – | Opaque config string for the custom RM, read as `args.custom_rm_args`; e.g. `"hps=0.7,pickscore=0.3"` for `rm_hub.weighted_mixture_rm`. |
 | `--rm-url` | str | – | URL of a remote reward service, e.g. `http://localhost:8000`; mirrors miles core. No built-in `--rm-type` reads it yet, so read it from a `--custom-rm-path` function. |
-| `--reward-key` | str | – | For dict-valued rewards: the entry GRPO trains on. Every entry is also logged as `rollout/reward/<key>_mean` and `eval/<dataset>/<key>`. |
+| `--reward-key` | str | – | For dict-valued rewards: either a single key (`weighted`) or per-view `view=key` mappings when multiple stream views are active. Every entry is also logged as `rollout/reward/<key>_mean` and `eval/<dataset>/<key>`. |
 | `--custom-reward-post-process-path` | str | – | Replace advantage normalisation. |
 | `--pickscore-model-path` | str | – | Required for `--rm-type pickscore`. |
 | `--pickscore-processor-path` | str | – | Required for `--rm-type pickscore`. |
