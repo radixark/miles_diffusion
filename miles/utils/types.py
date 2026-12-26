@@ -192,14 +192,13 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args: Namespace, stream_view_name: str, *, evaluation: bool = False) -> float:
-        key = args.eval_reward_key if evaluation else args.reward_key
-        if key is not None:
+    def get_reward_value(self, args: Namespace, stream_view_name: str) -> float:
+        if args.reward_key is not None:
             if not isinstance(self.reward, Mapping):
                 raise TypeError(
-                    f"Expected dict sample.reward for reward key {key!r}, got {type(self.reward).__name__}"
+                    f"Expected dict sample.reward for reward key {args.reward_key!r}, got {type(self.reward).__name__}"
                 )
-            return float(self.reward[key])
+            return float(self.reward[args.reward_key])
         if isinstance(self.reward, Mapping):
             return float(self.reward[stream_view_name])
         if len(args.reward_weights_by_stream_view) > 1:

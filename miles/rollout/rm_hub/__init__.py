@@ -100,13 +100,6 @@ def parse_rm_type_by_stream_view(raw: str | None) -> dict[str | None, dict[str, 
     return weights_by_stream_view
 
 
-def _reject_eval_dataset_rm_overrides(args: Any, reason: str) -> None:
-    for dataset in args.eval_datasets or ():
-        dataset_rm = dataset.rm_type or dataset.metadata_overrides.get("rm_type")
-        if dataset_rm and str(dataset_rm).strip():
-            raise ValueError(f"Eval dataset {dataset.name!r} sets rm_type={dataset_rm!r}, which {reason}")
-
-
 def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence[str]) -> dict[str, dict[str, float]]:
     """Resolve `--rm-type` into `{stream_view_name: {rm_name: weight}}`."""
     names = list(stream_view_names)
@@ -119,7 +112,10 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
                 f"--reward-key={args.reward_key!r} selects one scalar across all views and cannot be combined with "
                 f"multiple stream views {names}; return per-view keys directly from --custom-rm-path"
             )
-        _reject_eval_dataset_rm_overrides(args, "is ignored when --custom-rm-path replaces built-in dispatch")
+        if len(names) > 1 and args.eval_interval is not None and args.eval_reward_key is None:
+            raise ValueError(
+                "--eval-interval with multiple stream views and --custom-rm-path requires --eval-reward-key"
+            )
         return {name: {} for name in names}
 
     if args.reward_key is not None:
@@ -129,13 +125,8 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
         )
 
     is_extended = is_extended_rm_expression(args.rm_type)
-    if not is_extended and args.eval_reward_key is not None:
-        raise ValueError(
-            f"--eval-reward-key={args.eval_reward_key!r} requires a dict-valued reward "
-            f"(--custom-rm-path or weighted/per-view --rm-type), got scalar --rm-type={args.rm_type!r}"
-        )
-    if is_extended:
-        _reject_eval_dataset_rm_overrides(args, f"cannot override weighted or per-view --rm-type={args.rm_type!r}")
+    if is_extended and args.eval_interval is not None:
+        raise ValueError(f"--eval-interval is not yet supported with weighted or per-view --rm-type={args.rm_type!r}")
 
     weights_by_stream_view = parse_rm_type_by_stream_view(args.rm_type)
     if len(names) > 1 and (not weights_by_stream_view or None in weights_by_stream_view):
@@ -163,13 +154,6 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
             if view in scored_rms and weights != {view: 1.0}:
                 raise ValueError(
                     f"Stream view {view!r} collides with built-in reward {view!r} in --rm-type={args.rm_type!r}"
-                )
-        if args.eval_reward_key is not None:
-            valid_eval_keys = sorted(set(names) | scored_rms)
-            if args.eval_reward_key not in valid_eval_keys:
-                raise ValueError(
-                    f"--eval-reward-key={args.eval_reward_key!r} not in active stream views or scored rewards "
-                    f"{valid_eval_keys}"
                 )
     return resolved
 

@@ -785,16 +785,11 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
         rewards = data[key]["rewards"]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
-            for name in sorted(
-                {name for sample in samples if isinstance(sample.reward, dict) for name in sample.reward}
-            ):
-                values = [
-                    float(sample.reward[name])
-                    for sample in samples
-                    if isinstance(sample.reward, dict) and name in sample.reward
-                ]
-                log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
+            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            if args.eval_reward_key:
+                for name in sorted({name for sample in samples for name in sample.reward}):
+                    values = [sample.reward[name] for sample in samples if name in sample.reward]
+                    log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
     logger.info(f"eval {rollout_id}: {log_dict}")
 
     step = compute_rollout_step(args, rollout_id)
@@ -868,9 +863,9 @@ def _log_rollout_reward_stats(
     tracking_utils.log(args, reward_stats, step_key="rollout/step")
 
 
-def compute_metrics_from_samples(args, samples, *, evaluation: bool = False):
+def compute_metrics_from_samples(args, samples):
     log_dict = {}
-    log_dict |= _compute_zero_std_metrics(args, samples, evaluation=evaluation)
+    log_dict |= _compute_zero_std_metrics(args, samples)
     return log_dict
 
 
@@ -930,13 +925,9 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
     return log_dict
 
 
-def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
+def _compute_zero_std_metrics(args, all_samples: list[Sample]):
     all_sample_groups = group_by(all_samples, lambda sample: sample.group_index)
-    target_stream_views = (
-        (args.eval_reward_key,)
-        if (evaluation and args.eval_reward_key is not None)
-        else tuple(args.reward_weights_by_stream_view)
-    )
+    target_stream_views = tuple(args.reward_weights_by_stream_view)
     is_multi_stream_view = len(target_stream_views) > 1
 
     metrics: dict[str, int] = {}
@@ -946,9 +937,7 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bo
         for sample_group in all_sample_groups.values():
             if not sample_group:
                 continue
-            rewards = [
-                sample.get_reward_value(args, stream_view_name, evaluation=evaluation) for sample in sample_group
-            ]
+            rewards = [sample.get_reward_value(args, stream_view_name) for sample in sample_group]
             if all(rewards[0] == reward_value for reward_value in rewards):
                 zero_std_values.append(str(round(rewards[0], 1)))
         for reward_str, items in group_by(zero_std_values).items():
