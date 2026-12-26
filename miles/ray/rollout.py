@@ -5,7 +5,7 @@ import multiprocessing
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -756,16 +756,17 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
     log_dict = extra_metrics or {}
     for key in data.keys():
         rewards = data[key]["rewards"]
-        dict_rewards = [item for item in rewards if isinstance(item, dict)]
-        scalar_rewards = [float(item) for item in rewards if not isinstance(item, dict)]
-        if scalar_rewards:
-            log_dict[f"eval/{key}"] = sum(scalar_rewards) / len(scalar_rewards)
-        for name in sorted({name for item in dict_rewards for name in item}):
-            values = [float(item[name]) for item in dict_rewards if name in item]
-            log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
+        log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if (samples := data[key].get("samples")) is not None:
             log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
-            for name, values in _collect_dict_reward_components(samples).items():
+            for name in sorted(
+                {name for sample in samples if isinstance(sample.reward, dict) for name in sample.reward}
+            ):
+                values = [
+                    float(sample.reward[name])
+                    for sample in samples
+                    if isinstance(sample.reward, dict) and name in sample.reward
+                ]
                 log_dict[f"eval/{key}/{name}"] = sum(values) / len(values)
     logger.info(f"eval {rollout_id}: {log_dict}")
 
@@ -792,20 +793,6 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     tracking_utils.log(args, log_dict, step_key="rollout/step")
-
-
-def _collect_dict_reward_components(samples: Sequence[Sample]) -> dict[str, list[float]]:
-    components: dict[str, list[float]] = {}
-    for sample in samples:
-        if not isinstance(sample.reward, dict):
-            continue
-        for key, val in sample.reward.items():
-            if isinstance(val, dict):
-                for subkey, subval in val.items():
-                    components.setdefault(f"{key}:{subkey}", []).append(float(subval))
-            else:
-                components.setdefault(key, []).append(float(val))
-    return dict(sorted(components.items()))
 
 
 def _log_rollout_reward_stats(
@@ -844,7 +831,10 @@ def _log_rollout_reward_stats(
             flush=True,
         )
 
-    for key, values in _collect_dict_reward_components(samples).items():
+    for key in sorted({key for sample in samples if isinstance(sample.reward, dict) for key in sample.reward}):
+        values = [
+            float(sample.reward[key]) for sample in samples if isinstance(sample.reward, dict) and key in sample.reward
+        ]
         reward_stats[f"rollout/reward/{key}_mean"] = float(np.mean(values))
 
     reward_stats["rollout/step"] = compute_rollout_step(args, rollout_id)
@@ -915,7 +905,7 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
 
 def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
     all_sample_groups = group_by(all_samples, lambda sample: sample.group_index)
-    configured_stream_views = tuple(args.reward_specs) or (args.primary_stream,)
+    configured_stream_views = tuple(args.reward_weights_by_stream_view) or (args.primary_stream,)
     target_stream_views = (
         configured_stream_views
         if (not evaluation and len(configured_stream_views) > 1)
@@ -923,28 +913,16 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample], *, evaluation: bo
     )
     is_multi_stream_view = len(target_stream_views) > 1
 
-    def _read_reward(sample: Sample, stream_view_name: str) -> float | None:
-        if stream_view_name in sample.stream_view_rewards:
-            return sample.stream_view_rewards[stream_view_name]
-        if evaluation:
-            if isinstance(sample.reward, dict):
-                for key in (args.eval_reward_key, args.reward_key):
-                    if key and key in sample.reward:
-                        return float(sample.reward[key])
-                return None
-            return None if sample.reward is None else float(sample.reward)
-        return sample.get_stream_view_reward(args, stream_view_name)
-
     metrics: dict[str, int] = {}
     for stream_view_name in target_stream_views:
         prefix = f"zero_std/{stream_view_name}/count_" if is_multi_stream_view else "zero_std/count_"
         zero_std_values: list[str] = []
         for sample_group in all_sample_groups.values():
-            if not sample_group:
+            if not sample_group or any(sample.reward is None for sample in sample_group):
                 continue
-            rewards = [_read_reward(sample, stream_view_name) for sample in sample_group]
-            if any(reward_value is None for reward_value in rewards):
-                continue
+            rewards = [
+                sample.get_reward_value(args, stream_view_name, evaluation=evaluation) for sample in sample_group
+            ]
             if all(rewards[0] == reward_value for reward_value in rewards):
                 zero_std_values.append(str(round(rewards[0], 1)))
         for reward_str, items in group_by(zero_std_values).items():

@@ -17,8 +17,7 @@ from tqdm import tqdm
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.rm_hub.router import route_rewards
-from miles.rollout.rm_hub.spec import requires_decoded_media
+from miles.rollout.rm_hub.router import requires_decoded_media, route_rewards
 from miles.rollout.shape_strategy_hub import RolloutShape
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
@@ -707,20 +706,9 @@ async def eval_rollout_single_dataset(
 
     data.sort(key=lambda sample: sample.index)
 
-    reward_key = args.eval_reward_key
-
-    def _eval_sample_reward(sample: Sample) -> Any:
-        if len(sample.stream_view_rewards) == 1:
-            return next(iter(sample.stream_view_rewards.values()))
-        if len(sample.stream_view_rewards) > 1:
-            return dict(sample.stream_view_rewards)
-        if reward_key and isinstance(sample.reward, dict) and reward_key in sample.reward:
-            return sample.reward[reward_key]
-        return sample.reward
-
     return {
         dataset_config.name: {
-            "rewards": [_eval_sample_reward(sample) for sample in data],
+            "rewards": [sample.get_reward_value(args, evaluation=True) for sample in data],
             "samples": data,
         }
     }

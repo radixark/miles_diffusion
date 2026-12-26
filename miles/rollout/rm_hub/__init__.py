@@ -6,7 +6,7 @@ from typing import Any
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
 
-BUILTIN_RM_SPECS: dict[str, tuple[str, str]] = {
+BUILTIN_RMS: dict[str, tuple[str, str]] = {
     "ocr": (".ocr", "ocr_rm"),
     "pickscore": (".pickscore", "pickscore_rm"),
     "hps": (".hps", "hps_rm"),
@@ -19,12 +19,12 @@ BUILTIN_RM_SPECS: dict[str, tuple[str, str]] = {
     "audiobox": (".audiobox", "audiobox_rm"),
 }
 
-BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RM_SPECS})
+BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
 
 
 def load_builtin_rm(rm_type: str) -> Callable[..., Any]:
     """Load the batch scorer function for a registered built-in `rm_type`."""
-    spec = BUILTIN_RM_SPECS.get(rm_type)
+    spec = BUILTIN_RMS.get(rm_type)
     if spec is None:
         raise NotImplementedError(f"Rule-based RM for {rm_type!r} is not implemented.")
     module_name, attr_name = spec
@@ -99,7 +99,7 @@ async def batched_async_rm(
             return [0.0] * len(samples)
         if len(unique_types) == 1:
             (sole_type,) = unique_types
-            if sole_type in BUILTIN_RM_SPECS:
+            if sole_type in BUILTIN_RMS:
                 return await load_builtin_rm(sole_type)(args, samples)
 
     tasks = [async_rm(args, sample, rm_type=rm_type, **kwargs) for sample in samples]

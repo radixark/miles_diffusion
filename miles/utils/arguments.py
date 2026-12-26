@@ -22,7 +22,7 @@ import yaml
 
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub.spec import resolve_reward_specs
+from miles.rollout.rm_hub.router import resolve_reward_weights_by_stream_view
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -1748,8 +1748,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Key to extract from a dict-returning reward model: either a single key name (e.g. 'weighted') "
-                    "or per-view 'view=key' mappings when multiple views are active."
+                    "Some reward model may return a dict instead of a value, "
+                    "this is the key to extract the reward value from the dict. "
                 ),
             )
             parser.add_argument(
@@ -2991,7 +2991,7 @@ def miles_validate_args(args):
     if args.micro_batch_size_sample is not None:
         args.micro_batch_size = args.micro_batch_size_sample * args.micro_batch_size_tstep
 
-    if args.eval_reward_key is None and args.reward_key is not None and "=" not in args.reward_key:
+    if args.eval_reward_key is None:
         args.eval_reward_key = args.reward_key
 
     args.update_weight_target_modules = [
@@ -3434,4 +3434,4 @@ def miles_validate_args(args):
             setattr(args, k, v)
 
     default_stream_view = "joint" if len(args.fsdp_supervised_streams or ()) > 1 else args.primary_stream
-    args.reward_specs = resolve_reward_specs(args, (default_stream_view,))
+    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, (default_stream_view,))

@@ -152,10 +152,8 @@ class Sample:
     reward_max_queue_depth: dict[str, float] | None = None
     peak_memory_mb: float | None = None
 
-    # Scalar from single RM, raw dict from dict-returning RM, or {rm_name: score} when multiple RMs run.
+    # Scalar from single RM, or flat dict holding raw RM components plus per-StreamView weighted combinations.
     reward: float | dict[str, Any] | None = None
-    # Per-StreamView scalar rewards populated by route_rewards via linear combination, keyed by StreamView.name.
-    stream_view_rewards: dict[str, float] = field(default_factory=dict)
 
     class Status(Enum):
         PENDING = "pending"
@@ -193,19 +191,23 @@ class Sample:
 
         return sample
 
-    def get_reward_value(self, args: Namespace) -> float:
-        return self.reward if not args.reward_key else self.reward[args.reward_key]
-
-    def get_stream_view_reward(self, args: Namespace, stream_view_name: str) -> float:
-        if stream_view_name in self.stream_view_rewards:
-            return self.stream_view_rewards[stream_view_name]
+    def get_reward_value(
+        self, args: Namespace, stream_view_name: str | None = None, *, evaluation: bool = False
+    ) -> float:
         if not isinstance(self.reward, dict):
             return float(self.reward)
-        spec = args.reward_specs.get(stream_view_name)
-        for key in (None if spec is None else spec.reward_key, args.reward_key, stream_view_name):
-            if key and key in self.reward:
-                return float(self.reward[key])
-        raise KeyError(f"Reward dict keys {sorted(self.reward)} contain no entry for stream view {stream_view_name!r}")
+        if stream_view_name is not None and stream_view_name in self.reward:
+            return float(self.reward[stream_view_name])
+        reward_key = args.eval_reward_key if evaluation and args.eval_reward_key is not None else args.reward_key
+        if reward_key and reward_key in self.reward:
+            return float(self.reward[reward_key])
+        for fallback in (args.primary_stream, "joint", *args.reward_weights_by_stream_view):
+            if fallback and fallback in self.reward:
+                return float(self.reward[fallback])
+        raise KeyError(
+            f"Reward dict keys {sorted(self.reward)} contain no entry for "
+            f"stream_view_name={stream_view_name!r} or reward_key={reward_key!r}"
+        )
 
     @property
     def generated_media(self) -> GeneratedMedia:
