@@ -710,10 +710,10 @@ async def eval_rollout_single_dataset(
     reward_key = args.eval_reward_key
 
     def _eval_sample_reward(sample: Sample) -> Any:
-        if len(sample.view_rewards) == 1:
-            return next(iter(sample.view_rewards.values()))
-        if len(sample.view_rewards) > 1:
-            return dict(sample.view_rewards)
+        if len(sample.stream_view_rewards) == 1:
+            return next(iter(sample.stream_view_rewards.values()))
+        if len(sample.stream_view_rewards) > 1:
+            return dict(sample.stream_view_rewards)
         if reward_key and isinstance(sample.reward, dict) and reward_key in sample.reward:
             return sample.reward[reward_key]
         return sample.reward

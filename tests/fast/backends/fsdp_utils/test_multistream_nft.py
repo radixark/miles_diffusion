@@ -29,7 +29,7 @@ from torch import nn
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
-from miles.backends.fsdp_utils.loss_hub import NFT_VIEW_METRIC_KEYS
+from miles.backends.fsdp_utils.loss_hub import NFT_STREAM_VIEW_METRIC_KEYS
 from miles.backends.fsdp_utils.loss_hub.nft import (
     corrupt,
     nft_loss_formula,
@@ -145,8 +145,8 @@ def test_dynamic_filter_policies_across_views():
     specs = {"visual": RewardSpec(), "audio": RewardSpec()}
     # visual varies (1 vs 3), audio is tied (0.5 vs 0.5)
     samples = [
-        Sample(prompt="p", view_rewards={"visual": 1.0, "audio": 0.5}),
-        Sample(prompt="p", view_rewards={"visual": 3.0, "audio": 0.5}),
+        Sample(prompt="p", stream_view_rewards={"visual": 1.0, "audio": 0.5}),
+        Sample(prompt="p", stream_view_rewards={"visual": 3.0, "audio": 0.5}),
     ]
     assert (
         check_reward_nonzero_std(
@@ -166,8 +166,8 @@ def test_dynamic_filter_policies_across_views():
     )
 
     flipped = [
-        Sample(prompt="p", view_rewards={"visual": 2.0, "audio": 0.1}),
-        Sample(prompt="p", view_rewards={"visual": 2.0, "audio": 0.9}),
+        Sample(prompt="p", stream_view_rewards={"visual": 2.0, "audio": 0.1}),
+        Sample(prompt="p", stream_view_rewards={"visual": 2.0, "audio": 0.9}),
     ]
     prim_out = check_reward_nonzero_std(
         Namespace(primary_stream="visual", reward_specs=specs, stream_filter_policy="primary"), flipped
@@ -214,7 +214,7 @@ def test_single_stream_nft_bitwise_parity():
         ["transformer"],
         streams=("visual",),
         stream_group=args.stream_group,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     loss = nft_loss_formula(
         ctx,
@@ -271,7 +271,7 @@ def test_multistream_nft_separate_vs_flatten_and_3a_metrics():
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=sep_args.stream_group,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     sep_loss = nft_loss_formula(
         sep_ctx,
@@ -316,7 +316,7 @@ def test_multistream_nft_separate_vs_flatten_and_3a_metrics():
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=flat_args.stream_group,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     flat_loss = nft_loss_formula(
         flat_ctx,
@@ -444,7 +444,7 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=h3_args.stream_group,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     h3_loss = nft_loss_formula(
         h3_ctx,
@@ -563,7 +563,7 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=ltx_args.stream_group,
-        view_metric_keys=NFT_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     ltx_loss = nft_loss_formula(
         ltx_ctx,

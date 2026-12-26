@@ -88,7 +88,7 @@ def _actor(train_input, train_output, forwarded, recompute_old=False, **args):
             train_input=train_input,
             train_output=train_output,
             recompute_old=recompute_old,
-            view_metric_keys=(),
+            stream_view_metric_keys=(),
         ),
         optimizer=SimpleNamespace(zero_grad=lambda set_to_none: None),
         global_step=0,

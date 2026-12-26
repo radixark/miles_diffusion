@@ -1,6 +1,6 @@
 """Multi-stream DiffusionART (`separate` & `flatten`) across LTX-AV and MiniMax H3.
 
-    Flow-GRPO ODE train pairs + view_rewards
+    Flow-GRPO ODE train pairs + stream_view_raw_rewards
         │
         ▼
     attach_reward_guidance ──► per-view G(c) + round-robin optimizer windows
@@ -25,7 +25,7 @@ from torch import nn
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
-from miles.backends.fsdp_utils.loss_hub import ART_VIEW_METRIC_KEYS
+from miles.backends.fsdp_utils.loss_hub import ART_STREAM_VIEW_METRIC_KEYS
 from miles.backends.fsdp_utils.loss_hub.art import art_loss_formula, attach_reward_guidance, reward_guidance
 from miles.backends.fsdp_utils.loss_hub.flow_grpo import prepare_flow_grpo_batch
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
@@ -151,7 +151,7 @@ def test_single_stream_art_bitwise_parity_and_metrics():
         ["transformer"],
         streams=("visual",),
         stream_group=args.stream_group,
-        view_metric_keys=ART_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     loss = art_loss_formula(
         ctx,
@@ -199,7 +199,7 @@ def test_multistream_art_separate_guidance_and_3a_metrics():
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=args.stream_group,
-        view_metric_keys=ART_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     assert (
         art_loss_formula(
@@ -267,7 +267,7 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=args.stream_group,
-        view_metric_keys=ART_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     art_loss_formula(
         ctx,
@@ -410,7 +410,7 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=h3_args.stream_group,
-        view_metric_keys=ART_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     h3_loss = art_loss_formula(
         h3_ctx,
@@ -532,7 +532,7 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         ["transformer"],
         streams=("visual", "audio"),
         stream_group=ltx_args.stream_group,
-        view_metric_keys=ART_VIEW_METRIC_KEYS,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     ltx_loss = art_loss_formula(
         ltx_ctx,

@@ -130,7 +130,7 @@ def new_metric_buffer(
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
     stream_group: StreamGroup | None = None,
-    view_metric_keys: Collection[str] = (),
+    stream_view_metric_keys: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
     num_frames: Collection[int] = (),
 ) -> MetricBuffer:
@@ -138,7 +138,7 @@ def new_metric_buffer(
 
     A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
     rollout ``streams`` logs each stream's STREAM_SCHEMA keys, and a multi-view ``stream_group`` logs each view's
-    ``view_metric_keys`` under ``<key>_<view>``.
+    ``stream_view_metric_keys`` under ``<key>_<view>``.
     """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
@@ -160,7 +160,7 @@ def new_metric_buffer(
     if stream_group is not None and len(stream_group.views) > 1:
         for view in stream_group.views:
             schema[f"loss_{view.name}"] = MetricReduce.MEAN
-            for key in view_metric_keys:
+            for key in stream_view_metric_keys:
                 schema[f"{key}_{view.name}"] = MetricReduce.MEAN
     for resolution in resolutions:
         for prefix in SHAPE_DRIFT_KEYS:

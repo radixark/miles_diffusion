@@ -84,16 +84,16 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         stream_name: torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples])
         for stream_name in group.streams
     }
-    guidance_by_view = {
+    guidance_by_stream_view = {
         view.name: reward_guidance(
             view.cat_tensor(final_x0_by_stream),
-            torch.tensor([float(sample[0]["view_rewards"][view.name]) for sample in samples]),
+            torch.tensor([float(sample[0]["stream_view_raw_rewards"][view.name]) for sample in samples]),
             args.n_samples_per_prompt,
         )
         for view in group.views
     }
     for prompt_idx, prompt_samples in enumerate(prompts):
-        shared = {view.name: guidance_by_view[view.name][prompt_idx] for view in group.views}
+        shared = {view.name: guidance_by_stream_view[view.name][prompt_idx] for view in group.views}
         for pair in itertools.chain.from_iterable(prompt_samples):
             pair["reward_guidance"] = shared
     num_optim_steps = args.num_steps_per_rollout
@@ -159,13 +159,13 @@ def art_loss_formula(
         if old_log_prob_from_new
         else stack_train_pair_field(batch, "velocity_old", ctx.device)
     )
-    guidance_by_view = stack_train_pair_field(batch, "reward_guidance", ctx.device)
+    guidance_by_stream_view = stack_train_pair_field(batch, "reward_guidance", ctx.device)
     sigmas_by_stream = prepared.extras["sigmas"]
     next_sigmas_by_stream = prepared.extras["next_sigmas"]
     bsz = len(batch)
 
     total_loss_sum: torch.Tensor | None = None
-    for view, guidance, suffix in group.iter_views(guidance_by_view):
+    for view, guidance, suffix in group.iter_views(guidance_by_stream_view):
         velocity = view.cat_tensor(velocity_by_stream)
         velocity_old = view.cat_tensor(velocity_old_by_stream)
         sigma = view.mean_scalar(sigmas_by_stream, velocity_by_stream)

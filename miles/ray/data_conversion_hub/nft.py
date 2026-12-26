@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from miles.ray.data_conversion_hub.streams import transpose_view_advantages_and_rewards
+from miles.ray.data_conversion_hub.streams import transpose_stream_view_rewards
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.types import DiTTrajectory, Sample
@@ -81,14 +81,14 @@ def expand_samples_to_train_pairs(
     """
     if not samples:
         raise ValueError("NFT convert received empty samples")
-    primary_view = args.stream_group.views[0].name
-    per_sample_advantages, per_sample_rewards = transpose_view_advantages_and_rewards(
-        len(samples), primary_view, rewards, raw_rewards
+    primary_stream_view = args.stream_group.views[0].name
+    stream_view_advantages_list, stream_view_raw_rewards_list = transpose_stream_view_rewards(
+        len(samples), primary_stream_view, rewards, raw_rewards
     )
     select_train_steps = load_function(args.diffusion_nft_timestep_strategy_path)
     train_data: list[dict[str, Any]] = []
-    for position, (sample, view_advantages, view_rewards) in enumerate(
-        zip(samples, per_sample_advantages, per_sample_rewards, strict=True)
+    for position, (sample, stream_view_advantages, stream_view_raw_rewards) in enumerate(
+        zip(samples, stream_view_advantages_list, stream_view_raw_rewards_list, strict=True)
     ):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
@@ -122,8 +122,10 @@ def expand_samples_to_train_pairs(
         generator = torch.Generator().manual_seed(stable_hash("nft_sigma_shuffle", int(args.seed), int(seed_index)))
         train_steps = select_train_steps(args, num_steps, generator)
         num_timesteps = len(train_steps)
-        scalar_advantage = view_advantages.get(args.primary_stream, view_advantages[primary_view])
-        scalar_reward = view_rewards.get(args.primary_stream, view_rewards[primary_view])
+        scalar_advantage = stream_view_advantages.get(args.primary_stream, stream_view_advantages[primary_stream_view])
+        scalar_raw_reward = stream_view_raw_rewards.get(
+            args.primary_stream, stream_view_raw_rewards[primary_stream_view]
+        )
         for step_idx in train_steps:
             train_data.append(
                 {
@@ -134,9 +136,9 @@ def expand_samples_to_train_pairs(
                     },
                     "denoising_env": sample.denoising_env,
                     "advantage": scalar_advantage,
-                    "raw_reward": scalar_reward,
-                    "view_advantages": view_advantages,
-                    "view_rewards": view_rewards,
+                    "raw_reward": scalar_raw_reward,
+                    "stream_view_advantages": stream_view_advantages,
+                    "stream_view_raw_rewards": stream_view_raw_rewards,
                     "sample_index": sample.index,
                     "prompt": sample.prompt,
                     "nft_num_timesteps": num_timesteps,

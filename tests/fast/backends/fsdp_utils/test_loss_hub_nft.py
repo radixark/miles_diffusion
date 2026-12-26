@@ -73,7 +73,7 @@ class TestNftMath:
             latents={"visual": torch.randn(2, 4)},
             timesteps={"visual": torch.tensor([0.3, 0.7])},
             advantage=torch.tensor([1.0, -1.0]),
-            view_advantages={"visual": torch.tensor([1.0, -1.0])},
+            stream_view_advantages={"visual": torch.tensor([1.0, -1.0])},
         )
         batch = [{"nft_num_timesteps": 1}, {"nft_num_timesteps": 1}]
         metrics = SimpleNamespace(emit_mean=lambda *args, **kwargs: None)
@@ -267,7 +267,7 @@ class TestPrepareNftBatch:
                 "timestep": {"visual": sigma},
                 "denoising_env": self._Env(),
                 "advantage": 1.0,
-                "view_advantages": {"visual": 1.0},
+                "stream_view_advantages": {"visual": 1.0},
                 "nft_num_timesteps": len(self.SIGMAS),
             }
             for sigma in self.SIGMAS
