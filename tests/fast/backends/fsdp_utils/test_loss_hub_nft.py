@@ -72,8 +72,7 @@ class TestNftMath:
             extras={"x0": {"visual": torch.randn(2, 4)}},
             latents={"visual": torch.randn(2, 4)},
             timesteps={"visual": torch.tensor([0.3, 0.7])},
-            advantage=torch.tensor([1.0, -1.0]),
-            stream_view_advantages={"visual": torch.tensor([1.0, -1.0])},
+            advantage={"visual": torch.tensor([1.0, -1.0])},
         )
         batch = [{"nft_num_timesteps": 1}, {"nft_num_timesteps": 1}]
         metrics = SimpleNamespace(emit_mean=lambda *args, **kwargs: None)
@@ -121,7 +120,9 @@ class TestNftHooks:
             neg_cond_kwargs = None
 
         samples = [Sample(index=0, prompt="a", dit_trajectory=_Traj(), denoising_env=_Env())]
-        out = expand_samples_to_train_pairs(_args(diffusion_nft_num_dropped_timesteps=2), samples, [0.0], [0.0])
+        out = expand_samples_to_train_pairs(
+            _args(diffusion_nft_num_dropped_timesteps=2), samples, {"visual": [0.0]}, {"visual": [0.0]}
+        )
         assert [pair["timestep"]["visual"] for pair in out["train_data"]] == pytest.approx([1.0, 0.8, 0.6])
 
     def test_custom_timestep_strategy_picks_the_train_steps(self):
@@ -143,7 +144,7 @@ class TestNftHooks:
         samples = [Sample(index=0, prompt="a", dit_trajectory=_Traj(), denoising_env=_Env())]
         args = _args(diffusion_nft_timestep_strategy_path="test:keep_first_and_last")
         with function_registry.temporary("test:keep_first_and_last", keep_first_and_last):
-            out = expand_samples_to_train_pairs(args, samples, [0.0], [0.0])
+            out = expand_samples_to_train_pairs(args, samples, {"visual": [0.0]}, {"visual": [0.0]})
         assert [pair["timestep"]["visual"] for pair in out["train_data"]] == [1.0, 0.25]
 
     def test_convert_expands_k_timestep_pairs(self):
@@ -163,14 +164,14 @@ class TestNftHooks:
             Sample(index=1, prompt="b", reward=3.0, dit_trajectory=_Traj(), denoising_env=_Env()),
         ]
         args = _args()
-        raw_rewards = [1.0, 3.0]
-        rewards = [-1.0, 1.0]
+        raw_rewards = {"visual": [1.0, 3.0]}
+        rewards = {"visual": [-1.0, 1.0]}
         out = expand_samples_to_train_pairs(args, samples, rewards, raw_rewards)
         assert len(out["train_data"]) == 4
         assert {p["timestep"]["visual"] for p in out["train_data"]} == {1.0, 0.5}
         assert out["train_data"][0]["x0"]["visual"] is out["train_data"][1]["x0"]["visual"]
-        assert out["train_data"][0]["advantage"] == rewards[0]
-        assert out["train_data"][2]["advantage"] == rewards[1]
+        assert out["train_data"][0]["advantage"] == {"visual": -1.0}
+        assert out["train_data"][2]["advantage"] == {"visual": 1.0}
 
     def test_convert_reads_each_samples_own_grid(self):
         # sample 0 grid [1.0, 0.5, 0.0] -> trains at {1.0, 0.5}
@@ -190,7 +191,7 @@ class TestNftHooks:
             Sample(index=0, prompt="a", dit_trajectory=_Traj(torch.tensor([1.0, 0.5, 0.0])), denoising_env=_Env()),
             Sample(index=1, prompt="b", dit_trajectory=_Traj(torch.tensor([1.0, 0.3, 0.0])), denoising_env=_Env()),
         ]
-        out = expand_samples_to_train_pairs(_args(), samples, [1.0, 2.0], [1.0, 2.0])
+        out = expand_samples_to_train_pairs(_args(), samples, {"visual": [1.0, 2.0]}, {"visual": [1.0, 2.0]})
         per_sample = {}
         for pair in out["train_data"]:
             per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
@@ -211,7 +212,7 @@ class TestNftHooks:
 
         samples = [Sample(index=0, prompt="a", reward=1.0, dit_trajectory=_Traj(), denoising_env=_Env())]
         try:
-            expand_samples_to_train_pairs(_args(), samples, [1.0], [1.0])
+            expand_samples_to_train_pairs(_args(), samples, {"visual": [1.0]}, {"visual": [1.0]})
         except ValueError as e:
             assert "sigmas" in str(e)
         else:
@@ -266,8 +267,7 @@ class TestPrepareNftBatch:
                 "x0": {"visual": torch.zeros(2, 2)},
                 "timestep": {"visual": sigma},
                 "denoising_env": self._Env(),
-                "advantage": 1.0,
-                "stream_view_advantages": {"visual": 1.0},
+                "advantage": {"visual": 1.0},
                 "nft_num_timesteps": len(self.SIGMAS),
             }
             for sigma in self.SIGMAS
@@ -323,8 +323,8 @@ class TestNftDeterminism:
 
     def test_sigma_shuffle_reproduces(self):
         args = _args(diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_random_steps")
-        first = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
-        second = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
+        first = expand_samples_to_train_pairs(args, self._samples(), {"visual": [-1.0, 1.0]}, {"visual": [1.0, 3.0]})
+        second = expand_samples_to_train_pairs(args, self._samples(), {"visual": [-1.0, 1.0]}, {"visual": [1.0, 3.0]})
         got = [p["timestep"]["visual"] for p in first["train_data"]]
         assert got == [p["timestep"]["visual"] for p in second["train_data"]]
         # Shuffled, not just handed back in grid order.
@@ -340,7 +340,9 @@ class TestNftDeterminism:
         samples = [sample for _ in range(4) for sample in self._samples()]
         for index, sample in enumerate(samples):
             sample.index = index
-        out = expand_samples_to_train_pairs(args, samples, [0.0] * len(samples), [0.0] * len(samples))
+        out = expand_samples_to_train_pairs(
+            args, samples, {"visual": [0.0] * len(samples)}, {"visual": [0.0] * len(samples)}
+        )
         per_sample = {}
         for pair in out["train_data"]:
             per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])
@@ -354,7 +356,7 @@ class TestNftDeterminism:
 
     def test_each_sample_draws_its_own_permutation(self):
         args = _args(diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_random_steps")
-        out = expand_samples_to_train_pairs(args, self._samples(), [-1.0, 1.0], [1.0, 3.0])
+        out = expand_samples_to_train_pairs(args, self._samples(), {"visual": [-1.0, 1.0]}, {"visual": [1.0, 3.0]})
         per_sample = {}
         for pair in out["train_data"]:
             per_sample.setdefault(pair["sample_index"], []).append(pair["timestep"]["visual"])

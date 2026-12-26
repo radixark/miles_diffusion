@@ -70,8 +70,7 @@ class PreparedBatch:
     pos_cond: dict | None
     neg_cond: dict | None
     joint_cond: dict | None
-    advantage: torch.Tensor
-    stream_view_advantages: dict[str, torch.Tensor] = field(default_factory=dict)
+    advantage: dict[str, torch.Tensor] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
 
     def model_inputs(self, input_dtypes: InputDtypes) -> dict[str, Any]:

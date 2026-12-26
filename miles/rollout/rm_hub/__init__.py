@@ -94,8 +94,17 @@ def parse_rm_type_by_stream_view(raw: str | None) -> dict[str | None, dict[str, 
 
 def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence[str]) -> dict[str, dict[str, float]]:
     """Resolve `--rm-type` into `{stream_view_name: {target: weight}}`."""
-    if args.loss_type == "sft_loss" and not args.custom_rm_path:
+    if args.loss_type == "sft_loss":
         return {name: {} for name in stream_view_names}
+
+    has_custom_weights = bool(args.custom_rm_path and (args.rm_type or "").strip())
+    if is_extended_rm_expression(args.rm_type) or has_custom_weights:
+        for flag, val in (("--reward-key", args.reward_key), ("--eval-reward-key", args.eval_reward_key)):
+            if val is not None:
+                raise ValueError(
+                    f"{flag}={val!r} cannot be combined with weighted, subkey, per-view, or custom-RM "
+                    f"--rm-type={args.rm_type!r}; select dict keys inline in --rm-type (e.g. 'audiobox:ce')"
+                )
 
     rm_by_stream_view = parse_rm_type_by_stream_view(args.rm_type)
     names = list(stream_view_names)
@@ -121,8 +130,11 @@ def requires_decoded_media(args: Any) -> bool:
     """Return True unless every stream view specifies `--rm-type none` without `--custom-rm-path`."""
     if args.custom_rm_path or not args.rm_type:
         return True
-    parsed = parse_rm_type_by_stream_view(args.rm_type)
-    return any(target.partition(":")[0] != "none" for weights in parsed.values() for target in weights)
+    return any(
+        target.partition(":")[0] != "none"
+        for weights in args.reward_weights_by_stream_view.values()
+        for target in weights
+    )
 
 
 def _resolve_rm_type(args, sample: Sample) -> str:
@@ -171,14 +183,12 @@ def create_colocated_reward_pools(args, placement_group, slots) -> list:
     return pools
 
 
-def _flatten_scores(raw_score: Mapping[str, Any], reward_key: str | None = None) -> dict[str, float]:
+def _flatten_scores(raw_score: Mapping[str, Any]) -> dict[str, float]:
     flat: dict[str, float] = {}
     for key, val in raw_score.items():
         if isinstance(val, Mapping):
             for subkey, subval in val.items():
                 flat[f"{key}:{subkey}"] = float(subval)
-            if reward_key and reward_key in val:
-                flat[key] = float(val[reward_key])
         else:
             flat[key] = float(val)
     return flat
@@ -218,15 +228,13 @@ async def batched_async_rm(
     for sample in samples:
         if isinstance(sample.metadata, dict) and (sample.metadata.get("rm_type") or "").strip():
             raise ValueError(
-                f"Per-sample metadata.rm_type={sample.metadata['rm_type']!r} cannot override extended "
-                f"--rm-type={args.rm_type!r}; use a plain scalar --rm-type or remove metadata.rm_type"
+                f"Per-sample metadata.rm_type={sample.metadata['rm_type']!r} cannot override "
+                f"--rm-type={args.rm_type!r} when using weighted/subkey/per-view expressions or --custom-rm-path"
             )
-    weights_by_view = args.reward_weights_by_stream_view or resolve_reward_weights_by_stream_view(
-        args, (args.primary_stream,)
-    )
+    weights_by_view = args.reward_weights_by_stream_view
     if args.custom_rm_path is not None:
         raw_scores = await load_function(args.custom_rm_path)(args, samples, **kwargs)
-        score_dicts = [_flatten_scores(s, args.reward_key) if isinstance(s, Mapping) else {} for s in raw_scores]
+        score_dicts = [_flatten_scores(s) if isinstance(s, Mapping) else {} for s in raw_scores]
     else:
         rms = list(
             dict.fromkeys(
@@ -235,7 +243,7 @@ async def batched_async_rm(
         )
         batches = await asyncio.gather(*(load_builtin_rm(rm)(args, samples) for rm in rms))
         score_dicts = [
-            _flatten_scores({rm: batch[i] for rm, batch in zip(rms, batches, strict=True)}, args.reward_key)
+            _flatten_scores({rm: batch[i] for rm, batch in zip(rms, batches, strict=True)})
             for i in range(len(samples))
         ]
     return [

@@ -69,8 +69,8 @@ def drop_final_steps(args: Namespace, num_steps: int, generator: torch.Generator
 def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
-    rewards: Mapping[str, Sequence[float]] | Sequence[float],
-    raw_rewards: Mapping[str, Sequence[float]] | Sequence[float],
+    rewards: Mapping[str, Sequence[float]],
+    raw_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Expand NFT rollout samples into K `(x0, timestep)` train pairs per sample.
 
@@ -81,15 +81,12 @@ def expand_samples_to_train_pairs(
     """
     if not samples:
         raise ValueError("NFT convert received empty samples")
-    primary_stream_view = args.stream_group.views[0].name
-    stream_view_advantages_list, stream_view_raw_rewards_list = transpose_stream_view_rewards(
-        len(samples), primary_stream_view, rewards, raw_rewards
+    advantages_list, raw_rewards_list = transpose_stream_view_rewards(
+        len(samples), rewards, raw_rewards, label="NFT convert"
     )
     select_train_steps = load_function(args.diffusion_nft_timestep_strategy_path)
     train_data: list[dict[str, Any]] = []
-    for position, (sample, stream_view_advantages, stream_view_raw_rewards) in enumerate(
-        zip(samples, stream_view_advantages_list, stream_view_raw_rewards_list, strict=True)
-    ):
+    for position, (sample, adv, raw) in enumerate(zip(samples, advantages_list, raw_rewards_list, strict=True)):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
         trajs = _sample_trajectories(args, sample)
@@ -122,10 +119,6 @@ def expand_samples_to_train_pairs(
         generator = torch.Generator().manual_seed(stable_hash("nft_sigma_shuffle", int(args.seed), int(seed_index)))
         train_steps = select_train_steps(args, num_steps, generator)
         num_timesteps = len(train_steps)
-        scalar_advantage = stream_view_advantages.get(args.primary_stream, stream_view_advantages[primary_stream_view])
-        scalar_raw_reward = stream_view_raw_rewards.get(
-            args.primary_stream, stream_view_raw_rewards[primary_stream_view]
-        )
         for step_idx in train_steps:
             train_data.append(
                 {
@@ -135,10 +128,8 @@ def expand_samples_to_train_pairs(
                         for stream_name, step_sigmas in sigmas_by_stream.items()
                     },
                     "denoising_env": sample.denoising_env,
-                    "advantage": scalar_advantage,
-                    "raw_reward": scalar_raw_reward,
-                    "stream_view_advantages": stream_view_advantages,
-                    "stream_view_raw_rewards": stream_view_raw_rewards,
+                    "advantage": dict(adv),
+                    "raw_reward": dict(raw),
                     "sample_index": sample.index,
                     "prompt": sample.prompt,
                     "nft_num_timesteps": num_timesteps,

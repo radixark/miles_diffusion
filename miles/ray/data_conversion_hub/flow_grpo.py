@@ -1,5 +1,6 @@
 """Convert Flow-GRPO rollout samples into flat train-pair payloads."""
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -13,26 +14,26 @@ from miles.utils.types import RolloutDebugTensors, RolloutStreamData, Sample
 def expand_samples_to_train_pairs(
     args,
     samples: list[Sample],
-    rewards: list[float] | dict[str, list[float]],
-    raw_rewards: list[float] | dict[str, list[float]],
+    rewards: Mapping[str, Sequence[float]],
+    raw_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...).
 
     A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
     """
-    stream_view_advantages_list, stream_view_raw_rewards_list = transpose_stream_view_rewards(
-        len(samples), args.primary_stream, rewards, raw_rewards, label="Flow-GRPO convert"
+    advantages_list, raw_rewards_list = transpose_stream_view_rewards(
+        len(samples), rewards, raw_rewards, label="Flow-GRPO convert"
     )
     train_data: list[dict[str, Any]] = []
-    for sample, stream_view_advantages, stream_view_raw_rewards in zip(
-        samples, stream_view_advantages_list, stream_view_raw_rewards_list, strict=True
+    for sample, advantages_by_stream_view, raw_rewards_by_stream_view in zip(
+        samples, advantages_list, raw_rewards_list, strict=True
     ):
         if sample.denoising_env is None:
             raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
             sample,
-            stream_view_advantages=stream_view_advantages,
-            stream_view_raw_rewards=stream_view_raw_rewards,
+            advantage=advantages_by_stream_view,
+            raw_reward=raw_rewards_by_stream_view,
             denoising_env=sample.denoising_env,
         )
         stream_steps = {
@@ -86,16 +87,14 @@ def _build_stream_steps(sample: Sample, stream_rollout: RolloutStreamData) -> li
 def _build_per_sample_features(
     sample: Sample,
     *,
-    stream_view_advantages: dict[str, float],
-    stream_view_raw_rewards: dict[str, float],
+    advantage: dict[str, float],
+    raw_reward: dict[str, float],
     denoising_env,
 ) -> dict[str, Any]:
     """Fields shared by every train pair produced from one sample."""
     features = {
-        "advantage": float(next(iter(stream_view_advantages.values()))),
-        "raw_reward": float(next(iter(stream_view_raw_rewards.values()))),
-        "stream_view_advantages": dict(stream_view_advantages),
-        "stream_view_raw_rewards": dict(stream_view_raw_rewards),
+        "advantage": dict(advantage),
+        "raw_reward": dict(raw_reward),
         "denoising_env": denoising_env,
         "sample_index": sample.index,
         "prompt": sample.prompt,

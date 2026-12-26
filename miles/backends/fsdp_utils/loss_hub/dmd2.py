@@ -319,7 +319,6 @@ def generator_batch(
         pos_cond=config.collate_cond_for_sample_batch(pos_list, device, pad_to_len=pad_to_len),
         neg_cond=None,
         joint_cond=None,
-        advantage=torch.ones(len(batch), device=device, dtype=torch.float32),
         extras={"sigmas": stack_train_pair_field(batch, "sigma", device)},
     )
 

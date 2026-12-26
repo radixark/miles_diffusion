@@ -1,5 +1,7 @@
 """What the rollout converters share: one sample's rollout data, by latent stream."""
 
+from collections.abc import Mapping, Sequence
+
 import torch
 
 from miles.utils.types import RolloutStreamData, Sample
@@ -11,13 +13,13 @@ def own_row(row):
 
 
 def _transpose_by_stream_view(
-    values: list[float] | dict[str, list[float]],
+    values_by_stream_view: Mapping[str, Sequence[float]],
     num_samples: int,
-    default_stream_view: str,
     label: str,
 ) -> list[dict[str, float]]:
-    mapping = {default_stream_view: values} if not isinstance(values, dict) else values
-    for stream_view_name, stream_view_values in mapping.items():
+    if not values_by_stream_view:
+        raise ValueError(f"{label} received empty stream-view mapping")
+    for stream_view_name, stream_view_values in values_by_stream_view.items():
         if len(stream_view_values) != num_samples:
             raise ValueError(
                 f"{label} length mismatch for stream view {stream_view_name!r}: "
@@ -26,7 +28,7 @@ def _transpose_by_stream_view(
     return [
         {
             stream_view_name: float(stream_view_values[index])
-            for stream_view_name, stream_view_values in mapping.items()
+            for stream_view_name, stream_view_values in values_by_stream_view.items()
         }
         for index in range(num_samples)
     ]
@@ -34,16 +36,15 @@ def _transpose_by_stream_view(
 
 def transpose_stream_view_rewards(
     num_samples: int,
-    default_stream_view: str,
-    rewards: list[float] | dict[str, list[float]],
-    raw_rewards: list[float] | dict[str, list[float]],
+    rewards: Mapping[str, Sequence[float]],
+    raw_rewards: Mapping[str, Sequence[float]],
     *,
     label: str = "convert",
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
     """Transpose per-StreamView `(rewards, raw_rewards)` lists into per-sample `{stream_view_name: float}` dicts."""
     return (
-        _transpose_by_stream_view(rewards, num_samples, default_stream_view, label),
-        _transpose_by_stream_view(raw_rewards, num_samples, default_stream_view, label),
+        _transpose_by_stream_view(rewards, num_samples, label),
+        _transpose_by_stream_view(raw_rewards, num_samples, label),
     )
 
 

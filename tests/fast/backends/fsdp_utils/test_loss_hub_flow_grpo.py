@@ -88,7 +88,7 @@ def transition():
     ]
     prepared = SimpleNamespace(
         latents={STREAM: latent},
-        advantage=torch.tensor([1.0, 2.0, -1.0, -2.0]),
+        advantage={STREAM: torch.tensor([1.0, 2.0, -1.0, -2.0])},
         component_name="dit",
         extras={
             "next_latents": {STREAM: next_latents},
@@ -154,7 +154,7 @@ def test_gradient_matches_the_closed_form_oracle_and_the_loss_value_is_unchanged
     kappa = (delta.square() / variance).flatten(1).sum(1)
     root = kappa.sqrt()
     overlap = (-0.5 * alpha * (1 - alpha) * kappa).exp()
-    advantage = t.prepared.advantage.double()
+    advantage = t.prepared.advantage[STREAM].double()
     upper, lower = 1 + CLIP_RANGE, 1 - CLIP_RANGE
     clip = torch.where(advantage >= 0, upper, lower)
     clip_z = clip.log() / (alpha * root) + 0.5 * root

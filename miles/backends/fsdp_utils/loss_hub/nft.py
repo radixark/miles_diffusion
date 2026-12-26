@@ -8,7 +8,7 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, Prepa
 from miles.streams.view import StreamView
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
-from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_stream_view_advantages
+from miles.utils.train_data_utils import stack_train_pair_field, stack_train_pair_scalars
 
 
 def sample_noise(like: torch.Tensor, *, generator: torch.Generator | None = None) -> torch.Tensor:
@@ -37,19 +37,11 @@ def nft_batch(
     config = ctx.train_pipeline_config
     bsz = len(batch)
     x0_by_stream = stack_train_pair_field(batch, "x0", device)
-    timesteps = {
-        stream_name: torch.tensor(
-            [float(pair["timestep"][stream_name]) for pair in batch],
-            device=device,
-            dtype=torch.float32,
-        )
-        for stream_name in batch[0]["timestep"]
-    }
+    timesteps = stack_train_pair_scalars(batch, "timestep", device)
     timesteps_for_model = {
         stream_name: config.process_sigma_as_timesteps_input(sigmas) for stream_name, sigmas in timesteps.items()
     }
-    advantage = torch.tensor([float(pair["advantage"]) for pair in batch], device=device, dtype=torch.float32)
-    stream_view_advantages = stack_train_pair_stream_view_advantages(batch, device)
+    advantage = stack_train_pair_scalars(batch, "advantage", device)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]
@@ -80,7 +72,6 @@ def nft_batch(
         neg_cond=None,
         joint_cond=None,
         advantage=advantage,
-        stream_view_advantages=stream_view_advantages,
         extras={"x0": x0_by_stream},
     )
 
@@ -173,7 +164,7 @@ def nft_loss_formula(
     total_loss_sum: torch.Tensor | None = None
     total_kl_sum: torch.Tensor | None = None
 
-    for view, stream_view_adv, suffix in args.stream_group.iter_views(prepared.stream_view_advantages):
+    for view, stream_view_adv, suffix in args.stream_group.iter_views(prepared.advantage):
         x0 = view.cat_tensor(x0_by_stream)
         xt = view.cat_tensor(prepared.latents)
         t_exp = view.cat_broadcast(prepared.timesteps, x0_by_stream)
