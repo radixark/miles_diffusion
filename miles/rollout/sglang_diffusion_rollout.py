@@ -705,14 +705,10 @@ async def eval_rollout_single_dataset(
 
     data.sort(key=lambda sample: sample.index)
 
-    eval_stream_view = (
-        args.primary_stream
-        if args.primary_stream in args.reward_weights_by_stream_view
-        else next(iter(args.reward_weights_by_stream_view))
-    )
+    reward_key = args.eval_reward_key
     return {
         dataset_config.name: {
-            "rewards": [sample.get_reward_value(args, eval_stream_view, evaluation=True) for sample in data],
+            "rewards": [sample.reward if not reward_key else sample.reward[reward_key] for sample in data],
             "samples": data,
         }
     }
