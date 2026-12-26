@@ -60,7 +60,9 @@ def _uses_passthrough_dispatch(args: Any, specs: Mapping[str, RewardSpec]) -> bo
 
 def _required_rm_types(specs: Mapping[str, RewardSpec]) -> list[str]:
     return list(
-        dict.fromkeys(rm_type for spec in specs.values() for rm_type, _ in spec.weights if rm_type and rm_type != "none")
+        dict.fromkeys(
+            rm_type for spec in specs.values() for rm_type, _ in spec.weights if rm_type and rm_type != "none"
+        )
     )
 
 
@@ -125,7 +127,7 @@ def _combine_union_rewards(
                 if not isinstance(scores_by_rm[rm_type][idx], dict)
             }
     if len(specs) == 1:
-        (sole_name, sole_spec), = specs.items()
+        ((sole_name, sole_spec),) = specs.items()
         if len(sole_spec.weights) == 1 and sole_spec.weights[0][1] == 1.0:
             sole_rm = sole_spec.weights[0][0]
             if isinstance(scores_by_rm[sole_rm][0], dict):

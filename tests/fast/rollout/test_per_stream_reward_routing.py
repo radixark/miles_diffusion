@@ -252,6 +252,7 @@ def test_rollout_and_eval_logging_with_rm_scores_and_mixed_eval(monkeypatch):
 
 def test_custom_dict_rm_populates_view_rewards_without_aliasing():
     """Catches aliasing between raw custom RM dict keys and view names in Sample.view_rewards."""
+
     async def fake_custom_rm(rm_args, samples):
         return [
             {"visual": 0.1, "k1": 1.0, "k2": 0.5},
