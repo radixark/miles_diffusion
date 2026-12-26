@@ -708,16 +708,19 @@ async def eval_rollout_single_dataset(
     data.sort(key=lambda sample: sample.index)
 
     reward_key = args.eval_reward_key
+
+    def _eval_sample_reward(sample: Sample) -> Any:
+        if len(sample.view_rewards) == 1:
+            return next(iter(sample.view_rewards.values()))
+        if len(sample.view_rewards) > 1:
+            return dict(sample.view_rewards)
+        if reward_key and isinstance(sample.reward, dict) and reward_key in sample.reward:
+            return sample.reward[reward_key]
+        return sample.reward
+
     return {
         dataset_config.name: {
-            "rewards": [
-                (
-                    sample.reward[reward_key]
-                    if (reward_key and isinstance(sample.reward, dict) and reward_key in sample.reward)
-                    else sample.reward
-                )
-                for sample in data
-            ],
+            "rewards": [_eval_sample_reward(sample) for sample in data],
             "samples": data,
         }
     }
