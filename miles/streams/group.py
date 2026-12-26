@@ -34,7 +34,7 @@ def parse_stream_loss_weights(raw: str | None, streams: Sequence[str]) -> dict[s
     for part in text.split(","):
         entry = part.strip()
         if not entry:
-            continue
+            raise ValueError(f"Empty entry in --stream-loss-weight {raw!r}")
         name, sep, value = entry.partition("=")
         name, value = name.strip(), value.strip()
         if not sep or not name or not value:

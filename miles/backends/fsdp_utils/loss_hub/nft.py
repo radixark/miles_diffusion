@@ -177,7 +177,7 @@ def nft_loss_formula(
     num_timesteps = batch[0]["nft_num_timesteps"]
     forward_streams = (args.primary_stream, *args.forward_extra_streams)
 
-    total_loss_sum: torch.Tensor | None = None
+    total_per_pair: torch.Tensor | None = None
 
     for view, stream_view_adv in group.iter_views(prepared.advantage):
         x0 = view.cat_tensor(x0_by_stream)
@@ -197,11 +197,11 @@ def nft_loss_formula(
         r_b = r.to(dtype=pos_loss.dtype)
         per_pair = (r_b * pos_loss / beta + (1.0 - r_b) * neg_loss / beta) * adv_clip_max
 
-        view_loss_sum = per_pair.sum()
-        weighted_view_loss = view.weight_loss(view_loss_sum)
-        total_loss_sum = weighted_view_loss if total_loss_sum is None else total_loss_sum + weighted_view_loss
+        weighted_per_pair = view.weight_loss(per_pair)
+        total_per_pair = weighted_per_pair if total_per_pair is None else total_per_pair + weighted_per_pair
 
         with torch.no_grad():
+            view_loss_sum = per_pair.detach().sum()
             t_view = view.mean_scalar(prepared.timesteps, x0_by_stream)
             emit_stream_view_means(
                 metrics,
@@ -221,7 +221,7 @@ def nft_loss_formula(
                 view_loss_total=view_loss_sum * num_timesteps,
             )
 
-    assert total_loss_sum is not None
+    assert total_per_pair is not None
     positive_kl_betas = {
         stream_name: kl_beta for stream_name, kl_beta in args.diffusion_kl_beta.items() if kl_beta > 0
     }
@@ -229,14 +229,12 @@ def nft_loss_formula(
     if positive_kl_betas:
         if ref_pred is None:
             raise ValueError("NFT KL requires a reference DiT forward; set --ref-mode lora_base or ref")
-        for stream_name in positive_kl_betas:
+        for stream_name, kl_beta in positive_kl_betas.items():
             stream_pred = new_pred[stream_name]
             stream_kl = ((stream_pred - ref_pred[stream_name]) ** 2).mean(dim=tuple(range(1, stream_pred.ndim)))
-            kl_sum_by_stream[stream_name] = stream_kl.sum()
-        total_loss_sum = total_loss_sum + functools.reduce(
-            torch.add,
-            (kl_beta * kl_sum_by_stream[stream_name] for stream_name, kl_beta in positive_kl_betas.items()),
-        )
+            total_per_pair = total_per_pair + kl_beta * stream_kl
+            kl_sum_by_stream[stream_name] = stream_kl.detach().sum()
+    total_loss_sum = total_per_pair.sum()
 
     with torch.no_grad():
         metrics.emit_mean("loss", total=total_loss_sum * num_timesteps, count=bsz)

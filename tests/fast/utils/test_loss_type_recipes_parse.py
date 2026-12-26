@@ -97,6 +97,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         model_backend_path = "external.Backend"
         primary_stream = "main"
         forward_extra_streams = ()
+        multistream_rl_losses = frozenset()
         supports_cfg_training = True
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
@@ -516,8 +517,13 @@ def test_stream_mode_and_filter_policy_validation(parse):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-mode separate")
     with pytest.raises(ValueError, match="require multiple supervised streams"):
         parse(ARGV_BY_LOSS_TYPE["art"] + " --stream-mode separate")
-    with pytest.raises(ValueError, match="--stream-filter-policy 'all' requires multiple stream views"):
+    with pytest.raises(ValueError, match="--stream-filter-policy requires --dynamic-sampling-filter-path"):
         parse(ARGV_BY_LOSS_TYPE["nft"] + " --stream-filter-policy all")
+    dyn_filter = (
+        " --dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std"
+    )
+    with pytest.raises(ValueError, match="--stream-filter-policy 'any' requires multiple stream views"):
+        parse(ARGV_BY_LOSS_TYPE["nft"] + dyn_filter + " --stream-filter-policy any")
 
 
 def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
