@@ -33,7 +33,7 @@ from miles.utils.output_store import StoredTensor, StoredTensorReader, connect_o
 from miles.utils.tracking_utils import logs_rollout_media
 from miles.utils.types import Sample
 
-from .rm_hub import batched_async_rm
+from .rm_hub import batched_async_rm, requires_decoded_media
 
 __all__ = ["generate_rollout"]
 
@@ -81,7 +81,7 @@ def build_rollout_sampling_params(
             sampling_params["rollout_extra_stream_sde_args"] = args.rollout_extra_stream_sde_args
         if args.use_output_store:
             sampling_params["rollout_return_outputs_via_store"] = True
-        if args.rm_type == "none" and args.custom_rm_path is None:
+        if not requires_decoded_media(args):
             # No reward reads the decoded media, so the engine skips the VAE decode of training rollouts.
             sampling_params["rollout_return_generated_output"] = False
 

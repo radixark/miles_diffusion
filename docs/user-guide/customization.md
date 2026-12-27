@@ -236,13 +236,14 @@ fewer. Every hook that runs after scoring sees that.
 ### `--custom-rm-path`
 
 ```python
-async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]:
+async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float | dict[str, float]]:
     ...
 ```
 
 Wired only through `batched_async_rm` — implement per-sample routing inside your
 batched function if needed. Once set, `--rm-type` and `metadata.rm_type` are ignored: the
-custom function is the whole dispatch.
+custom function is the whole dispatch (returning scalar floats, a dict selected by
+`--reward-key`, or a dict containing `<stream_view_name>` entries on multi-view runs).
 
 ```bash
 --custom-rm-path my_project.rewards.aesthetic_rm
@@ -293,8 +294,8 @@ Replace GRPO advantage normalization in
 `RolloutManager._post_process_rewards`.
 
 ```python
-def post_process(args, samples) -> tuple[list[float], list[float]]:
-    # Returns (raw_rewards, normalized_rewards)
+def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+    # Returns (raw_rewards_by_stream_view, rewards_by_stream_view)
     ...
 ```
 

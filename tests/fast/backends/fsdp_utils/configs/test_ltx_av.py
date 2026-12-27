@@ -268,7 +268,7 @@ class TestForwardStreams:
         )
 
         with pytest.raises(ValueError, match=r"rolled-out streams \['audio'\]"):
-            expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])
+            expand_samples_to_train_pairs(args, [sample], {"visual": [0.5]}, {"visual": [0.5]})
 
 
 class TestAudioPositions:

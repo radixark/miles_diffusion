@@ -145,7 +145,7 @@ def test_pairs_read_back_equal_the_inline_pairs():
         )
         for b in range(B)
     ]
-    rewards = [0.5, -0.5]
+    rewards = {"visual": [0.5, -0.5]}
     expected = expand_samples_to_train_pairs(_ARGS, inline, rewards, rewards)["train_data"]
     pairs = expand_samples_to_train_pairs(_ARGS, stored, rewards, rewards)["train_data"]
     assert isinstance(pairs[0]["latent"]["visual"], StoredTensor)

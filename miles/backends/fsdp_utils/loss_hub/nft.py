@@ -7,6 +7,7 @@ import torch
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, PreparedBatch, PreparedBatches
 from miles.utils.hash_utils import stable_hash
 from miles.utils.metric_buffer import MetricBuffer
+from miles.utils.train_data_utils import stack_train_pair_field
 
 
 def sample_noise(like: torch.Tensor, *, generator: torch.Generator | None = None) -> torch.Tensor:
@@ -37,7 +38,7 @@ def nft_batch(
     bsz = len(batch)
     x0 = torch.stack([pair["x0"] for pair in batch]).to(device=device, dtype=torch.float32)
     t = torch.tensor([float(pair["timestep"]) for pair in batch], device=device, dtype=torch.float32)
-    advantage = torch.tensor([float(pair["advantage"]) for pair in batch], device=device, dtype=torch.float32)
+    advantage = stack_train_pair_field(batch, "advantage", device)
 
     component_name, model = next(iter(ctx.models.items()))
     pos_list = [config.prepare_cond_kwargs(batch[i]["denoising_env"].pos_cond_kwargs, device) for i in range(bsz)]
@@ -146,7 +147,8 @@ def nft_loss_formula(
     x0 = prepared.extras["x0"]
     t = prepared.timesteps["visual"]
     t_exp = t.view(len(batch), *([1] * (x0.ndim - 1)))
-    r = nft_r_from_advantages(prepared.advantage, adv_clip_max=adv_clip_max)
+    (advantage,) = prepared.advantage.values()
+    r = nft_r_from_advantages(advantage, adv_clip_max=adv_clip_max)
     pos_loss, neg_loss = nft_branch_losses(
         x0=x0,
         xt=prepared.latents["visual"],
@@ -175,14 +177,14 @@ def nft_loss_formula(
         metrics.emit_mean("nft_r_mean", total=r.sum(), count=bsz)
         metrics.emit_mean("nft_pos_loss", total=pos_loss.sum(), count=bsz)
         metrics.emit_mean("nft_neg_loss", total=neg_loss.sum(), count=bsz)
-        metrics.emit_mean("nft_adv_mean", total=prepared.advantage.sum(), count=bsz)
+        metrics.emit_mean("nft_adv_mean", total=advantage.sum(), count=bsz)
         metrics.emit_mean("nft_t_mean", total=t.sum(), count=bsz)
         metrics.emit_mean(
             "nft_num_timesteps",
             total=torch.tensor(float(num_timesteps), device=ctx.device, dtype=torch.float32),
             count=1,
         )
-        metrics.emit_mean("adv_abs_mean", total=prepared.advantage.abs().sum(), count=bsz)
+        metrics.emit_mean("adv_abs_mean", total=advantage.abs().sum(), count=bsz)
         if kl is not None:
             metrics.emit_mean("kl_loss", total=kl.sum(), count=bsz)
 

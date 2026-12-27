@@ -83,7 +83,7 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         )
     guidance = reward_guidance(
         torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples]),
-        torch.tensor([sample[0]["raw_reward"] for sample in samples]),
+        torch.tensor([float(sample[0]["raw_reward"][stream_name]) for sample in samples]),
         args.n_samples_per_prompt,
     )
     for prompt_samples, prompt_guidance in zip(prompts, guidance, strict=True):
