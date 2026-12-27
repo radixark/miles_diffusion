@@ -436,6 +436,7 @@ def test_media_logging_takes_the_samples_that_kept_an_output(monkeypatch):
             wandb_log_num_images=1,
             wandb_log_image_interval=1,
             advantage_estimator="grpo",
+            rm_item_normalization="none",
             n_samples_per_prompt=1,
             reward_key=None,
         ),

@@ -50,6 +50,7 @@ def _args(**overrides) -> Namespace:
         custom_eval_rollout_log_function_path=None,
         reward_weights_by_stream_view={},
         n_samples_per_prompt=2,
+        rm_item_normalization="none",
         advantage_estimator="grpo",
         grpo_std_normalization=True,
         globalize_reward_mean=False,

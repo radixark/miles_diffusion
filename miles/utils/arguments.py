@@ -1762,6 +1762,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "metadata.rm_type; ignored when --custom-rm-path is set."
                 ),
             )
+            parser.add_argument(
+                "--rm-item-normalization",
+                choices=["none", "group_zscore"],
+                default="none",
+                help="How each --rm-type item is scaled before a view's weighted sum: none adds raw scores; "
+                "group_zscore z-scores every item within its prompt group first (minus the group mean, over the "
+                "group std + 1e-4, as GRPO normalizes), so items on different scales count as their weights say.",
+            )
             for rm_type in ("custom_api", "openai_api"):
                 parser.add_argument(
                     f"--{rm_type.replace('_', '-')}-rm-config",
@@ -3331,6 +3339,23 @@ def miles_validate_args(args):
         )
     if args.custom_rm_args is not None and args.custom_rm_path is None:
         raise ValueError("--custom-rm-args requires --custom-rm-path.")
+    if args.rm_item_normalization == "group_zscore":
+        if args.custom_rm_path is not None or args.custom_reward_post_process_path is not None:
+            raise ValueError(
+                "--rm-item-normalization group_zscore scales the --rm-type items, which --custom-rm-path and "
+                "--custom-reward-post-process-path replace"
+            )
+        if args.n_samples_per_prompt < 2:
+            raise ValueError("--rm-item-normalization group_zscore needs a prompt group of at least 2 samples")
+        if args.reward_key is not None:
+            raise ValueError(
+                "--rm-item-normalization group_zscore builds each view's reward, which --reward-key replaces"
+            )
+        if args.custom_convert_samples_to_train_data_path is not None:
+            raise ValueError(
+                "--rm-item-normalization group_zscore applies in reward post-processing, which "
+                "--custom-convert-samples-to-train-data-path skips"
+            )
 
     resolve_api_rm_configs(args)
 
