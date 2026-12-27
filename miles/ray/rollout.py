@@ -519,7 +519,6 @@ class RolloutManager:
 
         import wandb
 
-        fps = self.args.diffusion_fps or 8
         with tempfile.TemporaryDirectory() as tmpdir:
             media_dir = save_dir or tmpdir
             os.makedirs(media_dir, exist_ok=True)
@@ -534,14 +533,14 @@ class RolloutManager:
                     reward = s.reward[reward_key] if reward_key else s.reward
                     caption = f"{str(s.prompt)[:160]} | reward={reward}"
                     stem = os.path.join(media_dir, f"{media_key.replace('/', '_')}_{sample_index}")
-                    path = write_sample_media(s, stem, fps=fps)
+                    path = write_sample_media(s, stem)
                     index_rows.append(
                         {"file": os.path.basename(path), "prompt": s.prompt, "seed": s.seed, "reward": reward}
                     )
                     if sample_index >= max_images:
                         continue
                     if path.endswith(".mp4"):
-                        media.append(wandb.Video(path, caption=caption, format="mp4", fps=fps))
+                        media.append(wandb.Video(path, caption=caption, format="mp4", fps=s.video_fps))
                     else:
                         media.append(wandb.Image(path, caption=caption))
                 if media:
@@ -558,8 +557,9 @@ class RolloutManager:
         self.train_parallel_config = config
 
 
-def write_sample_media(sample: Sample, stem: str, *, fps: float) -> str:
-    """Write ``sample.generated_output`` as ``stem.mp4`` (with its audio track, if any) or ``stem.png``."""
+def write_sample_media(sample: Sample, stem: str) -> str:
+    """Write ``sample.generated_output`` as ``stem.mp4`` at its ``video_fps`` (with its audio track, if any) or
+    ``stem.png``."""
     import imageio
 
     # generated_output is [C, F, H, W]; rescale to uint8 once.
@@ -574,7 +574,7 @@ def write_sample_media(sample: Sample, stem: str, *, fps: float) -> str:
     path = f"{stem}.mp4"
     frames = [arr[:, f, :, :].transpose(1, 2, 0) for f in range(arr.shape[1])]
     video_path = path if sample.generated_audio is None else f"{stem}.video.mp4"
-    imageio.mimsave(video_path, frames, fps=fps, codec="libx264", format="FFMPEG")
+    imageio.mimsave(video_path, frames, fps=sample.video_fps, codec="libx264", format="FFMPEG")
     if sample.generated_audio is not None:
         _mux_audio(video_path, sample.generated_audio, sample.audio_sample_rate, path)
         Path(video_path).unlink()

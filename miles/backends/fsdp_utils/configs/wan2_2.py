@@ -14,6 +14,8 @@ from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_
 @register_train_pipeline_config("wan2_2")
 class Wan2_2TrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2v",)
+    # sgl-d Wan2_2_T2V_A14B_SamplingParam
+    default_video_fps = 16
     hf_ckpt_name_patterns = ("wan2.2", "wan-2.2")
     cfg_batching = False
     # diffusers derives temb.dtype from cond; keep it fp32 to match rollout's head table.

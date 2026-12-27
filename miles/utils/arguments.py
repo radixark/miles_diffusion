@@ -447,11 +447,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--video-fps",
                 "--diffusion-fps",
                 type=float,
                 default=None,
-                help="Video fps for rollout, also the fps logged and saved media play at (8 when unset); "
-                "None for image models.",
+                help="The fps the video renders at, sent to the engine; rewards read the video by it and saved media "
+                "play at it. Defaults to the model family's (its TrainPipelineConfig.default_video_fps).",
             )
             parser.add_argument(
                 "--diffusion-output-num-frames",
@@ -3070,6 +3071,8 @@ def miles_validate_args(args):
     if args.model_backend_path is None:
         args.model_backend_path = cfg_cls.model_backend_path
     args.primary_stream = cfg_cls.primary_stream
+    if args.video_fps is None:
+        args.video_fps = cfg_cls.default_video_fps
     if not cfg_cls.supports_cfg_training and (
         args.diffusion_guidance_scale != 1.0 or args.diffusion_negative_prompt is not None
     ):

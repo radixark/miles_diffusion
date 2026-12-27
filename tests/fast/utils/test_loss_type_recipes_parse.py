@@ -101,6 +101,8 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
 
+        default_video_fps = None
+
         @classmethod
         def validate_args(cls, args: Namespace) -> None:
             pass
@@ -128,6 +130,15 @@ def parse(monkeypatch: pytest.MonkeyPatch):
 def test_each_loss_type_recipe_parses_and_validates(parse, loss_type):
     args = parse(ARGV_BY_LOSS_TYPE[loss_type])
     assert args.loss_type == loss_type
+
+
+def test_the_video_fps_is_the_familys_default_unless_given(parse, monkeypatch):
+    """Rewards cut clips and saved media play at args.video_fps; a rounded value would shift a 12.5 fps clock. The old
+    --diffusion-fps spelling still sets it."""
+    monkeypatch.setattr(parse.config, "default_video_fps", 24)
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"]).video_fps == 24
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --video-fps 12.5").video_fps == 12.5
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-fps 30").video_fps == 30
 
 
 def test_the_models_primary_stream_is_resolved_into_args(parse):
