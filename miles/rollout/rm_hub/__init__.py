@@ -10,20 +10,21 @@ from typing import Any
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
 
-BUILTIN_RMS: dict[str, tuple[str, str]] = {
-    "ocr": (".ocr", "ocr_rm"),
-    "pickscore": (".pickscore", "pickscore_rm"),
-    "hps": (".hps", "hps_rm"),
-    "hpsv3": (".hpsv3", "hpsv3_rm"),
-    "geneval": (".geneval", "geneval_rm"),
-    "clap": (".clap", "clap_rm"),
-    "custom_api": (".api", "custom_api_rm"),
-    "openai_api": (".openai_api", "openai_api_rm"),
-    "dover": (".dover", "dover_rm"),
-    "audiobox": (".audiobox", "audiobox_rm"),
+BUILTIN_RMS: dict[str, tuple[str, str, str | None]] = {
+    "ocr": (".ocr", "ocr_rm", None),
+    "pickscore": (".pickscore", "pickscore_rm", "AsyncPickScorePool"),
+    "hps": (".hps", "hps_rm", "AsyncHPSPool"),
+    "hpsv3": (".hpsv3", "hpsv3_rm", "AsyncHPSv3Pool"),
+    "geneval": (".geneval", "geneval_rm", "AsyncGenEvalPool"),
+    "clap": (".clap", "clap_rm", "AsyncClapPool"),
+    "custom_api": (".api", "custom_api_rm", None),
+    "openai_api": (".openai_api", "openai_api_rm", None),
+    "dover": (".dover", "dover_rm", "AsyncDOVERPool"),
+    "audiobox": (".audiobox", "audiobox_rm", "AsyncAudioboxPool"),
 }
 
 BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
+COLOCATED_RM_NAMES: tuple[str, ...] = tuple(name for name, (_, _, pool) in BUILTIN_RMS.items() if pool is not None)
 
 _TERM_RE = re.compile(
     r"\s*([+-]?)\s*(?:((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[iI][nN][fF]|[nN][aA][nN])\s*\*\s*)?"
@@ -36,7 +37,7 @@ def load_builtin_rm(rm_type: str) -> Callable[..., Any]:
     spec = BUILTIN_RMS.get(rm_type)
     if spec is None:
         raise NotImplementedError(f"Rule-based RM for {rm_type!r} is not implemented.")
-    module_name, attr_name = spec
+    module_name, attr_name, _ = spec
     module = importlib.import_module(module_name, package=__name__)
     return getattr(module, attr_name)
 
@@ -152,6 +153,20 @@ def _sample_metadata_rm_type(sample: Sample) -> str:
     return (metadata.get("rm_type") or "").strip()
 
 
+def _sample_weights_by_view(args: Any, sample: Sample) -> dict[str, dict[str, float]]:
+    override = _sample_metadata_rm_type(sample)
+    weights_by_view = (
+        parse_rm_type_by_stream_view(override, tuple(args.reward_weights_by_stream_view))
+        if override
+        else args.reward_weights_by_stream_view
+    )
+    if any(not weights for weights in weights_by_view.values()):
+        raise ValueError(
+            "Sample has no reward configured; pass --rm-type, --custom-rm-path, or per-sample metadata.rm_type"
+        )
+    return weights_by_view
+
+
 async def async_rm(args, sample: Sample, **kwargs):
     rm_type = _sample_metadata_rm_type(sample) or (args.rm_type or "").strip()
     if rm_type == "none":
@@ -161,36 +176,13 @@ async def async_rm(args, sample: Sample, **kwargs):
 
 def create_colocated_reward_pools(args, placement_group, slots) -> list:
     """Seat every colocated pool; the rm functions' singleton lookup then finds them."""
-    pools = []
-    if args.pickscore_reward_colocate:
-        from .pickscore import AsyncPickScorePool
-
-        pools.append(AsyncPickScorePool(args, placement_group=placement_group, slots=slots))
-    if args.hps_reward_colocate:
-        from .hps import AsyncHPSPool
-
-        pools.append(AsyncHPSPool(args, placement_group=placement_group, slots=slots))
-    if args.hpsv3_reward_colocate:
-        from .hpsv3 import AsyncHPSv3Pool
-
-        pools.append(AsyncHPSv3Pool(args, placement_group=placement_group, slots=slots))
-    if args.geneval_reward_colocate:
-        from .geneval import AsyncGenEvalPool
-
-        pools.append(AsyncGenEvalPool(args, placement_group=placement_group, slots=slots))
-    if args.clap_reward_colocate:
-        from .clap import AsyncClapPool
-
-        pools.append(AsyncClapPool(args, placement_group=placement_group, slots=slots))
-    if args.dover_reward_colocate:
-        from .dover import AsyncDOVERPool
-
-        pools.append(AsyncDOVERPool(args, placement_group=placement_group, slots=slots))
-    if args.audiobox_reward_colocate:
-        from .audiobox import AsyncAudioboxPool
-
-        pools.append(AsyncAudioboxPool(args, placement_group=placement_group, slots=slots))
-    return pools
+    return [
+        getattr(importlib.import_module(module_name, package=__name__), pool_attr)(
+            args, placement_group=placement_group, slots=slots
+        )
+        for name, (module_name, _, pool_attr) in BUILTIN_RMS.items()
+        if pool_attr is not None and getattr(args, f"{name}_reward_colocate")
+    ]
 
 
 async def batched_async_rm(
@@ -203,47 +195,25 @@ async def batched_async_rm(
     if args.custom_rm_path is not None:
         return await load_function(args.custom_rm_path)(args, samples, **kwargs)
 
-    base_weights_by_view = args.reward_weights_by_stream_view
-    view_names = tuple(base_weights_by_view)
-    weights_per_sample = [
-        (
-            parse_rm_type_by_stream_view(override, view_names)
-            if (override := _sample_metadata_rm_type(sample))
-            else base_weights_by_view
-        )
-        for sample in samples
-    ]
+    weights_per_sample = [_sample_weights_by_view(args, sample) for sample in samples]
     indices_by_rm: dict[str, list[int]] = {}
     for idx, weights_by_view in enumerate(weights_per_sample):
-        if any(not weights for weights in weights_by_view.values()):
-            raise ValueError(
-                "Sample has no reward configured; pass --rm-type, --custom-rm-path, or per-sample metadata.rm_type"
-            )
-        for rm_name in dict.fromkeys(rm for weights in weights_by_view.values() for rm in weights if rm != "none"):
-            indices_by_rm.setdefault(rm_name, []).append(idx)
+        for rm in dict.fromkeys(rm for weights in weights_by_view.values() for rm in weights if rm != "none"):
+            indices_by_rm.setdefault(rm, []).append(idx)
 
-    rm_names = list(indices_by_rm)
     batches = await asyncio.gather(
-        *(
-            load_builtin_rm(rm)(
-                args,
-                samples if len(indices_by_rm[rm]) == len(samples) else [samples[i] for i in indices_by_rm[rm]],
-            )
-            for rm in rm_names
-        )
+        *(load_builtin_rm(rm)(args, [samples[i] for i in idxs]) for rm, idxs in indices_by_rm.items())
     )
-    scores_per_sample: list[dict[str, float]] = [{} for _ in samples]
-    for rm, batch in zip(rm_names, batches, strict=True):
-        for idx, score in zip(indices_by_rm[rm], batch, strict=True):
-            scores_per_sample[idx][rm] = float(score)
+    raw_per_sample: list[dict[str, float]] = [{} for _ in samples]
+    for (rm, idxs), batch in zip(indices_by_rm.items(), batches, strict=True):
+        for idx, score in zip(idxs, batch, strict=True):
+            raw_per_sample[idx][rm] = float(score)
 
     return [
-        {
-            **raw_scores,
-            **{
-                view: sum(weight * (0.0 if rm == "none" else raw_scores[rm]) for rm, weight in weights.items())
-                for view, weights in weights_by_view.items()
-            },
+        raw
+        | {
+            view: sum(w * (0.0 if rm == "none" else raw[rm]) for rm, w in weights.items())
+            for view, weights in weights_by_view.items()
         }
-        for raw_scores, weights_by_view in zip(scores_per_sample, weights_per_sample, strict=True)
+        for raw, weights_by_view in zip(raw_per_sample, weights_per_sample, strict=True)
     ]

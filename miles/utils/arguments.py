@@ -22,7 +22,7 @@ import yaml
 
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub import resolve_reward_weights_by_stream_view
+from miles.rollout.rm_hub import COLOCATED_RM_NAMES, resolve_reward_weights_by_stream_view
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -3288,17 +3288,9 @@ def miles_validate_args(args):
         )
 
     colocated_reward_workers = {
-        name: num_workers
-        for name, colocate, num_workers in (
-            ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
-            ("hps", args.hps_reward_colocate, args.hps_num_workers),
-            ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
-            ("geneval", args.geneval_reward_colocate, args.geneval_num_workers),
-            ("clap", args.clap_reward_colocate, args.clap_num_workers),
-            ("dover", args.dover_reward_colocate, args.dover_num_workers),
-            ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
-        )
-        if colocate
+        name: getattr(args, f"{name}_num_workers")
+        for name in COLOCATED_RM_NAMES
+        if getattr(args, f"{name}_reward_colocate")
     }
     if colocated_reward_workers:
         if not args.colocate:
