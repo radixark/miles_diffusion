@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -327,6 +327,42 @@ Example:
 --dover-reward-colocate
 ```
 
+### VideoAlign (`--rm-type videoalign`)
+
+Implementation: `miles/rollout/rm_hub/videoalign.py`.
+
+[VideoAlign](https://github.com/KwaiVGI/VideoAlign) (VideoReward) scores a generated video against its prompt with
+Qwen2-VL-2B-Instruct fine-tuned as a preference model, on three heads:
+
+- `vq` Visual Quality — static quality of the frames
+- `mq` Motion Quality — stability and naturalness of the motion
+- `ta` Text Alignment — how well the video matches the prompt
+
+- Checkpoint: `--videoalign-checkpoint-path` (optional; defaults to `KwaiVGI/VideoReward`'s `model.pth`)
+- Model: Qwen2-VL-2B-Instruct (`--videoalign-model-path`) plus a linear head read at three reward tokens, in bf16
+
+Scoring follows the official inference: frames at 2 fps of the video (at least 4), each resized to at most 200704
+pixels, a fixed rubric containing the prompt, and each head normalized with the checkpoint's mean and std. The 2 fps
+are counted on the fps the model renders at: the family's (LTX 24, Wan2.2 16, H3 24) unless `--video-fps` overrides it. It returns
+one float per sample: `--videoalign-score-type` selects a head or `overall`, their sum (the default), which GRPO
+trains on.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--videoalign-num-workers` | 1 | Ray actor count |
+| `--videoalign-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--videoalign-batch-size` | 4 | Videos scored per actor call |
+| `--videoalign-checkpoint-path` | None | Local VideoReward `model.pth` |
+| `--videoalign-model-path` | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor, repo id or local dir |
+| `--videoalign-reward-colocate` | False | Seat the `--videoalign-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+| `--videoalign-score-type` | overall | `overall` / `vq` / `mq` / `ta`: the score returned as the reward |
+
+Example (MiniMax H3 t2va, trained on text alignment):
+
+```bash
+--rm-type videoalign --videoalign-score-type ta --videoalign-reward-colocate
+```
+
 ### Reward placement
 
 Every GPU reward pool is placed one of two ways:
@@ -347,7 +383,7 @@ built on first use.
 directly; `--custom-rm-args` is an opaque string the framework hands to that function
 through `args`, so the function owns its own config grammar. The shipped example
 `miles/rollout/rm_hub/weighted_mixture_rm.py` reads `name=weight,name=weight`, with names
-from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `custom_api`, `openai_api`:
+from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `custom_api`, `openai_api`:
 
 ```bash
 --custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
@@ -362,7 +398,7 @@ The example returns a dict per sample (`{"hps": ..., "pickscore": ..., "weighted
 `rollout/reward/<name>_mean` panel, so the components stay visible while the sum is optimized.
 
 Weights apply to raw scores (HPSv2.1 ≈ 0.25–0.35, HPSv3 μ unbounded and roughly −10 to +16,
-PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale,
+PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale, VideoAlign normalized heads around 0 (overall their sum),
 default OpenAI API rubric ∈ [0, 4]), so pick them with the
 scales in mind. A zero weight keeps a reward as a monitor only, e.g.
 `--custom-rm-args "hpsv3=1.0,hps=0,pickscore=0" --reward-key hpsv3` trains on HPSv3 and plots the
