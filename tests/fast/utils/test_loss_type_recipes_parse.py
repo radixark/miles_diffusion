@@ -627,7 +627,7 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
         ),
         pytest.param(
             "--loss-type art --diffusion-sde-type ode",
-            "sde_window.*random_step_subset",
+            "sde_window.*random_step_subset_and_return_last",
             id="the art rules",
         ),
         pytest.param(

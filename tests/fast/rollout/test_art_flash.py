@@ -1,4 +1,4 @@
-"""ART-Flash: `random_step_subset` sparse high-noise rollout, `final_x0` conversion, and loss parity."""
+"""ART-Flash: `random_step_subset_and_return_last` sparse high-noise rollout, `final_x0` conversion, and loss parity."""
 
 from __future__ import annotations
 
@@ -18,18 +18,18 @@ from miles.backends.fsdp_utils.loss_hub.art import (
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.ray.data_conversion_hub import resolve_conversion
 from miles.ray.data_conversion_hub.art import expand_samples_to_train_pairs
-from miles.rollout.step_strategy_hub import random_step_subset
+from miles.rollout.step_strategy_hub import random_step_subset_and_return_last
 from miles.streams.view import build_stream_views
 from miles.utils.types import CondKwargs, DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
 
-def test_random_step_subset_selects_high_noise_steps_and_always_returns_final_x0():
+def test_random_step_subset_and_return_last_selects_high_noise_steps_and_always_returns_final_x0():
     """Catches missing terminal x0 index or out-of-range / duplicate steps in ART-Flash step selection."""
     args = Namespace(diffusion_num_sde_steps=2, diffusion_sde_window_range="0,4")
-    sde_1, ret_1, stop_1 = random_step_subset(args, Sample(), num_steps=10, seed=42)
-    sde_2, ret_2, stop_2 = random_step_subset(args, Sample(), num_steps=10, seed=42)
+    sde_1, ret_1, stop_1 = random_step_subset_and_return_last(args, Sample(), num_steps=10, seed=42)
+    sde_2, ret_2, stop_2 = random_step_subset_and_return_last(args, Sample(), num_steps=10, seed=42)
 
     assert (sde_1, ret_1, stop_1) == (sde_2, ret_2, stop_2)
     assert len(sde_1) == 2 and len(set(sde_1)) == 2
@@ -39,9 +39,13 @@ def test_random_step_subset_selects_high_noise_steps_and_always_returns_final_x0
     assert stop_1 is None
 
     with pytest.raises(ValueError, match="requires --diffusion-num-sde-steps > 0"):
-        random_step_subset(Namespace(diffusion_num_sde_steps=0, diffusion_sde_window_range="0,4"), Sample(), 10, 0)
+        random_step_subset_and_return_last(
+            Namespace(diffusion_num_sde_steps=0, diffusion_sde_window_range="0,4"), Sample(), 10, 0
+        )
     with pytest.raises(ValueError, match="does not fit in window range"):
-        random_step_subset(Namespace(diffusion_num_sde_steps=5, diffusion_sde_window_range="0,4"), Sample(), 10, 0)
+        random_step_subset_and_return_last(
+            Namespace(diffusion_num_sde_steps=5, diffusion_sde_window_range="0,4"), Sample(), 10, 0
+        )
 
 
 def test_resolve_conversion_selects_art_converter_by_default():
@@ -59,7 +63,9 @@ def test_art_flash_sparse_high_noise_guidance_and_loss_parity():
     """Catches broken sparse final_x0 extraction or wrong sigma weighting when the final step is not trained."""
     num_steps = 10
     strat_args = Namespace(diffusion_num_sde_steps=2, diffusion_sde_window_range="0,4")
-    trained_steps, returned_steps, _ = random_step_subset(strat_args, Sample(), num_steps=num_steps, seed=7)
+    trained_steps, returned_steps, _ = random_step_subset_and_return_last(
+        strat_args, Sample(), num_steps=num_steps, seed=7
+    )
     # Confirm the final denoising step is genuinely absent from the trained subset.
     assert (num_steps - 1) not in trained_steps
     assert num_steps in returned_steps

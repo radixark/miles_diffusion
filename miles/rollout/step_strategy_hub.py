@@ -58,14 +58,14 @@ def sde_window(
     return indices, _sde_steps_to_latent_indices(indices), None
 
 
-def random_step_subset(
+def random_step_subset_and_return_last(
     args: Namespace, sample: Sample, num_steps: int, seed: int
 ) -> tuple[list[int] | None, list[int] | None, int | None]:
     """ART-Flash-style random subset of distinct steps in ``--diffusion-sde-window-range``,
     always returning the final clean latent ``num_steps`` alongside the selected steps' latents."""
     num_selected = int(args.diffusion_num_sde_steps)
     if num_selected <= 0:
-        raise ValueError("random_step_subset requires --diffusion-num-sde-steps > 0")
+        raise ValueError("random_step_subset_and_return_last requires --diffusion-num-sde-steps > 0")
     lo, hi = parse_step_window_range(args, num_steps)
     if num_selected > hi - lo:
         raise ValueError(f"--diffusion-num-sde-steps {num_selected} does not fit in window range [{lo},{hi})")
