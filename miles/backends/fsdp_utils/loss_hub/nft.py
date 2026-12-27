@@ -168,7 +168,7 @@ def nft_loss_formula(
 ) -> torch.Tensor:
     """Dual-policy x0-MSE against pi_old per `StreamView`, plus per-stream KL regularization."""
     args = ctx.args
-    group = args.stream_group
+    stream_views = args.stream_views
     beta = args.diffusion_nft_beta
     adv_clip_max = args.diffusion_adv_clip_max
     use_adaptive = args.diffusion_nft_adaptive_weight
@@ -179,7 +179,8 @@ def nft_loss_formula(
 
     total_per_pair: torch.Tensor | None = None
 
-    for view, stream_view_adv in group.iter_views(prepared.advantage):
+    for view in stream_views:
+        stream_view_adv = prepared.advantage[view.name]
         x0 = view.cat_tensor(x0_by_stream)
         xt = view.cat_tensor(prepared.latents)
         t_exp = view.cat_broadcast(prepared.timesteps, x0_by_stream)
@@ -205,7 +206,7 @@ def nft_loss_formula(
             t_view = view.mean_scalar(prepared.timesteps, x0_by_stream)
             emit_stream_view_means(
                 metrics,
-                group,
+                stream_views,
                 view,
                 {
                     "nft_loss": view_loss_sum * num_timesteps,

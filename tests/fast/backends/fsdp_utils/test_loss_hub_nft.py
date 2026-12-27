@@ -29,7 +29,7 @@ from miles.backends.fsdp_utils.loss_hub.nft import corrupt, nft_batch, nft_loss_
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
-from miles.streams.group import build_stream_group
+from miles.streams.group import build_stream_views
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import function_registry
 from miles.utils.types import Sample
@@ -44,7 +44,7 @@ def _args(**overrides):
         reward_key=None,
         primary_stream="visual",
         forward_extra_streams=[],
-        stream_group=build_stream_group(("visual",)),
+        stream_views=build_stream_views(("visual",)),
         diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_final_steps",
         diffusion_nft_num_dropped_timesteps=0,
         seed=42,
@@ -79,7 +79,7 @@ class TestNftMath:
         batch = [{"nft_num_timesteps": 1}, {"nft_num_timesteps": 1}]
 
         def loss(kl_beta):
-            stream_group = build_stream_group(("visual",))
+            stream_views = build_stream_views(("visual",))
             args = Namespace(
                 diffusion_nft_beta=1.0,
                 diffusion_adv_clip_max=5.0,
@@ -87,14 +87,14 @@ class TestNftMath:
                 diffusion_kl_beta={"visual": kl_beta},
                 primary_stream="visual",
                 forward_extra_streams=[],
-                stream_group=stream_group,
+                stream_views=stream_views,
             )
             metrics = new_metric_buffer(
                 None,
                 torch.device("cpu"),
                 ["transformer"],
                 streams=("visual",),
-                stream_group=stream_group,
+                stream_views=stream_views,
                 stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
             )
             ctx = SimpleNamespace(args=args, device=torch.device("cpu"))

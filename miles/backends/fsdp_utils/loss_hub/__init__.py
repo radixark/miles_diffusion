@@ -80,7 +80,7 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
 
 
 def loss_supports_stream_views(args: Namespace) -> bool:
-    """Return True when the active loss formula supports `StreamGroup` / `StreamView` projections."""
+    """Return True when the active loss formula supports `StreamView` projections."""
     if args.loss_type == "custom_loss":
         return args.custom_loss_function_path is not None
     hooks = LOSS_HOOKS.get((args.loss_type, "actor"))

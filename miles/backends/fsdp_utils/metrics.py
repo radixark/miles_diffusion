@@ -10,7 +10,6 @@ import torch
 from miles.utils.metric_buffer import MetricBuffer, MetricReduce
 
 if TYPE_CHECKING:
-    from miles.streams.group import StreamGroup
     from miles.streams.view import StreamView
 
 # Declaring metrics here also fixes the cross-rank layout the reduction packs into.
@@ -130,7 +129,7 @@ def new_metric_buffer(
     sigma_buckets: int = 0,
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
-    stream_group: StreamGroup | None = None,
+    stream_views: Collection[StreamView] = (),
     stream_view_metric_keys: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
     num_frames: Collection[int] = (),
@@ -138,7 +137,7 @@ def new_metric_buffer(
     """Buffer for one optimizer step, reducing over the DP group.
 
     A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
-    rollout ``streams`` logs each stream's STREAM_SCHEMA keys, and a multi-view ``stream_group`` logs each view's
+    rollout ``streams`` logs each stream's STREAM_SCHEMA keys, and multiple ``stream_views`` log each view's
     ``stream_view_metric_keys`` under ``<key>_<view>``.
     """
     schema = dict(SCHEMA)
@@ -158,8 +157,8 @@ def new_metric_buffer(
         for stream_name in streams:
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
-    if stream_group is not None and len(stream_group.views) > 1:
-        for view in stream_group.views:
+    if len(stream_views) > 1:
+        for view in stream_views:
             schema[f"loss_{view.name}"] = MetricReduce.MEAN
             for key in stream_view_metric_keys:
                 schema[f"{key}_{view.name}"] = MetricReduce.MEAN
@@ -192,7 +191,7 @@ def record_prev_mean_diff_over_noise_std(
 
 def emit_stream_view_means(
     metrics: MetricBuffer,
-    group: StreamGroup,
+    stream_views: Collection[StreamView],
     view: StreamView,
     totals_by_key: Mapping[str, torch.Tensor],
     *,
@@ -200,7 +199,7 @@ def emit_stream_view_means(
     view_loss_total: torch.Tensor,
 ) -> None:
     """Emit unsuffixed metrics when one `StreamView` is active, or `_{view.name}` metrics under `separate`."""
-    suffix = f"_{view.name}" if len(group.views) > 1 else ""
+    suffix = f"_{view.name}" if len(stream_views) > 1 else ""
     if suffix:
         metrics.emit_mean(f"loss{suffix}", total=view_loss_total, count=count)
     for key, total in totals_by_key.items():

@@ -1,9 +1,9 @@
-"""StreamGroup / StreamView projections and multi-stream DiffusionNFT on LTX-AV and MiniMax H3.
+"""`StreamView` projections and multi-stream DiffusionNFT on LTX-AV and MiniMax H3.
 
     supervised streams + --stream-mode / --stream-loss-weight
         │
         ▼
-    build_stream_group ──► StreamGroup(streams, views: tuple[StreamView, ...])
+    build_stream_views ──► tuple[StreamView, ...]
         ├── separate / flatten / invalid flags ────► [1] test_stream_group_and_view_projections
         └── dynamic zero-std filter policies ──────► [2] test_dynamic_filter_policies_across_views
         │
@@ -42,7 +42,7 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
 from miles.rollout.filter_hub.dynamic_sampling_filters import check_reward_nonzero_std
-from miles.streams import build_stream_group
+from miles.streams import build_stream_views
 from miles.utils.hash_utils import stable_hash
 from miles.utils.types import CondKwargs, DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
 
@@ -61,7 +61,7 @@ class _StubConfig:
 
 
 def _nft_args(*, streams=("visual", "audio"), mode="separate", raw_loss_weight=None, kl_beta=None) -> Namespace:
-    stream_group = build_stream_group(
+    stream_views = build_stream_views(
         streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight
     )
     return Namespace(
@@ -69,7 +69,7 @@ def _nft_args(*, streams=("visual", "audio"), mode="separate", raw_loss_weight=N
         primary_stream="visual",
         forward_extra_streams=[s for s in streams if s != "visual"] or (["audio"] if "audio" in streams else []),
         fsdp_supervised_streams=list(streams),
-        stream_group=stream_group,
+        stream_views=stream_views,
         diffusion_nft_timestep_strategy_path="miles.ray.data_conversion_hub.nft.drop_final_steps",
         diffusion_nft_num_dropped_timesteps=0,
         diffusion_nft_beta=0.5,
@@ -110,29 +110,29 @@ def _av_samples() -> list[Sample]:
 def test_stream_group_and_view_projections():
     """Catches silent fallback when --stream-mode is omitted or wrong tensor rank/reduction in StreamView."""
     with pytest.raises(ValueError, match="require explicit --stream-mode"):
-        build_stream_group(("visual", "audio"), mode=None)
+        build_stream_views(("visual", "audio"), mode=None)
     with pytest.raises(ValueError, match="only valid with --stream-mode separate"):
-        build_stream_group(("visual", "audio"), mode="flatten", raw_loss_weight="visual=1.0,audio=0.5")
+        build_stream_views(("visual", "audio"), mode="flatten", raw_loss_weight="visual=1.0,audio=0.5")
     with pytest.raises(ValueError, match="unknown supervised stream"):
-        build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="other=0.5")
+        build_stream_views(("visual", "audio"), mode="separate", raw_loss_weight="other=0.5")
     with pytest.raises(ValueError, match="require multiple supervised streams"):
-        build_stream_group(("visual",), mode="flatten")
+        build_stream_views(("visual",), mode="flatten")
     with pytest.raises(ValueError, match="expected stream=weight"):
-        build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="0.5")
+        build_stream_views(("visual", "audio"), mode="separate", raw_loss_weight="0.5")
     with pytest.raises(ValueError, match="Empty entry in --stream-loss-weight"):
-        build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,")
+        build_stream_views(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,")
 
-    sep = build_stream_group(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,audio=0.25")
-    assert sep.view_names == ("visual", "audio")
-    assert [v.loss_weight for v in sep.views] == [1.0, 0.25]
+    sep = build_stream_views(("visual", "audio"), mode="separate", raw_loss_weight="visual=1.0,audio=0.25")
+    assert tuple(v.name for v in sep) == ("visual", "audio")
+    assert [v.loss_weight for v in sep] == [1.0, 0.25]
 
     v_tensor = torch.ones(2, 2, 3)
     a_tensor = torch.full((2, 4), 4.0)
-    assert sep.views[0].cat_tensor({"visual": v_tensor, "audio": a_tensor}) is v_tensor
+    assert sep[0].cat_tensor({"visual": v_tensor, "audio": a_tensor}) is v_tensor
 
-    flat = build_stream_group(("visual", "audio"), mode="flatten")
-    assert flat.view_names == ("joint",)
-    joint = flat.views[0]
+    flat = build_stream_views(("visual", "audio"), mode="flatten")
+    assert tuple(v.name for v in flat) == ("joint",)
+    joint = flat[0]
     cat = joint.cat_tensor({"visual": v_tensor, "audio": a_tensor})
     assert cat.shape == (2, 6 + 4)
     # Element-count weighted mean: (6 * 1.0 + 4 * 4.0) / 10 = 2.2
@@ -213,7 +213,7 @@ def test_single_stream_nft_bitwise_parity():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual",),
-        stream_group=args.stream_group,
+        stream_views=args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     loss = nft_loss_formula(
@@ -287,7 +287,7 @@ def test_single_stream_nft_bitwise_parity():
             torch.device("cpu"),
             ["transformer"],
             streams=("visual",),
-            stream_group=kl_args.stream_group,
+            stream_views=kl_args.stream_views,
             stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
         ),
         optim_step_idx=0,
@@ -332,7 +332,7 @@ def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=sep_args.stream_group,
+        stream_views=sep_args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     sep_loss = nft_loss_formula(
@@ -377,7 +377,7 @@ def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=flat_args.stream_group,
+        stream_views=flat_args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     flat_loss = nft_loss_formula(
@@ -417,7 +417,7 @@ def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=vis_only_args.stream_group,
+        stream_views=vis_only_args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     ref_pred = {"visual": new_pred["visual"], "audio": new_pred["audio"] - 1.0}
@@ -454,7 +454,7 @@ def test_multistream_nft_separate_vs_flatten_and_stream_view_metrics():
             torch.device("cpu"),
             ["transformer"],
             streams=("visual", "audio"),
-            stream_group=no_kl_args.stream_group,
+            stream_views=no_kl_args.stream_views,
             stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
         ),
         optim_step_idx=0,
@@ -575,7 +575,7 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=h3_args.stream_group,
+        stream_views=h3_args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     h3_loss = nft_loss_formula(
@@ -694,7 +694,7 @@ def test_tiny_h3_and_ltx_av_joint_nft_forward_backward(monkeypatch):
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=ltx_args.stream_group,
+        stream_views=ltx_args.stream_views,
         stream_view_metric_keys=NFT_STREAM_VIEW_METRIC_KEYS,
     )
     ltx_loss = nft_loss_formula(

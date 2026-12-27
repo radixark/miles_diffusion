@@ -454,7 +454,7 @@ class TestValidateArgs:
             f"--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --stream-mode separate "
             f"--rm-type visual=pickscore,audio=clap {nft}",
         )
-        assert parsed_nft.stream_group.view_names == ("visual", "audio")
+        assert tuple(view.name for view in parsed_nft.stream_views) == ("visual", "audio")
         dmd2 = (
             "--loss-type dmd2 --teacher-load teacher --dmd2-teacher-guidance-scale 1.0 "
             "--dmd2-critic-steps-per-rollout 2 --fsdp-flow-shift visual=3.0,audio=1.5 --diffusion-sde-type ode "

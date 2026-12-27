@@ -548,7 +548,7 @@ def test_h3_t2va_accepts_multistream_nft_and_ref2va_rejects_it(monkeypatch):
         + " --diffusion-task t2va --hf-checkpoint-component transformer=transformer"
         + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
     )
-    assert args.stream_group.view_names == ("visual", "audio")
+    assert tuple(view.name for view in args.stream_views) == ("visual", "audio")
 
     with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
         run_real(
