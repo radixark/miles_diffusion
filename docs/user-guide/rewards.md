@@ -499,6 +499,5 @@ metadata.get("rm_type") or args.rm_type
 ```
 
 Samples within a microgroup are grouped by resolved `rm_type` so each unique
-scorer runs batched once. Combining `metadata.rm_type` with a linear-combination
-or per-view `--rm-type` expression raises `ValueError` instead of silently
-ignoring either side.
+scorer runs batched once. The override is parsed like `--rm-type` against the run's
+stream views and replaces it whole, so with several views it must name every view.
