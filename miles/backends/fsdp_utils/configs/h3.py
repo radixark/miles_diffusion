@@ -166,10 +166,11 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
                 f"the rollout renders {target[0]} at short edge {target[1]}"
             )
         cls.check_rollout_num_frames(args.diffusion_output_num_frames, source="--diffusion-output-num-frames")
-        # A Ref2VA pair's reference audio rows take the audio time, which only Flow-GRPO and DMD2 feed.
-        if ref2va and args.loss_type not in ("policy_loss", "dmd2") and not args.debug_rollout_only:
+        # A Ref2VA pair's reference rows ride in the rollout cond, which Flow-GRPO's prepare (policy_loss, art) and
+        # DMD2's feed to the forward; NFT's and SFT's rebuild the inputs without them.
+        if ref2va and args.loss_type not in ("policy_loss", "art", "dmd2") and not args.debug_rollout_only:
             raise ValueError(
-                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO) or dmd2, or render with "
+                "H3 Ref2VA rollouts train under --loss-type policy_loss (Flow-GRPO), art or dmd2, or render with "
                 "--debug-rollout-only"
             )
         if ref2va and args.custom_generate_function_path is not None:
