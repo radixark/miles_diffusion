@@ -31,7 +31,7 @@ from miles.backends.fsdp_utils.loss_hub.flow_grpo import prepare_flow_grpo_batch
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
-from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+from miles.ray.data_conversion_hub.art import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
 from miles.streams import build_stream_views
 from miles.utils.types import CondKwargs, DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample

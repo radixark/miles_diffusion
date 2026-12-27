@@ -57,6 +57,12 @@ def _args(**overrides):
     [
         {},
         {"diffusion_sde_type": {"visual": "ode", "audio": "ode"}},
+        # ART-Flash: random subset of high-noise steps.
+        {
+            "diffusion_step_strategy_path": "miles.rollout.step_strategy_hub.random_step_subset",
+            "diffusion_sde_window_range": "0,3",
+            "diffusion_num_sde_steps": 2,
+        },
         # What neither runs the art loss nor trains is not held to its layout.
         {"loss_type": "policy_loss", "diffusion_sde_type": {"visual": "sde"}},
         {"debug_rollout_only": True, "diffusion_sde_type": {"visual": "sde"}},
@@ -74,13 +80,28 @@ def test_valid_art_args_pass_unchanged(overrides):
     [
         ({"diffusion_sde_type": {"visual": "sde"}}, "set --diffusion-sde-type ode, got \\{'visual': 'sde'\\}"),
         ({"diffusion_sde_type": {"visual": "ode", "audio": "cps"}}, "set --diffusion-sde-type ode"),
-        ({"diffusion_step_strategy_path": None}, "trains every rollout step"),
+        ({"diffusion_step_strategy_path": None}, "sde_window.*random_step_subset"),
         ({"diffusion_num_sde_steps": 3}, "sde_window --diffusion-num-sde-steps 4"),
         ({"diffusion_sde_window_range": "1,4"}, "without --diffusion-sde-window-range"),
+        (
+            {
+                "diffusion_step_strategy_path": "miles.rollout.step_strategy_hub.random_step_subset",
+                "diffusion_sde_window_range": "0,2",
+                "diffusion_num_sde_steps": 3,
+            },
+            "1 <= --diffusion-num-sde-steps <= 2, got 3",
+        ),
+        (
+            {
+                "diffusion_step_strategy_path": "miles.rollout.step_strategy_hub.random_step_subset",
+                "diffusion_num_sde_steps": 0,
+            },
+            "1 <= --diffusion-num-sde-steps <= 4, got 0",
+        ),
         # DMD2's strategy returns no pair of the final step.
         (
             {"diffusion_step_strategy_path": "miles.rollout.step_strategy_hub.stop_at_random_step"},
-            "trains every rollout step",
+            "sde_window.*random_step_subset",
         ),
         ({"rollout_weights": "ema"}, "drop --use-ema and --rollout-weights ema"),
         ({"ref_mode": "lora_base"}, "uses no reference model"),

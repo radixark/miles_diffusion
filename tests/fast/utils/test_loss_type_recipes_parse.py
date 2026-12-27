@@ -626,7 +626,9 @@ def test_a_custom_step_backend_is_given_to_the_scored_streams_only(parse):
             id="the flow-shift rules",
         ),
         pytest.param(
-            "--loss-type art --diffusion-sde-type ode", "--loss-type art trains every rollout step", id="the art rules"
+            "--loss-type art --diffusion-sde-type ode",
+            "sde_window.*random_step_subset",
+            id="the art rules",
         ),
         pytest.param(
             "--diffusion-sde-type sde --teacher-from-lora-base",

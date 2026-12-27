@@ -16,6 +16,7 @@ class Conversion(NamedTuple):
 
 def resolve_conversion(args: Any) -> Conversion:
     """Resolve the active train-pair converter; a full override takes precedence over the expand hook."""
+    from miles.ray.data_conversion_hub.art import expand_samples_to_train_pairs as expand_art_pairs
     from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
     from miles.utils.misc import load_function
 
@@ -25,6 +26,8 @@ def resolve_conversion(args: Any) -> Conversion:
     if args.custom_expand_samples_to_train_pairs_path:
         path = args.custom_expand_samples_to_train_pairs_path
         return Conversion("pairs", path, load_function(path))
+    if args.loss_type == "art":
+        return Conversion("pairs", "the DiffusionART conversion", expand_art_pairs)
     return Conversion("pairs", "the Flow-GRPO conversion", expand_samples_to_train_pairs)
 
 
