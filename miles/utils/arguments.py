@@ -557,7 +557,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=0,
                 help="Number of SDE steps to train on; 0 disables. The step strategy "
                 "interprets it (contiguous window for sde_window, random subset for "
-                "epoch_global_random_choice subset); other steps run ODE and are not returned.",
+                "random_step_subset_and_return_last or epoch_global_random_choice); other steps run ODE and are not returned.",
             )
             parser.add_argument(
                 "--diffusion-sde-window-range",
@@ -2587,7 +2587,7 @@ def validate_art_args(args) -> None:
     """DiffusionART's v_old and per-prompt aggregation hold only for the rollout and train layout checked here."""
     if args.loss_type != "art" or args.debug_rollout_only:
         return
-    from miles.rollout.step_strategy_hub import sde_window
+    from miles.rollout.step_strategy_hub import random_step_subset_and_return_last, sde_window
     from miles.utils.misc import load_function
 
     if set(args.diffusion_sde_type.values()) != {"ode"}:
@@ -2595,15 +2595,28 @@ def validate_art_args(args) -> None:
             f"--loss-type art trains on a deterministic rollout: set --diffusion-sde-type ode, got "
             f"{args.diffusion_sde_type}"
         )
-    if (
-        load_function(args.diffusion_step_strategy_path) is not sde_window
-        or args.diffusion_num_sde_steps != args.diffusion_num_steps
-        or args.diffusion_sde_window_range is not None
-    ):
+    step_strategy = load_function(args.diffusion_step_strategy_path)
+    if step_strategy is sde_window:
+        if args.diffusion_num_sde_steps != args.diffusion_num_steps or args.diffusion_sde_window_range is not None:
+            raise ValueError(
+                "--loss-type art with sde_window trains every rollout step: pass --diffusion-step-strategy-path "
+                f"miles.rollout.step_strategy_hub.sde_window --diffusion-num-sde-steps {args.diffusion_num_steps}, "
+                "without --diffusion-sde-window-range (or use random_step_subset_and_return_last for ART-Flash)"
+            )
+    elif step_strategy is random_step_subset_and_return_last:
+        from miles.rollout.step_strategy_hub import parse_step_window_range
+
+        lo, hi = parse_step_window_range(args, args.diffusion_num_steps)
+        if not 1 <= args.diffusion_num_sde_steps <= hi - lo:
+            raise ValueError(
+                f"--loss-type art with random_step_subset_and_return_last requires 1 <= --diffusion-num-sde-steps <= {hi - lo}, "
+                f"got {args.diffusion_num_sde_steps}"
+            )
+    else:
         raise ValueError(
-            "--loss-type art trains every rollout step: pass --diffusion-step-strategy-path "
-            f"miles.rollout.step_strategy_hub.sde_window --diffusion-num-sde-steps {args.diffusion_num_steps}, "
-            "without --diffusion-sde-window-range"
+            "--loss-type art trains with --diffusion-step-strategy-path "
+            "miles.rollout.step_strategy_hub.sde_window (full trajectory) or "
+            "miles.rollout.step_strategy_hub.random_step_subset_and_return_last (ART-Flash)"
         )
     if args.rollout_weights != "actor":
         raise ValueError(
