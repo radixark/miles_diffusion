@@ -4,7 +4,7 @@
         │
         ▼
     build_stream_views ──► tuple[StreamView, ...]
-        ├── separate / flatten / invalid flags ────► [1] test_stream_group_and_view_projections
+        ├── separate / flatten / invalid flags ────► [1] test_stream_view_projections
         └── dynamic zero-std filter policies ──────► [2] test_dynamic_filter_policies_across_views
         │
         ▼
@@ -107,7 +107,7 @@ def _av_samples() -> list[Sample]:
     return samples
 
 
-def test_stream_group_and_view_projections():
+def test_stream_view_projections():
     """Catches silent fallback when --stream-mode is omitted or wrong tensor rank/reduction in StreamView."""
     with pytest.raises(ValueError, match="require explicit --stream-mode"):
         build_stream_views(("visual", "audio"), mode=None)
