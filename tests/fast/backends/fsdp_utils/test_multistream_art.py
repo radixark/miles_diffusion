@@ -33,7 +33,7 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.models.native.h3.modeling import H3Transformer
 from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
-from miles.streams import build_stream_group
+from miles.streams import build_stream_views
 from miles.utils.types import CondKwargs, DenoisingEnv, DiTTrajectory, RolloutStreamData, Sample
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
@@ -57,14 +57,14 @@ def _art_args(
     raw_loss_weight=None,
     mask_threshold=1e-5,
 ) -> Namespace:
-    stream_group = build_stream_group(
+    stream_views = build_stream_views(
         streams, mode=mode if len(streams) > 1 else None, raw_loss_weight=raw_loss_weight
     )
     return Namespace(
         primary_stream="visual",
         forward_extra_streams=[s for s in streams if s != "visual"] or (["audio"] if "audio" in streams else []),
         fsdp_supervised_streams=list(streams),
-        stream_group=stream_group,
+        stream_views=stream_views,
         n_samples_per_prompt=2,
         num_steps_per_rollout=2,
         diffusion_art_mask_threshold=mask_threshold,
@@ -150,7 +150,7 @@ def test_single_stream_art_bitwise_parity_and_metrics():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual",),
-        stream_group=args.stream_group,
+        stream_views=args.stream_views,
         stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     loss = art_loss_formula(
@@ -198,7 +198,7 @@ def test_multistream_art_separate_guidance_and_stream_view_metrics():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=args.stream_group,
+        stream_views=args.stream_views,
         stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     assert (
@@ -279,7 +279,7 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
             torch.device("cpu"),
             ["transformer"],
             streams=("visual", "audio"),
-            stream_group=args.stream_group,
+            stream_views=args.stream_views,
             stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
         ),
         optim_step_idx=0,
@@ -296,7 +296,7 @@ def test_multistream_art_flatten_joint_guidance_and_mask():
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=args.stream_group,
+        stream_views=args.stream_views,
         stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     art_loss_formula(
@@ -439,7 +439,7 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=h3_args.stream_group,
+        stream_views=h3_args.stream_views,
         stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     h3_loss = art_loss_formula(
@@ -561,7 +561,7 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
         torch.device("cpu"),
         ["transformer"],
         streams=("visual", "audio"),
-        stream_group=ltx_args.stream_group,
+        stream_views=ltx_args.stream_views,
         stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     )
     ltx_loss = art_loss_formula(

@@ -10,7 +10,7 @@ import torch
 
 @dataclass(frozen=True)
 class StreamView:
-    """One optimization view produced by a `StreamGroup` (`separate` singleton or `flatten` joint).
+    """One optimization view (`separate` singleton or `flatten` joint).
 
     `cat_tensor` returns the stream's native `[B, ...]` tensor without copying for a singleton
     view and a flattened `[B, D]` concatenation across `streams` for a multi-stream view. Loss

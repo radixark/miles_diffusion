@@ -78,7 +78,7 @@ def _actor(train_input, train_output, forwarded, recompute_old=False, **args):
                 "diffusion_recompute_old_log_prob": False,
                 "primary_stream": "visual",
                 "forward_extra_streams": [],
-                "stream_group": None,
+                "stream_views": (),
                 **args,
             },
         ),

@@ -1,12 +1,9 @@
-"""StreamGroup: resolves supervised streams into one or more `StreamView` optimization views."""
+"""Resolves supervised streams and `--stream-mode` / `--stream-loss-weight` into `StreamView`s."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
-
-import torch
+from collections.abc import Sequence
 
 from miles.streams.view import StreamView
 
@@ -50,36 +47,16 @@ def parse_stream_loss_weights(raw: str | None, streams: Sequence[str]) -> dict[s
     return {stream: weights.get(stream, 1.0) for stream in stream_tuple}
 
 
-@dataclass(frozen=True)
-class StreamGroup:
-    """A run's supervised latent streams and the `StreamView`(s) they project into."""
-
-    streams: tuple[str, ...]
-    views: tuple[StreamView, ...]
-
-    @property
-    def view_names(self) -> tuple[str, ...]:
-        return tuple(view.name for view in self.views)
-
-    def iter_views(
-        self,
-        values_by_view: Mapping[str, torch.Tensor],
-    ) -> Iterator[tuple[StreamView, torch.Tensor]]:
-        """Yield `(view, values_by_view[view.name])` for every optimization view."""
-        for view in self.views:
-            yield view, values_by_view[view.name]
-
-
-def build_stream_group(
+def build_stream_views(
     streams: Sequence[str],
     *,
     mode: str | None = None,
     raw_loss_weight: str | None = None,
-) -> StreamGroup:
-    """Resolve `streams` and `--stream-mode` / `--stream-loss-weight` into a `StreamGroup`."""
+) -> tuple[StreamView, ...]:
+    """Resolve `streams` and `--stream-mode` / `--stream-loss-weight` into `StreamView`s."""
     stream_tuple = tuple(streams)
     if not stream_tuple:
-        raise ValueError("StreamGroup requires at least one supervised stream")
+        raise ValueError("build_stream_views requires at least one supervised stream")
     if mode is not None and mode not in STREAM_MODES:
         raise ValueError(f"Unknown --stream-mode {mode!r}; expected one of {STREAM_MODES}")
     if len(stream_tuple) == 1 and (mode is not None or raw_loss_weight is not None):
@@ -98,7 +75,6 @@ def build_stream_group(
                 "--stream-loss-weight is only valid with --stream-mode separate; "
                 "--stream-mode flatten concatenates streams into one joint view weighted by element count"
             )
-        return StreamGroup(streams=stream_tuple, views=(StreamView(name="joint", streams=stream_tuple),))
+        return (StreamView(name="joint", streams=stream_tuple),)
     weights = parse_stream_loss_weights(raw_loss_weight, stream_tuple)
-    views = tuple(StreamView(name=stream, streams=(stream,), loss_weight=weights[stream]) for stream in stream_tuple)
-    return StreamGroup(streams=stream_tuple, views=views)
+    return tuple(StreamView(name=stream, streams=(stream,), loss_weight=weights[stream]) for stream in stream_tuple)

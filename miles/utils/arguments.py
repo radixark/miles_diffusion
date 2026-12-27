@@ -25,7 +25,7 @@ from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
 from miles.rollout.rm_hub import COLOCATED_RM_NAMES, resolve_reward_weights_by_stream_view
-from miles.streams.group import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_group
+from miles.streams.group import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_views
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -3458,11 +3458,12 @@ def miles_validate_args(args):
     stream_mode = (
         args.stream_mode if supports_stream_views else ("flatten" if len(args.fsdp_supervised_streams) > 1 else None)
     )
-    args.stream_group = build_stream_group(
+    args.stream_views = build_stream_views(
         args.fsdp_supervised_streams,
         mode=stream_mode,
         raw_loss_weight=args.stream_loss_weight,
     )
+    stream_view_names = tuple(view.name for view in args.stream_views)
     if args.stream_filter_policy is not None:
         if args.stream_filter_policy not in STREAM_FILTER_POLICIES:
             raise ValueError(
@@ -3470,16 +3471,16 @@ def miles_validate_args(args):
             )
         if args.dynamic_sampling_filter_path is None:
             raise ValueError("--stream-filter-policy requires --dynamic-sampling-filter-path")
-        if len(args.stream_group.views) == 1:
+        if len(stream_view_names) == 1:
             raise ValueError(
                 f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
-                f"(--stream-mode separate); active views: {list(args.stream_group.view_names)}"
+                f"(--stream-mode separate); active views: {list(stream_view_names)}"
             )
-        if args.stream_filter_policy == "primary" and args.primary_stream not in args.stream_group.view_names:
+        if args.stream_filter_policy == "primary" and args.primary_stream not in stream_view_names:
             raise ValueError(
                 f"--stream-filter-policy 'primary' requires primary stream {args.primary_stream!r} among active "
-                f"stream views {list(args.stream_group.view_names)}"
+                f"stream views {list(stream_view_names)}"
             )
     else:
         args.stream_filter_policy = "any"
-    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, args.stream_group.view_names)
+    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, stream_view_names)

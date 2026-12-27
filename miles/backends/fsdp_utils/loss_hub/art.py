@@ -68,7 +68,8 @@ def reward_guidance(x0: torch.Tensor, rewards: torch.Tensor, samples_per_prompt:
 def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -> list[dict]:
     """Give every pair its prompt's per-view ``reward_guidance`` and deal the rank's samples to optimizer steps."""
     args = ctx.args
-    group = args.stream_group
+    supervised_streams = args.fsdp_supervised_streams
+    stream_views = args.stream_views
     samples = list(group_by(train_pairs, key=lambda pair: pair["sample_index"]).values())
     prompts = list(itertools.batched(samples, args.n_samples_per_prompt))
     # A sample's final x0 is its last step's next latent, so the rollout's last step has to be a pair.
@@ -76,7 +77,9 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         len(prompt_samples) != args.n_samples_per_prompt
         or len({sample[0]["prompt"] for sample in prompt_samples}) != 1
         or any(
-            sample[-1]["next_sigma"][stream_name] != 0 for sample in prompt_samples for stream_name in group.streams
+            sample[-1]["next_sigma"][stream_name] != 0
+            for sample in prompt_samples
+            for stream_name in supervised_streams
         )
         for prompt_samples in prompts
     ):
@@ -87,7 +90,7 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
         )
     final_x0_by_stream = {
         stream_name: torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples])
-        for stream_name in group.streams
+        for stream_name in supervised_streams
     }
     guidance_by_stream_view = {
         view.name: reward_guidance(
@@ -95,11 +98,11 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
             torch.tensor([float(sample[0]["raw_reward"][view.name]) for sample in samples]),
             args.n_samples_per_prompt,
         )
-        for view in group.views
+        for view in stream_views
     }
     for prompt_idx, prompt_samples in enumerate(prompts):
         prompt_guidance_by_stream_view = {
-            view.name: guidance_by_stream_view[view.name][prompt_idx] for view in group.views
+            view.name: guidance_by_stream_view[view.name][prompt_idx] for view in stream_views
         }
         for pair in itertools.chain.from_iterable(prompt_samples):
             pair["reward_guidance"] = prompt_guidance_by_stream_view
@@ -152,15 +155,16 @@ def art_loss_formula(
 ) -> torch.Tensor | None:
     """``sigma * mean((v_old - G(c) - v_new)^2)`` per pair and `StreamView`, zero when trust-region masked."""
     args = ctx.args
-    group = args.stream_group
+    supervised_streams = args.fsdp_supervised_streams
+    stream_views = args.stream_views
     if write_old_log_prob:
         for idx, pair in enumerate(batch):
             pair["velocity_old"] = {
-                stream_name: new_pred[stream_name][idx].float().cpu() for stream_name in group.streams
+                stream_name: new_pred[stream_name][idx].float().cpu() for stream_name in supervised_streams
             }
         return None
 
-    velocity_by_stream = {stream_name: new_pred[stream_name].float() for stream_name in group.streams}
+    velocity_by_stream = {stream_name: new_pred[stream_name].float() for stream_name in supervised_streams}
     velocity_old_by_stream = (
         {stream_name: vel.detach() for stream_name, vel in velocity_by_stream.items()}
         if old_log_prob_from_new
@@ -173,7 +177,8 @@ def art_loss_formula(
     forward_streams = (args.primary_stream, *args.forward_extra_streams)
 
     total_loss_sum: torch.Tensor | None = None
-    for view, guidance in group.iter_views(guidance_by_stream_view):
+    for view in stream_views:
+        guidance = guidance_by_stream_view[view.name]
         velocity = view.cat_tensor(velocity_by_stream)
         velocity_old = view.cat_tensor(velocity_old_by_stream)
         per_pair = (-1,) + (1,) * (velocity.ndim - 1)
@@ -207,7 +212,7 @@ def art_loss_formula(
         with torch.no_grad():
             emit_stream_view_means(
                 metrics,
-                group,
+                stream_views,
                 view,
                 {
                     "art_guided_frac": has_guidance.sum(),
@@ -222,7 +227,7 @@ def art_loss_formula(
     with torch.no_grad():
         metrics.emit_mean("loss", total=total_loss_sum, count=bsz)
         # With --diffusion-debug-mode: how far the trainer's v_old is from the velocity the engine stepped with.
-        for stream_name in group.streams:
+        for stream_name in supervised_streams:
             rollout_model_output = stack_train_pair_rollout_debug(batch, "rollout_step_model_output", stream_name)
             if rollout_model_output is not None:
                 record_rollout_train_abs_diff(
