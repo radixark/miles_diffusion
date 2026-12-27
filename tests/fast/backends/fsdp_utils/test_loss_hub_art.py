@@ -33,7 +33,7 @@ from miles.backends.fsdp_utils.loss_hub.art import (
 )
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.sde_step_backend import FlowSdeStepBackend
-from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+from miles.ray.data_conversion_hub.art import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
 from miles.streams.view import build_stream_views
 from miles.utils.types import DenoisingEnv, DiTTrajectory, Sample
@@ -328,6 +328,8 @@ def _rank_pairs():
     pairs = []
     for position in range(8):
         reward = torch.rand((), generator=generator).item()
+        step_next_latents = [torch.randn(*LATENT, generator=generator) for _ in range(3)]
+        final_x0 = step_next_latents[-1]
         pairs += [
             {
                 "sample_index": 10 + position,
@@ -335,7 +337,8 @@ def _rank_pairs():
                 "raw_reward": {STREAM: reward},
                 # The opposite sign: a direction taken from the advantages would point down the reward.
                 "advantage": {STREAM: -reward},
-                "next_latent": {STREAM: torch.randn(*LATENT, generator=generator), OTHER: torch.tensor(math.nan)},
+                "final_x0": {STREAM: final_x0},
+                "next_latent": {STREAM: step_next_latents[step_index], OTHER: torch.tensor(math.nan)},
                 "next_sigma": {STREAM: torch.tensor(next_sigma), OTHER: torch.tensor(math.nan)},
                 "step": step_index,
             }
@@ -378,13 +381,20 @@ def test_each_optimizer_step_gets_samples_of_every_prompt():
         pytest.param(lambda pair: pair["sample_index"] < 17, id="part of a prompt's samples"),
         # a0 a2 b0 b2: four samples, as many as a prompt has, of two prompts.
         pytest.param(lambda pair: pair["sample_index"] % 2 == 0, id="a stride shard"),
-        # The last pair's next latent, at sigma 1 / 3, would be aggregated as the final x0.
-        pytest.param(lambda pair: pair["step"] < 2, id="no pair of the final step"),
     ],
 )
 def test_a_rank_without_all_final_x0s_of_each_prompt_is_rejected(held):
+    pairs = [pair for pair in _rank_pairs() if held(pair)]
     with pytest.raises(ValueError, match="aggregates the final x0s of all of a prompt's samples on one DP rank"):
-        attach_reward_guidance(_hook_ctx(), [pair for pair in _rank_pairs() if held(pair)])
+        attach_reward_guidance(_hook_ctx(), pairs)
+
+
+def test_pairs_without_final_x0_are_rejected():
+    pairs = _rank_pairs()
+    for pair in pairs:
+        pair.pop("final_x0")
+    with pytest.raises(ValueError, match="aggregates the final x0s of all of a prompt's samples on one DP rank"):
+        attach_reward_guidance(_hook_ctx(), pairs)
 
 
 NUM_ROLLOUT_STEPS = 4

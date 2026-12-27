@@ -1,6 +1,7 @@
 """DiffusionART (arXiv:2610.12572, reference code vanzll/DiffusionART) train-input hook and loss formula.
 
-An ODE rollout's steps are Flow-GRPO's train pairs, so Flow-GRPO's conversion and prepare hook serve unchanged.
+An ODE rollout's steps are Flow-GRPO's train pairs, converted with ``miles.ray.data_conversion_hub.art`` to attach
+each sample's terminal ``final_x0``; Flow-GRPO's prepare hook serves unchanged.
 Per prompt c and optimization `StreamView`, the raw rewards and final x0s of its samples are aggregated into one
 direction, the reward guidance G(c) (unrelated to CFG's guidance scale). Every pair then regresses the velocity
 toward the frozen target ``v_old - G(c)``, where ``v_old`` is the trainer's own prediction before the rollout's
@@ -72,26 +73,24 @@ def attach_reward_guidance(ctx: DiffusionLossContext, train_pairs: list[dict]) -
     stream_views = args.stream_views
     samples = list(group_by(train_pairs, key=lambda pair: pair["sample_index"]).values())
     prompts = list(itertools.batched(samples, args.n_samples_per_prompt))
-    # A sample's final x0 is its last step's next latent, so the rollout's last step has to be a pair.
+    # Each sample's pairs carry its prompt-level final_x0 from data_conversion_hub/art.py.
     if any(
         len(prompt_samples) != args.n_samples_per_prompt
         or len({sample[0]["prompt"] for sample in prompt_samples}) != 1
-        or any(
-            sample[-1]["next_sigma"][stream_name] != 0
-            for sample in prompt_samples
-            for stream_name in supervised_streams
-        )
+        or any("final_x0" not in sample[0] for sample in prompt_samples)
         for prompt_samples in prompts
     ):
         raise ValueError(
-            "DiffusionART aggregates the final x0s of all of a prompt's samples on one DP rank: train every "
-            "step (--diffusion-num-sde-steps = --diffusion-num-steps), keep --train-dp-split-mode contiguous "
-            "and make --rollout-batch-size divisible by the DP size"
+            "DiffusionART aggregates the final x0s of all of a prompt's samples on one DP rank: keep "
+            "--train-dp-split-mode contiguous, make --rollout-batch-size divisible by the DP size, "
+            "and convert samples with miles.ray.data_conversion_hub.art.expand_samples_to_train_pairs"
         )
     final_x0_by_stream = {
-        stream_name: torch.stack([sample[-1]["next_latent"][stream_name] for sample in samples])
+        stream_name: torch.stack([sample[0]["final_x0"][stream_name] for sample in samples])
         for stream_name in supervised_streams
     }
+    for pair in train_pairs:
+        pair.pop("final_x0", None)
     guidance_by_stream_view = {
         view.name: reward_guidance(
             view.cat_tensor(final_x0_by_stream),
