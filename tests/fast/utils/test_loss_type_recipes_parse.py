@@ -97,7 +97,6 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         model_backend_path = "external.Backend"
         primary_stream = "main"
         forward_extra_streams = ()
-        multistream_rl_losses = frozenset()
         supports_cfg_training = True
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
@@ -461,18 +460,6 @@ def test_the_streams_the_forward_reads_are_rolled_out_under_every_loss(parse, mo
     # The fake config cannot be imported by path, and a config adds nothing to these fields.
     args.train_pipeline_config_path = None
     assert build_rollout_sampling_params(args)["rollout_extra_streams"] == ["echo"]
-
-
-@pytest.mark.parametrize("loss_type", ["nft", "art"])
-def test_unopted_families_restrict_nft_and_art_to_the_primary_stream(parse, loss_type):
-    """A multi-stream family outside multistream_rl_losses rejects supervising extra streams under nft/art."""
-    with pytest.raises(ValueError, match=f"--loss-type {loss_type} trains the primary stream alone"):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL + " --fsdp-supervised-streams main,echo")
-    with pytest.raises(
-        ValueError,
-        match=f"--loss-type {loss_type} trains the primary one alone: pass --fsdp-supervised-streams main",
-    ):
-        parse(ARGV_BY_LOSS_TYPE[loss_type] + ECHO_MODEL)
 
 
 @pytest.mark.parametrize("supervised", ["main", "main,echo"])
