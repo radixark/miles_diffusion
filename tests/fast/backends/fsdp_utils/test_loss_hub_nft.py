@@ -29,7 +29,7 @@ from miles.backends.fsdp_utils.loss_hub.nft import corrupt, nft_batch, nft_loss_
 from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.ray.data_conversion_hub.nft import expand_samples_to_train_pairs
-from miles.streams.group import build_stream_views
+from miles.streams.view import build_stream_views
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import function_registry
 from miles.utils.types import Sample

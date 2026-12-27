@@ -35,7 +35,7 @@ from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.sde_step_backend import FlowSdeStepBackend
 from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
-from miles.streams.group import build_stream_views
+from miles.streams.view import build_stream_views
 from miles.utils.types import DenoisingEnv, DiTTrajectory, Sample
 
 # A name no model gives a stream: the hooks must take it from args.primary_stream.
