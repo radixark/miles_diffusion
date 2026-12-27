@@ -64,65 +64,59 @@ def parse_reward_weights(raw: str) -> dict[str, float]:
     return weights
 
 
-def parse_rm_type_by_stream_view(raw: str | None) -> dict[str | None, dict[str, float]]:
-    """Parse `--rm-type` into `{None: weights}` (shared) or `{stream_view_name: weights}` (per-view).
-
-    Examples:
-        - `None` / `""` -> `{}`
-        - `"pickscore"` -> `{None: {"pickscore": 1.0}}`
-        - `"0.6*pickscore-0.2*ocr+0.0*hps"` -> `{None: {"pickscore": 0.6, "ocr": -0.2, "hps": 0.0}}`
-        - `"visual=pickscore,audio=0.7*clap+0.3*audiobox"` ->
-          `{"visual": {"pickscore": 1.0}, "audio": {"clap": 0.7, "audiobox": 0.3}}`
-    """
-    text = (raw or "").strip()
-    if not text:
-        return {}
-    if "=" not in text:
-        return {None: parse_reward_weights(text)}
-    weights_by_stream_view: dict[str | None, dict[str, float]] = {}
-    for segment in text.split(","):
-        entry = segment.strip()
-        if not entry:
-            raise ValueError(f"Empty entry in --rm-type {raw!r}")
-        key, sep, value = entry.partition("=")
-        key, value = key.strip(), value.strip()
-        if not sep or not key or not value:
-            raise ValueError(f"Invalid --rm-type entry {entry!r}; expected stream_view=value")
-        if key in weights_by_stream_view:
-            raise ValueError(f"Duplicate stream view {key!r} in --rm-type {raw!r}")
-        weights_by_stream_view[key] = parse_reward_weights(value)
-    return weights_by_stream_view
-
-
-def _resolve_weights_by_stream_view(
+def parse_rm_type_by_stream_view(
     raw: str | None,
     stream_view_names: Sequence[str],
 ) -> dict[str, dict[str, float]]:
+    """Parse `--rm-type` for `stream_view_names` into `{stream_view_name: {rm_name: weight}}`.
+
+    Examples:
+        - `None`, `("visual",)` -> `{"visual": {}}`
+        - `"pickscore"`, `("visual",)` -> `{"visual": {"pickscore": 1.0}}`
+        - `"0.6*pickscore-0.2*ocr+0.0*hps"`, `("joint",)` ->
+          `{"joint": {"pickscore": 0.6, "ocr": -0.2, "hps": 0.0}}`
+        - `"visual=pickscore,audio=0.7*clap+0.3*audiobox"`, `("visual", "audio")` ->
+          `{"visual": {"pickscore": 1.0}, "audio": {"clap": 0.7, "audiobox": 0.3}}`
+    """
     names = list(stream_view_names)
-    weights_by_stream_view = parse_rm_type_by_stream_view(raw)
-    if len(names) > 1 and (not weights_by_stream_view or None in weights_by_stream_view):
-        raise ValueError(
-            f"Multiple stream views {names} require explicit per-view --rm-type='<view>=...' assignments "
-            f"(or --stream-mode flatten for a shared reward), got --rm-type={raw!r}"
-        )
-    if weights_by_stream_view and None not in weights_by_stream_view:
-        unknown = sorted(set(weights_by_stream_view) - set(names))
+    text = (raw or "").strip()
+    if "=" not in text:
+        if len(names) > 1:
+            raise ValueError(
+                f"Multiple stream views {names} require explicit per-view --rm-type='<view>=...' assignments "
+                f"(or --stream-mode flatten for a shared reward), got --rm-type={raw!r}"
+            )
+        weights_by_stream_view = {names[0]: parse_reward_weights(text) if text else {}}
+    else:
+        parsed: dict[str, dict[str, float]] = {}
+        for segment in text.split(","):
+            entry = segment.strip()
+            if not entry:
+                raise ValueError(f"Empty entry in --rm-type {raw!r}")
+            key, sep, value = entry.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or not key or not value:
+                raise ValueError(f"Invalid --rm-type entry {entry!r}; expected stream_view=value")
+            if key in parsed:
+                raise ValueError(f"Duplicate stream view {key!r} in --rm-type {raw!r}")
+            parsed[key] = parse_reward_weights(value)
+        unknown = sorted(set(parsed) - set(names))
         if unknown:
             raise ValueError(f"--rm-type references unknown stream view(s) {unknown}; valid: {names}")
-        missing = [name for name in names if name not in weights_by_stream_view]
+        missing = [name for name in names if name not in parsed]
         if missing:
             raise ValueError(f"--rm-type missing reward assignment for stream view(s) {missing}; valid: {names}")
+        weights_by_stream_view = {name: parsed[name] for name in names}
+
     for weights in weights_by_stream_view.values():
         for rm_name in weights:
             if rm_name not in BUILTIN_RM_TYPES:
                 raise ValueError(f"Unknown reward {rm_name!r} in --rm-type; valid: {sorted(BUILTIN_RM_TYPES)}")
-
-    resolved = {name: dict(weights_by_stream_view.get(name, weights_by_stream_view.get(None, {}))) for name in names}
-    scored_rms = {rm for weights in resolved.values() for rm in weights if rm != "none"}
-    for view, weights in resolved.items():
+    scored_rms = {rm for weights in weights_by_stream_view.values() for rm in weights if rm != "none"}
+    for view, weights in weights_by_stream_view.items():
         if view in scored_rms and weights != {view: 1.0}:
             raise ValueError(f"Stream view {view!r} collides with built-in reward {view!r} in --rm-type={raw!r}")
-    return resolved
+    return weights_by_stream_view
 
 
 def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence[str]) -> dict[str, dict[str, float]]:
@@ -136,7 +130,7 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
     if args.loss_type == "sft_loss" or args.custom_rm_path is not None:
         return {name: {} for name in names}
 
-    resolved = _resolve_weights_by_stream_view(args.rm_type, names)
+    resolved = parse_rm_type_by_stream_view(args.rm_type, names)
     if args.reward_key is not None and any(resolved.values()):
         valid_keys = {rm for weights in resolved.values() for rm in weights if rm != "none"} | set(names)
         if args.reward_key not in valid_keys:
@@ -213,7 +207,7 @@ async def batched_async_rm(
     view_names = tuple(base_weights_by_view)
     weights_per_sample = [
         (
-            _resolve_weights_by_stream_view(override, view_names)
+            parse_rm_type_by_stream_view(override, view_names)
             if (override := _sample_metadata_rm_type(sample))
             else base_weights_by_view
         )
