@@ -389,22 +389,22 @@ class RolloutManager:
         # list[list[Sample]] is for custom reward post process function
         stream_view_names = tuple(self.args.reward_weights_by_stream_view)
         if self.custom_reward_post_process_func is not None:
-            raw_rewards_by_stream_view, rewards_by_stream_view = self.custom_reward_post_process_func(
+            view_rewards_by_stream_view, rewards_by_stream_view = self.custom_reward_post_process_func(
                 self.args, samples
             )
             expected_views = set(stream_view_names)
             if (
-                not isinstance(raw_rewards_by_stream_view, Mapping)
+                not isinstance(view_rewards_by_stream_view, Mapping)
                 or not isinstance(rewards_by_stream_view, Mapping)
-                or set(raw_rewards_by_stream_view) != expected_views
+                or set(view_rewards_by_stream_view) != expected_views
                 or set(rewards_by_stream_view) != expected_views
             ):
                 raise ValueError(
-                    "--custom-reward-post-process-path must return (raw_rewards, rewards) dicts keyed by active "
-                    f"stream views {list(stream_view_names)}, got raw={list(raw_rewards_by_stream_view) if isinstance(raw_rewards_by_stream_view, Mapping) else type(raw_rewards_by_stream_view).__name__} "
+                    "--custom-reward-post-process-path must return (view_rewards, rewards) dicts keyed by active "
+                    f"stream views {list(stream_view_names)}, got view_rewards={list(view_rewards_by_stream_view) if isinstance(view_rewards_by_stream_view, Mapping) else type(view_rewards_by_stream_view).__name__} "
                     f"and rewards={list(rewards_by_stream_view) if isinstance(rewards_by_stream_view, Mapping) else type(rewards_by_stream_view).__name__}"
                 )
-            return raw_rewards_by_stream_view, rewards_by_stream_view
+            return view_rewards_by_stream_view, rewards_by_stream_view
         # the reward each view's loss consumes before GRPO normalizes it: the raw weighted sum, or under group_zscore
         # the weighted sum of item z-scores
         view_rewards_by_stream_view: dict[str, list[float]] = {}

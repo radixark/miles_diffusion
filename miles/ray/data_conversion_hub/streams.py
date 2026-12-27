@@ -37,14 +37,14 @@ def _transpose_by_stream_view(
 def transpose_stream_view_rewards(
     num_samples: int,
     rewards: Mapping[str, Sequence[float]],
-    raw_rewards: Mapping[str, Sequence[float]],
+    view_rewards: Mapping[str, Sequence[float]],
     *,
     label: str = "convert",
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
-    """Transpose per-StreamView `(rewards, raw_rewards)` lists into per-sample `{stream_view_name: float}` dicts."""
+    """Transpose per-StreamView `(rewards, view_rewards)` lists into per-sample `{stream_view_name: float}` dicts."""
     return (
         _transpose_by_stream_view(rewards, num_samples, label),
-        _transpose_by_stream_view(raw_rewards, num_samples, label),
+        _transpose_by_stream_view(view_rewards, num_samples, label),
     )
 
 

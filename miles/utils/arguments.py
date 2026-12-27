@@ -761,7 +761,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Expand post-processed rollout samples into train pairs. Signature: "
-                    "`def expand_samples_to_train_pairs(args, samples, rewards, raw_rewards) -> dict`. "
+                    "`def expand_samples_to_train_pairs(args, samples, rewards, view_rewards) -> dict`. "
                     "Defaults to the Flow-GRPO implementation."
                 ),
             )
@@ -2122,7 +2122,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
                     "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
-                    "returning `(raw_rewards_by_stream_view, rewards_by_stream_view)`."
+                    "returning `(view_rewards_by_stream_view, rewards_by_stream_view)`."
                 ),
             )
             return parser

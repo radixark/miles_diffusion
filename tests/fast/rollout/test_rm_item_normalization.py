@@ -103,13 +103,15 @@ def test_post_process_feeds_the_normalized_view_reward_to_grpo(normalization):
     samples = [Sample(reward=r | {"visual": r["hpsv3"], "audio": r["clap"]}) for r in REWARDS]
     raw_cls = RolloutManager.__ray_metadata__.modified_class
 
-    raw_rewards, _ = raw_cls._post_process_rewards(Namespace(args=args, custom_reward_post_process_func=None), samples)
+    view_rewards, _ = raw_cls._post_process_rewards(
+        Namespace(args=args, custom_reward_post_process_func=None), samples
+    )
 
     if normalization == "none":
-        assert raw_rewards["visual"] == [r["hpsv3"] for r in REWARDS]
+        assert view_rewards["visual"] == [r["hpsv3"] for r in REWARDS]
     else:
         expected = torch.cat([_zscore([r["clap"] for r in g]) for g in (REWARDS[:3], REWARDS[3:])])
-        torch.testing.assert_close(torch.tensor(raw_rewards["audio"]), expected)
+        torch.testing.assert_close(torch.tensor(view_rewards["audio"]), expected)
 
 
 def test_raw_stats_log_the_raw_weighted_sum_and_item_zscored_stats_what_the_loss_consumes(monkeypatch):
@@ -125,7 +127,7 @@ def test_raw_stats_log_the_raw_weighted_sum_and_item_zscored_stats_what_the_loss
         args=args,
         rollout_id=0,
         custom_reward_post_process_func=None,
-        conversion=Namespace(kind="pairs", fn=lambda args, samples, rewards, raw_rewards: raw_rewards),
+        conversion=Namespace(kind="pairs", fn=lambda args, samples, rewards, view_rewards: view_rewards),
     )
     manager._post_process_rewards = types.MethodType(raw_cls._post_process_rewards, manager)
 
