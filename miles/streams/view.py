@@ -64,6 +64,17 @@ class StreamView:
             (count / total) * scalars_by_stream[stream] for stream, count in zip(self.streams, counts, strict=True)
         )
 
+    def scale_and_reduce_mean(
+        self,
+        per_element: torch.Tensor,
+        scalars_by_stream: Mapping[str, torch.Tensor],
+        reference_by_stream: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Scale each stream's elements by its `[B]` scalar and average across non-batch dimensions."""
+        if len(self.streams) == 1:
+            return scalars_by_stream[self.streams[0]] * per_element.flatten(1).mean(dim=1)
+        return (self.cat_broadcast(scalars_by_stream, reference_by_stream) * per_element).mean(dim=1)
+
     def reduce_mean(self, per_element: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
         """Reduce a `[B, ...]` per-element tensor from `cat_tensor` across non-batch dimensions."""
         return per_element.mean(dim=tuple(range(1, per_element.ndim)), keepdim=keepdim)

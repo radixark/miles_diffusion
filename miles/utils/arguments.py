@@ -118,12 +118,6 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    primary_only = args.loss_type == "art"
-    if primary_only and supervised is None and len(streams) > 1:
-        raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
-            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
-        )
     if supervised is None:
         if len(streams) > 1:
             raise ValueError(
@@ -136,11 +130,6 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
         raise ValueError(
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
-        )
-    if primary_only and supervised != [args.primary_stream]:
-        raise ValueError(
-            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
-            f"{args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -294,8 +283,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT optimizes them via "
-                    "--stream-mode. A stream left out is still fed to the DiT, keeping its native joint input, but "
+                    "them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT / DiffusionART optimize them "
+                    "via --stream-mode. A stream left out is still fed to the DiT, keeping its native joint input, but "
                     "the main objective skips it. SFT defaults to visual,audio among the streams the pair carries; a "
                     "rollout loss on a model whose forward reads several streams must name them."
                 ),
@@ -307,11 +296,11 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "How multiple --fsdp-supervised-streams project into StreamView(s) for losses that support stream "
-                    "views (such as --loss-type nft): 'separate' gives each supervised stream its own StreamView, "
-                    "advantage, and loss term summed as sum_i w_i * L_i (weighted by --stream-loss-weight without "
-                    "dividing by sum_i w_i); 'flatten' concatenates all supervised streams into one 'joint' "
-                    "StreamView with one shared advantage and per-element mean reduction (weighting each stream by "
-                    "its latent element count)."
+                    "views (such as --loss-type nft or art): 'separate' gives each supervised stream its own "
+                    "StreamView, advantage/guidance, and loss term summed as sum_i w_i * L_i (weighted by "
+                    "--stream-loss-weight without dividing by sum_i w_i); 'flatten' concatenates all supervised "
+                    "streams into one 'joint' StreamView with one shared advantage/guidance and per-element mean "
+                    "reduction (weighting each stream by its latent element count)."
                 ),
             )
             parser.add_argument(
@@ -3449,7 +3438,7 @@ def miles_validate_args(args):
     if not supports_stream_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
         raise ValueError(
             f"--stream-mode and --stream-loss-weight are not supported for --loss-type {args.loss_type!r}; "
-            "only stream-view losses (such as --loss-type nft or custom_loss with --custom-loss-function-path) "
+            "only stream-view losses (such as --loss-type nft, art, or custom_loss with --custom-loss-function-path) "
             "consume them"
         )
     stream_mode = (

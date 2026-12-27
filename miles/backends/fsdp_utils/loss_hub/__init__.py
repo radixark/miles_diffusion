@@ -9,7 +9,11 @@ from typing import Any
 
 import torch
 
-from miles.backends.fsdp_utils.loss_hub.art import art_loss_formula, attach_reward_guidance
+from miles.backends.fsdp_utils.loss_hub.art import (
+    ART_STREAM_VIEW_METRIC_KEYS,
+    art_loss_formula,
+    attach_reward_guidance,
+)
 from miles.backends.fsdp_utils.loss_hub.dmd2 import (
     critic_loss_formula,
     dmd2_loss_formula,
@@ -25,6 +29,7 @@ from miles.backends.fsdp_utils.loss_hub.types import DiffusionLossContext, Prepa
 from miles.utils.misc import load_function
 
 __all__ = [
+    "ART_STREAM_VIEW_METRIC_KEYS",
     "LOSS_HOOKS",
     "NFT_STREAM_VIEW_METRIC_KEYS",
     "DiffusionLossContext",
@@ -74,7 +79,12 @@ LOSS_HOOKS: dict[tuple[str, str], LossHooks] = {
     ("dmd2", "actor"): LossHooks(prepare_generator_batch, dmd2_loss_formula, train_input=select_scored_pairs),
     ("dmd2", "critic"): LossHooks(prepare_critic_batch, critic_loss_formula, train_output=score_last_step_samples),
     ("art", "actor"): LossHooks(
-        prepare_flow_grpo_batch, art_loss_formula, train_input=attach_reward_guidance, recompute_old=True
+        prepare_flow_grpo_batch,
+        art_loss_formula,
+        train_input=attach_reward_guidance,
+        recompute_old=True,
+        supports_stream_views=True,
+        stream_view_metric_keys=art_loss_formula.stream_view_metric_keys,
     ),
 }
 

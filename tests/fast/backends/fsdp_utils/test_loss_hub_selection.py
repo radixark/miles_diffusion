@@ -23,7 +23,13 @@ from argparse import Namespace
 
 import pytest
 
-from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, NFT_STREAM_VIEW_METRIC_KEYS, LossHooks, get_loss_hooks
+from miles.backends.fsdp_utils.loss_hub import (
+    ART_STREAM_VIEW_METRIC_KEYS,
+    LOSS_HOOKS,
+    NFT_STREAM_VIEW_METRIC_KEYS,
+    LossHooks,
+    get_loss_hooks,
+)
 from miles.backends.fsdp_utils.loss_hub.flow_grpo import flow_grpo_loss_formula, prepare_flow_grpo_batch
 from miles.utils.misc import function_registry, load_function
 
@@ -57,6 +63,8 @@ HOOK_PATHS_BY_LOSS_TYPE_AND_ROLE = {
         formula="miles.backends.fsdp_utils.loss_hub.art.art_loss_formula",
         train_input="miles.backends.fsdp_utils.loss_hub.art.attach_reward_guidance",
         recompute_old=True,
+        supports_stream_views=True,
+        stream_view_metric_keys=ART_STREAM_VIEW_METRIC_KEYS,
     ),
 }
 
