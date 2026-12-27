@@ -104,6 +104,8 @@ def get_loss_hooks(args: Namespace, role: str) -> LossHooks:
     """
     if args.loss_type != "custom_loss":
         return LOSS_HOOKS[(args.loss_type, role)]
+
+    # custom_loss: unset prepare/formula hooks fall back to Flow-GRPO
     flow_grpo_hooks = LOSS_HOOKS[("policy_loss", "actor")]
     prepare = load_function(args.custom_prepare_train_batch_path)
     formula = load_function(args.custom_loss_function_path)
