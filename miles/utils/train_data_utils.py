@@ -10,9 +10,11 @@ logger = logging.getLogger(__name__)
 
 
 def stack_train_pair_field(batch: list[dict], key: str, device: torch.device) -> dict[str, torch.Tensor]:
-    """Stack one per-stream pair field across the micro-batch, keyed by latent stream name."""
+    """Stack one dict-valued pair field across the micro-batch onto `device` in fp32."""
     return {
-        stream_name: torch.stack([pair[key][stream_name] for pair in batch]).to(device=device, dtype=torch.float32)
+        stream_name: torch.stack([torch.as_tensor(pair[key][stream_name]) for pair in batch]).to(
+            device=device, dtype=torch.float32
+        )
         for stream_name in batch[0][key]
     }
 

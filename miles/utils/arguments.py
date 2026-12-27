@@ -20,8 +20,12 @@ from typing import Any
 
 import yaml
 
+from miles.backends.fsdp_utils.configs import train_pipeline_config
+from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_supports_stream_views
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
+from miles.rollout.rm_hub import COLOCATED_RM_NAMES, resolve_reward_weights_by_stream_view
+from miles.streams.view import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_views
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
@@ -114,12 +118,6 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    primary_only = args.loss_type in ("nft", "art")
-    if primary_only and supervised is None and len(streams) > 1:
-        raise ValueError(
-            f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
-            f"primary one alone: pass --fsdp-supervised-streams {args.primary_stream}"
-        )
     if supervised is None:
         if len(streams) > 1:
             raise ValueError(
@@ -132,11 +130,6 @@ def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str
         raise ValueError(
             f"--fsdp-supervised-streams names streams {config_name}'s forward reads, {list(streams)}, each once; "
             f"got {supervised}"
-        )
-    if primary_only and supervised != [args.primary_stream]:
-        raise ValueError(
-            f"--loss-type {args.loss_type} trains the primary stream alone: --fsdp-supervised-streams "
-            f"{args.primary_stream}, got {supervised}"
         )
     return supervised
 
@@ -290,10 +283,46 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     'Comma-separated latent streams the main objective trains, e.g. "visual,audio": SFT supervises '
-                    "them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, "
-                    "keeping its native joint input, but the main objective skips it. SFT defaults to visual,audio "
-                    "among the streams the pair carries; a rollout loss on a model whose forward reads several "
-                    "streams must name them."
+                    "them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT / DiffusionART optimize them "
+                    "via --stream-mode. A stream left out is still fed to the DiT, keeping its native joint input, but "
+                    "the main objective skips it. SFT defaults to visual,audio among the streams the pair carries; a "
+                    "rollout loss on a model whose forward reads several streams must name them."
+                ),
+            )
+            parser.add_argument(
+                "--stream-mode",
+                type=str,
+                choices=list(STREAM_MODES),
+                default=None,
+                help=(
+                    "How multiple --fsdp-supervised-streams project into StreamView(s) for losses that support stream "
+                    "views (such as --loss-type nft or art): 'separate' gives each supervised stream its own "
+                    "StreamView, advantage/guidance, and loss term summed as sum_i w_i * L_i (weighted by "
+                    "--stream-loss-weight without dividing by sum_i w_i); 'flatten' concatenates all supervised "
+                    "streams into one 'joint' StreamView with one shared advantage/guidance and per-element mean "
+                    "reduction (weighting each stream by its latent element count)."
+                ),
+            )
+            parser.add_argument(
+                "--stream-loss-weight",
+                type=str,
+                default=None,
+                help=(
+                    "Per-stream loss weights under --stream-mode separate, e.g. 'visual=1.0,audio=0.5'. Multiplies "
+                    "each stream view's loss directly as sum_i w_i * L_i without normalizing by sum_i w_i; omitted "
+                    "supervised streams default to 1.0."
+                ),
+            )
+            parser.add_argument(
+                "--stream-filter-policy",
+                type=str,
+                choices=list(STREAM_FILTER_POLICIES),
+                default=None,
+                help=(
+                    "Dynamic zero-std prompt-group filter policy when multiple stream views and "
+                    "--dynamic-sampling-filter-path are active (--stream-mode separate; defaults to 'any'): "
+                    "'any' keeps a prompt group when at least one view has non-zero reward std; 'all' "
+                    "requires every view to have non-zero std; 'primary' checks only the primary stream view."
                 ),
             )
             parser.add_argument(
@@ -1723,9 +1752,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--rm-type",
                 type=str,
                 default=None,
-                help="Built-in reward (pickscore / hps / hpsv3 / geneval / ocr / clap / dover / audiobox / openai_api), custom_api for a configurable actor, "
-                "or none for a constant 0 when the loss reads no reward; none also has the engine skip decoding "
-                "training rollouts, whose media nothing reads. Ignored when --custom-rm-path is set.",
+                help=(
+                    "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
+                    "clap / dover / audiobox / custom_api / openai_api / none), a real-weighted linear combination "
+                    "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
+                    "'1.0*pickscore-0.2*ocr' for penalty terms), or per-view assignments under --stream-mode "
+                    "separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and "
+                    "skips decoding training rollouts when no active scorer reads media. Overridable per sample via "
+                    "metadata.rm_type; ignored when --custom-rm-path is set."
+                ),
             )
             for rm_type in ("custom_api", "openai_api"):
                 parser.add_argument(
@@ -2055,7 +2090,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Replace the built-in reward dispatch with a user-supplied batched function. "
-                    "Signature: `async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]`. "
+                    "Signature: `async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float | dict[str, float]]`. "
                     "Wired in batched_async_rm only — per-sample async_rm dispatch was deliberately "
                     "removed to avoid the (args, sample) vs (args, list) signature ambiguity. "
                     "If you want per-sample routing, do it inside your batched function. "
@@ -2078,8 +2113,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Replace `RolloutManager._post_process_rewards` (advantage normalisation). "
-                    "Signature: `def post_process(args, samples) -> tuple[list[float], list[float]]` "
-                    "returning (raw_rewards, normalised_rewards)."
+                    "Signature: `def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]` "
+                    "returning `(raw_rewards_by_stream_view, rewards_by_stream_view)`."
                 ),
             )
             return parser
@@ -2464,28 +2499,11 @@ def validate_train_sde_backend(args) -> None:
 
 
 def _uses_flow_grpo_formula(args) -> bool:
-    from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
-
     return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("policy_loss", "actor")].formula
-
-
-def _uses_nft_formula(args) -> bool:
-    from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks
-
-    return get_loss_hooks(args, "actor").formula is LOSS_HOOKS[("nft", "actor")].formula
 
 
 def validate_kl_beta_forms(args) -> None:
     """Reject a --diffusion-kl-beta the loss would not apply to the streams it is typed for."""
-    # NFT regularizes the primary stream alone: a beta named for another stream would be dropped, its reference
-    # forward still paid for.
-    unapplied = {
-        stream_name: beta
-        for stream_name, beta in args.diffusion_kl_beta.items()
-        if stream_name not in (None, args.primary_stream) and beta > 0
-    }
-    if unapplied and _uses_nft_formula(args):
-        raise ValueError(f"the NFT loss regularizes the primary stream alone: got --diffusion-kl-beta {unapplied}")
     # One beta > 0 over streams whose Flow-GRPO KL terms differ in scale.
     sde_types = set(args.diffusion_sde_type.values())
     if set(args.diffusion_kl_beta) != {None} or args.diffusion_kl_beta[None] <= 0:
@@ -3028,18 +3046,13 @@ def miles_validate_args(args):
         cfg_cls = load_function(args.train_pipeline_config_path)
         args.diffusion_model_family = None
     else:
-        from miles.backends.fsdp_utils.configs.train_pipeline_config import (
-            get_train_pipeline_config_cls,
-            resolve_diffusion_model_family,
-        )
-
         if args.diffusion_model_family is None:
-            args.diffusion_model_family = resolve_diffusion_model_family(args.hf_checkpoint)
+            args.diffusion_model_family = train_pipeline_config.resolve_diffusion_model_family(args.hf_checkpoint)
         else:
             # Downstream lookups compare this exactly (encoder_hub.get_encoder), so normalize
             # here rather than at every reader.
             args.diffusion_model_family = args.diffusion_model_family.strip().lower()
-        cfg_cls = get_train_pipeline_config_cls(args.diffusion_model_family)
+        cfg_cls = train_pipeline_config.get_train_pipeline_config_cls(args.diffusion_model_family)
         args.train_pipeline_config_path = f"{cfg_cls.__module__}.{cfg_cls.__qualname__}"
     if args.model_backend_path is None:
         args.model_backend_path = cfg_cls.model_backend_path
@@ -3216,12 +3229,14 @@ def miles_validate_args(args):
 
     from miles.backends.fsdp_utils.arguments import (
         validate_attention_output_cache_args,
+        validate_expert_parallel_args,
         validate_hybrid_shard_args,
         validate_sp_args,
     )
 
     validate_sp_args(args)
     validate_hybrid_shard_args(args)
+    validate_expert_parallel_args(args)
     validate_attention_output_cache_args(args, cfg_cls)
 
     # Offload defaults on under --colocate; an explicit --no-offload-* is kept.
@@ -3282,17 +3297,9 @@ def miles_validate_args(args):
         )
 
     colocated_reward_workers = {
-        name: num_workers
-        for name, colocate, num_workers in (
-            ("pickscore", args.pickscore_reward_colocate, args.pickscore_num_workers),
-            ("hps", args.hps_reward_colocate, args.hps_num_workers),
-            ("hpsv3", args.hpsv3_reward_colocate, args.hpsv3_num_workers),
-            ("geneval", args.geneval_reward_colocate, args.geneval_num_workers),
-            ("clap", args.clap_reward_colocate, args.clap_num_workers),
-            ("dover", args.dover_reward_colocate, args.dover_num_workers),
-            ("audiobox", args.audiobox_reward_colocate, args.audiobox_num_workers),
-        )
-        if colocate
+        name: getattr(args, f"{name}_num_workers")
+        for name in COLOCATED_RM_NAMES
+        if getattr(args, f"{name}_reward_colocate")
     }
     if colocated_reward_workers:
         if not args.colocate:
@@ -3426,3 +3433,40 @@ def miles_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    supports_stream_views = loss_supports_stream_views(args)
+    if not supports_stream_views and (args.stream_mode is not None or args.stream_loss_weight is not None):
+        raise ValueError(
+            f"--stream-mode and --stream-loss-weight are not supported for --loss-type {args.loss_type!r}; "
+            "only stream-view losses (such as --loss-type nft, art, or custom_loss with --custom-loss-function-path) "
+            "consume them"
+        )
+    stream_mode = (
+        args.stream_mode if supports_stream_views else ("flatten" if len(args.fsdp_supervised_streams) > 1 else None)
+    )
+    args.stream_views = build_stream_views(
+        args.fsdp_supervised_streams,
+        mode=stream_mode,
+        raw_loss_weight=args.stream_loss_weight,
+    )
+    stream_view_names = tuple(view.name for view in args.stream_views)
+    if args.stream_filter_policy is not None:
+        if args.stream_filter_policy not in STREAM_FILTER_POLICIES:
+            raise ValueError(
+                f"Unknown --stream-filter-policy {args.stream_filter_policy!r}; expected one of {STREAM_FILTER_POLICIES}"
+            )
+        if args.dynamic_sampling_filter_path is None:
+            raise ValueError("--stream-filter-policy requires --dynamic-sampling-filter-path")
+        if len(stream_view_names) == 1:
+            raise ValueError(
+                f"--stream-filter-policy {args.stream_filter_policy!r} requires multiple stream views "
+                f"(--stream-mode separate); active views: {list(stream_view_names)}"
+            )
+        if args.stream_filter_policy == "primary" and args.primary_stream not in stream_view_names:
+            raise ValueError(
+                f"--stream-filter-policy 'primary' requires primary stream {args.primary_stream!r} among active "
+                f"stream views {list(stream_view_names)}"
+            )
+    else:
+        args.stream_filter_policy = "any"
+    args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, stream_view_names)

@@ -187,7 +187,6 @@ def make_actor_forward_harness(
         pos_cond=None,
         neg_cond=None,
         joint_cond=None,
-        advantage=torch.zeros(inputs.shape[0]),
     )
     config = TinyPipelineConfig()
     # Stages a test adds besides the training forward, by name.
@@ -239,7 +238,7 @@ def unsharded_model_loader(monkeypatch):
     monkeypatch.setattr(model_loader.checkpoint, "holds_on_every_rank", lambda condition, **_: condition)
     monkeypatch.setattr(model_loader.checkpoint, "broadcast_full_state_to_fsdp", lambda *args, **kwargs: None)
 
-    def record_fsdp(model, plan, *, mesh, cpu_offload, args):
+    def record_fsdp(model, plan, *, mesh, expert_mesh, cpu_offload, args):
         calls.append((mesh, cpu_offload))
         return model
 
@@ -363,7 +362,7 @@ def test_the_family_hook_runs_on_the_built_component_before_lora_and_fsdp(unshar
         def enable_attention_output_cache(self, model, *, max_nbytes):
             events.append(("attention_output_cache", type(model).__name__))
 
-    def record_fsdp(model, plan, *, mesh, cpu_offload, args):
+    def record_fsdp(model, plan, *, mesh, expert_mesh, cpu_offload, args):
         events.append(("fsdp", type(model).__name__))
         return model
 

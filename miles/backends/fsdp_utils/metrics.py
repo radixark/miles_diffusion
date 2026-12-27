@@ -1,10 +1,16 @@
 """What the FSDP train loop logs, and how each metric reduces across ranks."""
 
-from collections.abc import Collection
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from typing import TYPE_CHECKING
 
 import torch
 
 from miles.utils.metric_buffer import MetricBuffer, MetricReduce
+
+if TYPE_CHECKING:
+    from miles.streams.view import StreamView
 
 # Declaring metrics here also fixes the cross-rank layout the reduction packs into.
 SCHEMA = {
@@ -123,13 +129,16 @@ def new_metric_buffer(
     sigma_buckets: int = 0,
     num_rollout_steps: int = 0,
     streams: Collection[str] = (),
+    stream_views: Collection[StreamView] = (),
+    stream_view_metric_keys: Collection[str] = (),
     resolutions: Collection[tuple[int, int]] = (),
     num_frames: Collection[int] = (),
 ) -> MetricBuffer:
     """Buffer for one optimizer step, reducing over the DP group.
 
     A run with several DiT ``components`` also logs each one's own train-vs-rollout diffs; a run with several
-    rollout ``streams`` also logs each one's own STREAM_SCHEMA keys.
+    rollout ``streams`` logs each stream's STREAM_SCHEMA keys, and multiple ``stream_views`` log each view's
+    ``stream_view_metric_keys`` under ``<key>_<view>``.
     """
     schema = dict(SCHEMA)
     for key, reduce in STEP_SCHEMA.items():
@@ -148,6 +157,11 @@ def new_metric_buffer(
         for stream_name in streams:
             for key, reduce in STREAM_SCHEMA.items():
                 schema[f"{key}_{stream_name}"] = reduce
+    if len(stream_views) > 1:
+        for view in stream_views:
+            schema[f"loss_{view.name}"] = MetricReduce.MEAN
+            for key in stream_view_metric_keys:
+                schema[f"{key}_{view.name}"] = MetricReduce.MEAN
     for resolution in resolutions:
         for prefix in SHAPE_DRIFT_KEYS:
             schema[resolution_metric_key(prefix, resolution)] = MetricReduce.MEAN
@@ -173,6 +187,23 @@ def record_prev_mean_diff_over_noise_std(
         metrics.emit_mean(
             "prev_mean_diff_over_noise_std", total=diff_over_std.pow(2).mean(dim=1).sqrt().sum(), count=bsz
         )
+
+
+def emit_stream_view_means(
+    metrics: MetricBuffer,
+    stream_views: Collection[StreamView],
+    view: StreamView,
+    totals_by_key: Mapping[str, torch.Tensor],
+    *,
+    count: int,
+    view_loss_total: torch.Tensor,
+) -> None:
+    """Emit unsuffixed metrics when one `StreamView` is active, or `_{view.name}` metrics under `separate`."""
+    suffix = f"_{view.name}" if len(stream_views) > 1 else ""
+    if suffix:
+        metrics.emit_mean(f"loss{suffix}", total=view_loss_total, count=count)
+    for key, total in totals_by_key.items():
+        metrics.emit_mean(f"{key}{suffix}", total=total, count=count)
 
 
 def record_rollout_train_abs_diff(

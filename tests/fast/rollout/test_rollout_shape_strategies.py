@@ -451,7 +451,10 @@ def test_a_family_with_lengths_alone_trains_a_group_that_drew_no_length(metadata
         seed=0,
     )
     pairs = expand_samples_to_train_pairs(
-        SimpleNamespace(primary_stream="visual", forward_extra_streams=[]), [sample], [0.5], [0.5]
+        SimpleNamespace(primary_stream="visual", forward_extra_streams=[]),
+        [sample],
+        {"visual": [0.5]},
+        {"visual": [0.5]},
     )["train_data"]
     drawn = "num_frames" in metadata
     assert all(("log_prob_rollout" in pair) == drawn for pair in pairs)

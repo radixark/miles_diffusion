@@ -41,7 +41,9 @@ def _args(**overrides):
         custom_rm_path=None,
     )
     values.update(overrides)
-    return Namespace(**values)
+    ns = Namespace(**values)
+    ns.reward_weights_by_stream_view = {"visual": {ns.rm_type: 1.0} if ns.rm_type else {}}
+    return ns
 
 
 def test_the_forwards_extra_streams_are_requested_for_training_rollouts_only():
