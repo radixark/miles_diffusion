@@ -23,6 +23,7 @@ BUILTIN_RMS: dict[str, tuple[str, str, str | None]] = {
     "audiobox": (".audiobox", "audiobox_rm", "AsyncAudioboxPool"),
     "videoalign": (".videoalign", "videoalign_rm", "AsyncVideoAlignPool"),
     "desync": (".desync", "desync_rm", "AsyncDesyncPool"),
+    "imagebind": (".imagebind", "imagebind_rm", "AsyncImageBindPool"),
 }
 
 BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
