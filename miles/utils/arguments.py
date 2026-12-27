@@ -112,18 +112,13 @@ def parse_hf_checkpoint_components(value: str) -> dict[str, str]:
     return dict(terms)
 
 
-def _resolve_supervised_streams(args, streams: tuple[str, ...], cfg_cls: type) -> list[str]:
+def _resolve_supervised_streams(args, streams: tuple[str, ...], config_name: str) -> list[str]:
     """The streams the main objective trains. A rollout loss on a forward that reads several has to name them."""
-    config_name = cfg_cls.__name__
     supervised = args.fsdp_supervised_streams
     if args.loss_type == "sft_loss":
         # An SFT pair comes from a dataset: these are supervised among the streams it carries.
         return ["visual", "audio"] if supervised is None else supervised
-    multistream_losses = cfg_cls.multistream_rl_losses
-    actor_hooks = LOSS_HOOKS.get((args.loss_type, "actor"))
-    primary_only = args.loss_type == "art" or (
-        actor_hooks is not None and actor_hooks.supports_stream_views and args.loss_type not in multistream_losses
-    )
+    primary_only = args.loss_type == "art"
     if primary_only and supervised is None and len(streams) > 1:
         raise ValueError(
             f"{config_name}'s forward reads the streams {list(streams)} and --loss-type {args.loss_type} trains the "
@@ -3098,7 +3093,7 @@ def miles_validate_args(args):
         )
     args.forward_extra_streams = list(cfg_cls.forward_extra_streams)
     streams = (args.primary_stream, *args.forward_extra_streams)
-    args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls)
+    args.fsdp_supervised_streams = _resolve_supervised_streams(args, streams, cfg_cls.__name__)
     args.diffusion_sde_type = _resolve_per_stream("--diffusion-sde-type", args.diffusion_sde_type, streams)
     args.diffusion_noise_level = _resolve_per_stream("--diffusion-noise-level", args.diffusion_noise_level, streams)
     validate_kl_beta_forms(args)
