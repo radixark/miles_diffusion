@@ -5,6 +5,7 @@
                                                                         ==
     load_fsdp_models at (ep, expert_fsdp), every rank reading
     the files or rank 0 broadcasting, each dp rank its sample --> the same, at every layout
+    the same with --lora-forward merged, at two layouts -------> the same
 
     one step --> save the adapters alone at one (ep, expert_fsdp) --> load at another --> the trained adapters
     adapters valued on CPU shards (CPU offload) --> the values GPU shards get
@@ -111,7 +112,7 @@ class TinyBackend:
         return FSDPParallelPlan(no_split_modules=("TinyBlock",))
 
 
-def make_args(ep_size, expert_fsdp_size):
+def make_args(ep_size, expert_fsdp_size, lora_forward="unmerged"):
     return Namespace(
         sequence_parallel_size=1,
         ulysses_degree=1,
@@ -127,6 +128,7 @@ def make_args(ep_size, expert_fsdp_size):
         lora_alpha=ALPHA,
         lora_target_modules=TARGETS,
         lora_init_weights="kaiming-uniform",
+        lora_forward=lora_forward,
         seed=0,
         fsdp_master_dtype="fp32",
         fsdp_reduce_dtype="fp32",
@@ -148,9 +150,9 @@ def make_parallel_state(ep_size, expert_fsdp_size):
     return create_fsdp_parallel_state(make_args(ep_size, expert_fsdp_size))
 
 
-def make_trainer(ep_size, expert_fsdp_size, files):
+def make_trainer(ep_size, expert_fsdp_size, files, lora_forward="unmerged"):
     """What ``FSDPTrainRayActor._apply_step`` reads of the actor, and the parallel state."""
-    args = make_args(ep_size, expert_fsdp_size)
+    args = make_args(ep_size, expert_fsdp_size, lora_forward)
     parallel_state = make_parallel_state(ep_size, expert_fsdp_size)
     pipeline_config = SimpleNamespace(postprocess_model_after_build=lambda model: None)
     models = load_fsdp_models(
@@ -185,13 +187,13 @@ def trainable(model):
     return [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
 
 
-def check_native_lora_matches_one_process(ep_size, expert_fsdp_size, files):
-    label = f"ep={ep_size} expert_fsdp={expert_fsdp_size} {'files' if files else 'broadcast'}"
+def check_native_lora_matches_one_process(ep_size, expert_fsdp_size, files, lora_forward="unmerged"):
+    label = f"ep={ep_size} expert_fsdp={expert_fsdp_size} {'files' if files else 'broadcast'} {lora_forward}"
     whole = build_model().cuda()
-    get_native_lora_model(whole, LORA_CONFIG, dtype=torch.float32)
+    get_native_lora_model(whole, LORA_CONFIG, dtype=torch.float32, merged_forward=lora_forward == "merged")
     init_adapters(whole, seed=0)
     whole_optimizer = torch.optim.AdamW([parameter for _, parameter in trainable(whole)], lr=1e-2)
-    trainer = make_trainer(ep_size, expert_fsdp_size, files)
+    trainer = make_trainer(ep_size, expert_fsdp_size, files, lora_forward)
     model = trainer.model["transformer"]
     dp_rank, dp_size = trainer.parallel_state.dp_rank, trainer.parallel_state.dp_size
 
@@ -231,6 +233,7 @@ def check_native_lora_matches_one_process(ep_size, expert_fsdp_size, files):
                 adapted[name].lora_A.weight,
                 adapted[name].lora_B.weight,
                 adapted[name].lora_scaling,
+                dtype=tensor.dtype,
                 max_bytes=1 << 30,
             )
             if name in adapted
@@ -288,6 +291,8 @@ def main():
         # Both ways the loader fills a model, at every layout.
         files = [folder / "model.safetensors"] if index >= len(EXPERT_LAYOUTS) else None
         check_native_lora_matches_one_process(*layout, files)
+    for layout in [(2, 2), (4, 1)]:
+        check_native_lora_matches_one_process(*layout, None, lora_forward="merged")
     check_adapters_load_at_another_layout(folder)
     check_cpu_shards_start_like_gpu_shards()
 

@@ -8,6 +8,7 @@ from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from miles.backends.fsdp_utils.adaptations import get_param_transform
 from miles.backends.fsdp_utils.dtensor import gather_full_param
+from miles.backends.fsdp_utils.mixed_precision import parse_dtype_from_str
 from miles.backends.fsdp_utils.models.native_lora import adapted_modules_by_weight_name, merge_adapter_into_weight
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
@@ -54,6 +55,11 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
                     gather_full_param(module.lora_A.weight),
                     gather_full_param(module.lora_B.weight),
                     module.lora_scaling,
+                    dtype=(
+                        parse_dtype_from_str(self.args.diffusion_forward_dtype)
+                        if module.lora_merged_forward
+                        else full.dtype
+                    ),
                     max_bytes=self.args.update_weight_buffer_size,
                 )
             hf_name = to_hf_name(name)

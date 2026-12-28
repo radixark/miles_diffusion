@@ -10,6 +10,9 @@
                            draw raises
     forward                lora_B zero --> the base output, bit for bit; else the merged weights' output, gradients
                            reaching the adapters alone; disable_adapter --> the base, and back on after
+    merged forward         bf16 weights, float32 adapters, under autocast --> the output of the weights the sync sends,
+                           bit for bit
+    unmerged weight sync   the merge rounds once from the weight's own dtype, whatever the forward dtype
     merge                  float32, rounded once, the same in any run of groups, in the layout the weight is stored
     weight sync            each adapted weight leaves merged under its own name, the adapters themselves never
 """
@@ -71,7 +74,12 @@ def adapt(block, seed=0, **config):
 
 def merged(module, max_bytes=1 << 30):
     return merge_adapter_into_weight(
-        module.weight, module.lora_A.weight, module.lora_B.weight, module.lora_scaling, max_bytes=max_bytes
+        module.weight,
+        module.lora_A.weight,
+        module.lora_B.weight,
+        module.lora_scaling,
+        dtype=module.weight.dtype,
+        max_bytes=max_bytes,
     )
 
 
@@ -191,6 +199,28 @@ def test_the_forward_is_the_merged_weights_and_trains_the_adapters_alone():
     assert grads == {"proj.lora_A.weight", "proj.lora_B.weight", "experts.lora_A.weight", "experts.lora_B.weight"}
 
 
+def test_the_merged_forward_runs_on_the_weights_the_sync_sends(monkeypatch):
+    """A merge in the forward that rounds otherwise than the sync's would train another model than the rollout runs."""
+    monkeypatch.setattr(hf_weight_iterator, "gather_full_param", lambda param, async_op=False: param.detach())
+    adapted = make_block().to(torch.bfloat16)
+    get_native_lora_model(adapted, lora_config(), dtype=torch.float32, merged_forward=True)
+    init_adapters(adapted, seed=0)
+    randomize_lora_B(adapted)
+    args = Namespace(update_weight_buffer_size=1 << 30, diffusion_forward_dtype="bf16")
+    iterator = FSDPHfWeightIterator(args, adapted, diffusion_model_family=None)
+    sent = dict(pair for unit in iterator._iter_hf_param_units() for pair in unit)
+    synced = make_block().to(torch.bfloat16)
+    synced.load_state_dict(sent)
+    x, rows_per_group = inputs()
+    # the trainer runs its forward under autocast
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = adapted(x.to(torch.bfloat16), rows_per_group)
+    assert torch.equal(out, synced(x.to(torch.bfloat16), rows_per_group))
+    out.float().square().sum().backward()
+    grads = {name for name, parameter in adapted.named_parameters() if parameter.grad is not None}
+    assert grads == {"proj.lora_A.weight", "proj.lora_B.weight", "experts.lora_A.weight", "experts.lora_B.weight"}
+
+
 def test_disable_adapter_gives_the_base_and_turns_the_adapters_back_on():
     adapted = adapt(make_block())
     randomize_lora_B(adapted)
@@ -237,7 +267,8 @@ def test_the_weight_sync_sends_each_adapted_weight_merged(monkeypatch):
     monkeypatch.setattr(hf_weight_iterator, "gather_full_param", lambda param, async_op=False: param.detach())
     block = adapt(make_block())
     randomize_lora_B(block)
-    args = Namespace(update_weight_buffer_size=1 << 30)
+    # an unmerged forward leaves the merge to the sync, from the float32 master
+    args = Namespace(update_weight_buffer_size=1 << 30, diffusion_forward_dtype="bf16")
     sent = dict(
         pair
         for unit in FSDPHfWeightIterator(args, block, diffusion_model_family=None)._iter_hf_param_units()
@@ -246,5 +277,6 @@ def test_the_weight_sync_sends_each_adapted_weight_merged(monkeypatch):
     assert set(sent) == {"proj.weight", "proj.bias", "experts.weight", "norm.weight", "norm.bias"}
     for name in ("proj", "experts"):
         module = getattr(block, name)
+        assert sent[f"{name}.weight"].dtype == torch.float32
         assert torch.equal(sent[f"{name}.weight"], merged(module, max_bytes=1))
     assert torch.equal(sent["proj.bias"], block.proj.bias)

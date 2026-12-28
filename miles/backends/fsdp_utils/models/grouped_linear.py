@@ -29,6 +29,7 @@ class GroupedLinear(nn.Module):
     # [num_groups, out, r].
     lora_scaling: float | None = None
     lora_enabled: bool = True
+    lora_merged_forward: bool = False
 
     def __init__(
         self,
@@ -53,6 +54,8 @@ class GroupedLinear(nn.Module):
         weights = [to_local(self.weight).view(-1, self.out_features, self.in_features)]
         if self.lora_scaling is not None and self.lora_enabled:
             weights += [to_local(self.lora_A.weight), to_local(self.lora_B.weight)]
+        if len(weights) == 3 and self.lora_merged_forward:
+            weights = [merge_lora(*weights, self.lora_scaling)]
         num_calls = -(-weights[0].shape[0] // MAX_GROUPS_PER_CALL)
         if num_calls == 1:
             return _grouped_linear(rows, rows_per_group, *weights, scaling=self.lora_scaling)
@@ -66,9 +69,11 @@ class GroupedLinear(nn.Module):
 
 def merge_lora(weight: torch.Tensor, lora_A: torch.Tensor, lora_B: torch.Tensor, scaling: float) -> torch.Tensor:
     """``weight + scaling * lora_B @ lora_A`` of every group, [N, out, in], in float32 or wider, rounded once to
-    ``weight.dtype``."""
+    ``weight.dtype``: the merged forward and the weight sync both take it, so the rollout gets the forward's weight."""
     wide = torch.promote_types(weight.dtype, torch.float32)
-    return torch.baddbmm(weight.to(wide), lora_B.to(wide), lora_A.to(wide), alpha=scaling).to(weight.dtype)
+    # autocast would run the forward's merge in its low precision, and the sync's in float32
+    with torch.autocast(weight.device.type, enabled=False):
+        return torch.baddbmm(weight.to(wide), lora_B.to(wide), lora_A.to(wide), alpha=scaling).to(weight.dtype)
 
 
 def _grouped_linear(rows, rows_per_group, weight, lora_A=None, lora_B=None, *, scaling) -> torch.Tensor:

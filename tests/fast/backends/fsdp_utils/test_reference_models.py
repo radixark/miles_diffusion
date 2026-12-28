@@ -6,6 +6,8 @@
     two components         ---> select the matching role component
     LoRA base reference    ---> disable adapter ---> adapters and their gradients back on the actor
     native LoRA base       ---> reference and teacher through the native model's disable_adapter, adapters back on
+    native merged forward  ---> its adapters computed in float32; a target the family keeps in another dtype than
+                                the forward's refused
     LoRA base teacher      ---> disable adapter, eval mode ---> the loaded teacher's prediction, bit for bit
     FSDP2 kept-gathered    ---> lora_base forward ---> next step still trains the adapters
     FSDP2 mixed precision  ---> lazy init at load ---> fp32 adapter gradients whatever runs first
@@ -816,6 +818,7 @@ def test_a_native_lora_base_forward_runs_the_base_and_turns_the_adapters_back_on
     parallel, _ = unsharded_model_loader
     args, inputs = make_model_loader_args(), torch.ones(2, 3)
     lora = dict(lora_rank=1, lora_alpha=1, lora_target_modules=["proj"], lora_init_weights="kaiming-uniform", seed=0)
+    lora["lora_forward"] = "unmerged"
     vars(args).update(lora_implementation="native", **lora)
     actor = model_loader.load_fsdp_models(
         args, TinyBackend(), TinyPipelineConfig(), parallel, checkpoint_path="actor", trainable=True
@@ -841,6 +844,53 @@ def test_a_native_lora_base_forward_runs_the_base_and_turns_the_adapters_back_on
     torch.testing.assert_close(observed["ref_pred" if stage == "reference" else "teacher_pred"], target)
     torch.testing.assert_close(observed["new_pred"], adapted)
     assert model.block.proj.lora_enabled and model.block.proj.lora_B.weight.grad is not None
+
+
+def load_native_lora_actor(monkeypatch, lora_forward, backend, forward_dtype="fp32"):
+    plans = []
+    monkeypatch.setattr(model_loader.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(model_loader.checkpoint, "sync_model_dtypes", lambda model: None)
+    monkeypatch.setattr(model_loader.checkpoint, "holds_on_every_rank", lambda condition, **_: condition)
+    monkeypatch.setattr(model_loader.checkpoint, "broadcast_full_state_to_fsdp", lambda *args, **kwargs: None)
+    monkeypatch.setattr(model_loader, "apply_fsdp2", lambda model, plan, **_: plans.append(plan) or model)
+    monkeypatch.setattr(model_loader, "finish_fsdp_lazy_init", lambda model: None)
+    parallel = SimpleNamespace(get_mesh=lambda name: None, get_optional_mesh=lambda name: None)
+    args = make_model_loader_args()
+    vars(args).update(
+        lora_implementation="native",
+        lora_rank=1,
+        lora_alpha=1,
+        lora_target_modules=["proj"],
+        lora_init_weights="kaiming-uniform",
+        seed=0,
+        lora_forward=lora_forward,
+        diffusion_forward_dtype=forward_dtype,
+    )
+    models = model_loader.load_fsdp_models(
+        args, backend, TinyPipelineConfig(), parallel, checkpoint_path="actor", trainable=True
+    )
+    return models, plans
+
+
+@pytest.mark.parametrize("lora_forward, adapter_dtype", [("unmerged", None), ("merged", "fp32")])
+def test_a_merged_forward_computes_with_float32_adapters(monkeypatch, lora_forward, adapter_dtype):
+    """The merged forward must read the adapters as the weight sync does, in float32, to send the weight it ran on."""
+    models, plans = load_native_lora_actor(monkeypatch, lora_forward, TinyBackend())
+    assert all(plan.param_dtype_patterns.get("*.lora_*") == adapter_dtype for plan in plans)
+    assert all(model.block.proj.lora_merged_forward == (lora_forward == "merged") for model in models.values())
+
+
+class Float32ProjBackend(TinyBackend):
+    def fsdp_parallel_plan(self, model):
+        return FSDPParallelPlan(no_split_modules=("TinyBlock",), param_dtype_patterns={"*proj.weight": "fp32"})
+
+
+def test_a_merged_forward_refuses_a_weight_the_family_keeps_in_another_dtype(monkeypatch):
+    """The sync merges into the weight in the forward dtype; a weight kept in float32 would reach the rollout rounded."""
+    load_native_lora_actor(monkeypatch, "unmerged", Float32ProjBackend(), forward_dtype="bf16")
+    load_native_lora_actor(monkeypatch, "merged", Float32ProjBackend(), forward_dtype="fp32")
+    with pytest.raises(ValueError, match="keeps .*block.proj.weight.* in another"):
+        load_native_lora_actor(monkeypatch, "merged", Float32ProjBackend(), forward_dtype="bf16")
 
 
 def test_a_lora_base_teacher_predicts_what_the_loaded_teacher_predicts(tmp_path, unsharded_model_loader):
