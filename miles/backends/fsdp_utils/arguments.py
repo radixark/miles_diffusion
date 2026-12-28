@@ -224,7 +224,10 @@ def validate_expert_parallel_args(args, train_pipeline_config_cls=None) -> None:
             "experts of its training rank"
         )
     # An engine that splits the experts over all its GPUs does so also when the trainer keeps them whole.
-    if getattr(train_pipeline_config_cls, "engine_splits_experts", False) and args.rollout_num_gpus_per_engine != ep_size:
+    if (
+        getattr(train_pipeline_config_cls, "engine_splits_experts", False)
+        and args.rollout_num_gpus_per_engine != ep_size
+    ):
         raise ValueError(
             f"--expert-parallel-size {ep_size} must equal --rollout-num-gpus-per-engine "
             f"{args.rollout_num_gpus_per_engine}: the engine splits the experts over its GPUs, each holding those of "
