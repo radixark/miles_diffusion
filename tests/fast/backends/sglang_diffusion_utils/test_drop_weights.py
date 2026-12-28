@@ -24,7 +24,7 @@ def test_a_sleep_request_names_the_weights_to_drop(monkeypatch):
     monkeypatch.setattr(
         sglang_diffusion_engine,
         "_compute_server_args",
-        lambda args, host, port, nccl_port: dict(host=host, port=port),
+        lambda args, host, port, nccl_port, **_: dict(host=host, port=port),
     )
     monkeypatch.setattr(engine, "_init_normal", lambda server_args: None)
 
