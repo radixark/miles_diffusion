@@ -1117,6 +1117,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--save", type=str, default=None)
             reset_arg(parser, "--save-interval", type=int, default=None)
             parser.add_argument(
+                "--save-total-limit",
+                type=int,
+                default=None,
+                help="Keep only the newest N checkpoints of --save, deleting older ones after each save. Default: all.",
+            )
+            parser.add_argument(
                 "--ckpt-step",
                 type=int,
                 default=None,

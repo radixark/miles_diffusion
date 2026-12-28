@@ -415,6 +415,7 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--save` | str | – | |
 | `--save-interval` | int | – | Requires `--save`. |
+| `--save-total-limit` | int | – | Keeps only the newest N checkpoints of `--save`, newest by modification time, deleting older ones after each save. Default: all. |
 | `--no-save-optim` | flag | off | Skips AdamW and LR-scheduler state; `--load` still resumes the model, EMA, and RNG with a fresh optimizer. |
 | `--load` | str | – | |
 | `--ckpt-step` | int | – | Defaults to `latest_checkpointed_iteration.txt`. |
