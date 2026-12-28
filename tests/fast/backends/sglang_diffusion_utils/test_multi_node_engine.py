@@ -1,6 +1,7 @@
 """An sglang-diffusion engine that spans nodes: each node's actor launches its share of the workers.
 
     engine of 8 GPUs on nodes of 4   -->  actors 0 and 1 pass nnodes 2, their node_rank and one dist_init_addr
+    the rollout manager              -->  hands node_rank 0 to the actor whose node hosts dist_init_addr
     engine that fits in one node     -->  no node arguments at all, as before
     each actor                       -->  pins only its node's GPUs
     the engine's second node         -->  does not wait for an HTTP server, which only the first node runs
@@ -21,6 +22,7 @@ import pytest
 
 from miles.backends.sglang_diffusion_utils import arguments, sglang_diffusion_engine
 from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import SGLangDiffusionEngine, _compute_server_args
+from miles.ray import rollout
 
 
 def _args(**overrides):
@@ -50,6 +52,26 @@ def test_each_node_of_an_engine_launches_its_share(node_rank):
     )
     assert (kwargs["num_gpus"], kwargs["nnodes"], kwargs["node_rank"]) == (8, 2, node_rank)
     assert kwargs["dist_init_addr"] == "10.0.0.1:17010"
+
+
+def test_the_manager_gives_node_rank_0_to_the_node_that_hosts_dist_init_addr(monkeypatch):
+    def fake_engine(ip):
+        def free_port(start_port=17001, consecutive=1):
+            return ip, start_port
+
+        return SimpleNamespace(_get_current_node_ip_and_free_port=SimpleNamespace(remote=free_port))
+
+    monkeypatch.setattr(rollout.ray, "get", lambda ref: ref)
+    engines = [(rank, fake_engine(f"10.0.0.{rank + 1}")) for rank in range(4)]
+
+    addr_and_ports = rollout._allocate_rollout_engine_addr_and_ports_normal(
+        args=_args(sglang_dp_size=1), num_engines=4, rollout_engines=engines
+    )
+
+    assert [a["node_rank"] for a in addr_and_ports] == [0, 1, 0, 1]
+    for first in (0, 2):
+        assert addr_and_ports[first]["dist_init_addr"] == addr_and_ports[first + 1]["dist_init_addr"]
+        assert addr_and_ports[first]["dist_init_addr"].startswith(addr_and_ports[first]["host"] + ":")
 
 
 def test_an_engine_in_one_node_gets_no_node_arguments():

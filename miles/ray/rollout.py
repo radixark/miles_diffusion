@@ -754,6 +754,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(*, args, num_engines, rollout
                 dist_init_addr = f"{_wrap_ipv6(get_addr())}:{get_port(30 + args.sglang_dp_size)}"
                 for i in range(num_node_per_engine):
                     addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
+                    addr_and_ports[rank + i]["node_rank"] = i
         else:
             for i in range(num_engines_on_this_node):
                 addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"

@@ -123,7 +123,7 @@ class SGLangDiffusionEngine(RayActor):
         self.rank = rank
         self.base_gpu_id = base_gpu_id
 
-    def init(self, dist_init_addr, port, nccl_port, host=None):
+    def init(self, dist_init_addr, port, nccl_port, host=None, node_rank=0):
         self.router_ip = self.args.sglang_router_ip
         self.router_port = self.args.sglang_router_port
 
@@ -147,7 +147,7 @@ class SGLangDiffusionEngine(RayActor):
             port=port,
             nccl_port=nccl_port,
             dist_init_addr=dist_init_addr,
-            node_rank=self.rank % _nodes_per_engine(self.args),
+            node_rank=node_rank,
         )
 
         self.node_rank = server_args_dict.get("node_rank", 0)
