@@ -1,4 +1,5 @@
-"""Training with split experts matches one process under every sequence-parallel layout and expert layout."""
+"""Training with split experts matches one process under every sequence-parallel layout and expert layout; the weight
+sync sends each rank its own experts."""
 
 from tests.ci.ci_register import register_cuda_ci
 
