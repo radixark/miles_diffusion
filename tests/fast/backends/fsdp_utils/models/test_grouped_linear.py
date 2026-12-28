@@ -2,6 +2,7 @@
 
     rows sorted by group, a group may have none  --> the per-group linear, value for value
     more groups than one grouped matmul takes    --> split into calls, the same values
+    an adapter on                                --> plus each group's own scaling * B @ A update
     the groups' rows one under the other         --> the same values as the stacked weight
     a layout name it does not know               --> ValueError
 """
@@ -15,6 +16,7 @@ import torch
 
 from miles.backends.fsdp_utils.models import grouped_linear
 from miles.backends.fsdp_utils.models.grouped_linear import GroupedLinear
+from miles.backends.fsdp_utils.models.native_lora import LoraWeight
 
 
 def make_inputs(num_groups, *, in_features=8, out_features=4, seed=0):
@@ -44,6 +46,22 @@ def test_more_groups_than_one_call_takes_split_into_calls(monkeypatch):
     whole = module(rows, rows_per_group)
     monkeypatch.setattr(grouped_linear, "MAX_GROUPS_PER_CALL", 3)
     assert torch.equal(module(rows, rows_per_group), whole)
+
+
+def test_an_adapter_adds_each_groups_own_update(monkeypatch):
+    module, rows, rows_per_group = make_inputs(5)
+    generator = torch.Generator().manual_seed(1)
+    module.lora_A = LoraWeight((5, 8, 8), dtype=torch.float32, device=torch.device("cpu"))
+    module.lora_B = LoraWeight((5, 4, 8), dtype=torch.float32, device=torch.device("cpu"))
+    with torch.no_grad():
+        module.lora_A.weight.normal_(generator=generator)
+        module.lora_B.weight.normal_(generator=generator)
+    module.lora_scaling = 0.5
+    merged = module.weight + 0.5 * module.lora_B.weight @ module.lora_A.weight
+    out = module(rows, rows_per_group)
+    torch.testing.assert_close(out, per_group(rows, rows_per_group, merged))
+    monkeypatch.setattr(grouped_linear, "MAX_GROUPS_PER_CALL", 2)
+    assert torch.equal(module(rows, rows_per_group), out)
 
 
 def test_a_weight_with_the_groups_rows_one_under_the_other_computes_as_the_stacked_one():
