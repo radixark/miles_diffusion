@@ -8,6 +8,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+# Bytes of the widened weight slices ``Adapted.merged`` merges at a time.
+_MERGE_CHUNK_NBYTES = 1 << 30
+
 
 class Adapted(nn.Module):
     """Base of a module whose weights may carry adapters: ``lora_A_<weight>`` and ``lora_B_<weight>``."""
@@ -21,10 +24,19 @@ class Adapted(nn.Module):
 
     def merged(self, weight_name: str, weight: torch.Tensor, gather) -> torch.Tensor:
         """``weight``, whole or this rank's experts of it, as the forward uses it; ``gather`` completes an adapter
-        as ``weight`` was completed."""
+        as ``weight`` was completed.
+
+        A few adapters at a time: the float32 copies of a whole layer of experts take tens of GiB.
+        """
         lora_A, lora_B = (gather(getattr(self, f"lora_{half}_{weight_name}")) for half in "AB")
         by_adapter = weight.reshape(lora_B.shape[0], lora_B.shape[1], lora_A.shape[2])
-        return merge(by_adapter, lora_A, lora_B, self.lora_scaling).reshape(weight.shape)
+        merged = torch.empty_like(by_adapter)
+        widened_itemsize = torch.promote_types(by_adapter.dtype, torch.float32).itemsize
+        adapters_per_chunk = max(1, _MERGE_CHUNK_NBYTES // (by_adapter[0].numel() * widened_itemsize))
+        for start in range(0, by_adapter.shape[0], adapters_per_chunk):
+            chunk = slice(start, start + adapters_per_chunk)
+            merged[chunk] = merge(by_adapter[chunk], lora_A[chunk], lora_B[chunk], self.lora_scaling)
+        return merged.reshape(weight.shape)
 
     def adapter(self, weight_name: str) -> tuple[torch.Tensor, torch.Tensor] | None:
         """``(lora_A, lora_B)`` of a weight while the adapters are on."""
