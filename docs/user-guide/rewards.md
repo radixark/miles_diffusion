@@ -199,7 +199,7 @@ Example from `scripts/run_diffusion_grpo_sd3_geneval_pickscore_sglang.py`:
 
 Implementation: `miles/rollout/rm_hub/clap.py`.
 
-[CLAP](https://github.com/LAION-AI/CLAP) scores how well a rollout's **soundtrack** matches its prompt, for
+[CLAP](https://github.com/LAION-AI/CLAP) scores how well a rollout's **soundtrack** matches a description of its sound, for
 models that return a waveform with the video (LTX audio-video, MiniMax H3 t2va). The other built-in rewards
 only see frames; mixed with one of them (see [Combining rewards](#combining-rewards)) it gives the audio
 stream a reward of its own.
@@ -214,9 +214,21 @@ score = cos(text_emb, audio_emb)        # in [-1, 1]
 
 The waveform is averaged to mono and resampled to the model's 48 kHz. A clip longer than the model's 10 s
 window is scored on evenly spaced windows that cover it, averaged; CLAP's own handling of a long clip is a
-random crop, which would make a sample's reward change from call to call. The prompt is cut at 77 tokens,
+random crop, which would make a sample's reward change from call to call. The text is cut at 77 tokens,
 the length CLAP's text tower was trained with. A sample without a waveform is an error (its pool requires `audio`), so the reward
 cannot be used with a model that returns no audio. `tests/fast-gpu/test_clap_scorer.py` runs the real checkpoints.
+
+The text is not the prompt: an audio-video prompt mostly describes the picture and runs past the 77 tokens CLAP
+reads. It is the prompt row's `metadata.audio_caption` (`--clap-text-key`), a description of the non-speech sound
+alone, as [T2AV-Compass](https://github.com/NJU-LINK/T2AV-Compass) scores CLAP with its `audio_prompt`. Leave
+speech out of it: CLAP does not transcribe it. Every row CLAP scores needs the
+description; a row that describes no such sound leaves CLAP out of its `metadata.rm_type`.
+
+```json
+{"input": "A man walks down a wet street at night. The sound of rain accompanies the action.", "metadata": {"audio_caption": "The sound of rain accompanies the action."}}
+```
+
+`scripts/h3_multiref_compass/convert_multiref_compass.py` writes the caption for MultiRef-Compass rows.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -224,6 +236,7 @@ cannot be used with a model that returns no audio. `tests/fast-gpu/test_clap_sco
 | `--clap-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
 | `--clap-batch-size` | 8 | Batch size per actor call |
 | `--clap-model-path` | `laion/larger_clap_general` | Hugging Face repo or local path of the CLAP checkpoint |
+| `--clap-text-key` | `audio_caption` | Key of the row's metadata holding the sound description CLAP scores against |
 | `--clap-reward-colocate` | False | Seat the `--clap-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 Example, PickScore on the frames plus CLAP on the soundtrack:

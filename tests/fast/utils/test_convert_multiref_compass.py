@@ -4,6 +4,7 @@
     "@Image2 and @Image3 walk in @Video1"  ->  "<Picture 1> and <Picture 2> walk in <Video 1>"
     conditions: image a.png, image b.png, video v.mp4 (H3 numbers each type in request order)
     a prompt citing @Audio1 (no audio files in the release)  ->  no row
+    "... A piano music track supports the setting. @Image2 says, ..."  ->  audio_caption: the music sentence only
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -44,3 +45,20 @@ def test_references_are_renumbered_per_type_in_request_order():
 
 def test_a_sample_citing_a_reference_it_does_not_carry_is_dropped():
     assert converter.convert(_sample("@Image2 speaks in the voice of @Audio1"), "..") is None
+
+
+def test_the_audio_caption_keeps_the_music_and_sound_sentences_and_no_speech():
+    """CLAP scores the sound against this caption; speech and picture sentences would drown it."""
+    row = converter.convert(
+        _sample(
+            "@Image2 waves at @Image3. A soft piano music track supports the setting. @Image2 says, "
+            '"Come sit." The sound of @Image3 stepping on gravel accompanies the action. @Image2 smiles.'
+        ),
+        "..",
+    )
+
+    assert row["metadata"]["audio_caption"] == (
+        "A soft piano music track supports the setting. "
+        "The sound of the subject stepping on gravel accompanies the action."
+    )
+    assert "audio_caption" not in converter.convert(_sample('@Image2 says, "Hello."'), "..")["metadata"]
