@@ -3,13 +3,13 @@ title: Deterministic Training
 description: What --deterministic-mode covers, which attention backends it accepts, and what it deliberately does not fix.
 ---
 
-`--deterministic-mode` configures the **training actor's** forward and backward for repeatable execution with the same
-hardware, topology, software stack, and inputs. However, some argument gates are still incomplete, so configurations
-that do not support deterministic execution may still pass validation.
+`--deterministic-mode` configures the **training actor's** forward and backward, and the **rollout engines'** torch
+runtime, for repeatable execution with the same hardware, topology, software stack, and inputs. However, some argument
+gates are still incomplete, so configurations that do not support deterministic execution may still pass validation.
 
 ## What it turns on
 
-### At actor spawn (`miles/ray/actor_group.py`)
+### At actor and engine spawn (`miles/ray/actor_group.py`, `miles/ray/rollout.py`)
 
 ```bash
 NCCL_DETERMINISTIC=1
@@ -18,8 +18,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 NCCL reads its variable at `init_process_group`, which runs in the base actor's `init` before the
 deterministic setup below, and cuBLAS at the first matmul — so both go into the spawn environment rather
-than being set from Python. Both are `setdefault`, so an
-explicit value in `--train-env-vars` wins.
+than being set from Python. On the train actors both are `setdefault`, so an
+explicit value in `--train-env-vars` wins. The rollout engines get the same two variables (from the shared
+`DETERMINISTIC_SPAWN_ENV_VARS` in `miles/ray/utils.py`), plus `MILES_ROLLOUT_DETERMINISTIC=1`.
 
 `:4096:8` rather than `:16:8`: both are deterministic, but the larger workspace keeps cuBLASLt
 from being workspace-limited. Costs roughly 32 MiB per handle.
@@ -35,6 +36,16 @@ torch.use_deterministic_algorithms(True, warn_only=False)
 `warn_only=False` is load-bearing: SDPA's deterministic backward is gated on `!warnOnly` inside
 `aten`'s `attention_backward.cu`, so `warn_only=True` would silently be a no-op on the native
 backend — the most common one.
+
+### In the rollout engine (`miles/backends/sglang_diffusion_utils/sglang_diffusion_engine.py`)
+
+sglang-d has no deterministic switch of its own, so miles sets the same three torch knobs in every sglang-d
+scheduler process (one per engine GPU) before the model is built. The engine process spawns those schedulers with
+fresh imports, so a flag set in the parent would not reach them: miles wraps sglang-d's scheduler bootstrap (the hook
+rollout patch groups already use), and the wrapper enables the knobs when it sees `MILES_ROLLOUT_DETERMINISTIC=1`.
+
+Like on the training side, this governs torch-native ops only. A custom sglang-d kernel (attention, fused norms, a
+model's own Triton kernels) is opaque to it and must be deterministic on its own.
 
 ## Attention is the hard part
 
@@ -64,7 +75,8 @@ package's `flash_attn_func` with `deterministic=True`.
 
 ## What it does not cover
 
-- **Rollout determinism.** Guaranteed by sglang-d and its post-training support.
+- **sglang-d's custom kernels.** The rollout engine gets torch's deterministic flags (above); kernels outside torch's
+dispatch are sglang-d's responsibility.
 - **Train/rollout agreement.** Determinism removes run-to-run variance; it does not make the two
 forwards equal. That is a precision problem — see [Dtype Control](dtype-control.md).
 

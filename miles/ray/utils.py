@@ -27,6 +27,15 @@ NOSET_VISIBLE_DEVICES_ENV_VARS_LIST = [
     "RAY_EXPERIMENTAL_NOSET_ONEAPI_DEVICE_SELECTOR",
 ]
 
+# --deterministic-mode env for train actors and rollout engines. Must be in the process env at spawn: NCCL reads it at
+# init_process_group and cuBLAS at the first matmul, both before any miles code runs in the process.
+# :4096:8 (not :16:8) so cuBLASLt isn't workspace-limited; both are deterministic, this one avoids the perf hit.
+# ~32 MiB/handle.
+DETERMINISTIC_SPAWN_ENV_VARS = {
+    "NCCL_DETERMINISTIC": "1",
+    "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+}
+
 
 def get_physical_gpu_id():
     device = torch.cuda.current_device()

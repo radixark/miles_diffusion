@@ -15,7 +15,10 @@ import torch
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import SGLangDiffusionEngine
+from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import (
+    ROLLOUT_DETERMINISTIC_ENV,
+    SGLangDiffusionEngine,
+)
 from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
 from miles.rollout.rm_hub import create_colocated_reward_pools
@@ -43,7 +46,7 @@ from miles.utils.train_metric_utils import log_perf_data_raw
 from miles.utils.trainer_config import compute_trainer_args, compute_trainer_configs
 from miles.utils.types import Sample
 
-from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, ROLLOUT_ENGINE_GPU, Lock
+from .utils import DETERMINISTIC_SPAWN_ENV_VARS, NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, ROLLOUT_ENGINE_GPU, Lock
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -682,6 +685,8 @@ def init_rollout_engines(args, pg, all_rollout_engines):
         if rollout_merges_lora(args):
             # Merge in the train forward dtype, not fp32, to cut train/rollout consistency error.
             env_vars["SGLANG_DIFFUSION_LORA_MERGE_FP32"] = "1" if args.diffusion_forward_dtype == "fp32" else "0"
+        if args.deterministic_mode:
+            env_vars |= DETERMINISTIC_SPAWN_ENV_VARS | {ROLLOUT_DETERMINISTIC_ENV: "1"}
 
         rollout_engine = RolloutRayActor.options(
             num_cpus=num_cpus,

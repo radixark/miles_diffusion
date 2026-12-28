@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Set in the engine's spawn env under --deterministic-mode; the scheduler grandchildren inherit it.
+ROLLOUT_DETERMINISTIC_ENV = "MILES_ROLLOUT_DETERMINISTIC"
+
 
 def _to_local_gpu_id(physical_gpu_id: int) -> int:
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -43,9 +46,25 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
-def _bootstrap_scheduler_process_with_rollout_patches(spec):
-    # Re-apply patches here: the spawned scheduler grandchild re-imports modules fresh, losing the parent's patches.
-    # Patch after platform init, as bootstrap orders it; its own init call is then a no-op.
+def _enable_deterministic_rollout() -> None:
+    """Rollout-engine half of --deterministic-mode; NCCL/cuBLAS env is set at spawn (init_rollout_engines).
+
+    Like the train actor's, this only governs torch-native ops: sglang-d's custom kernels must be deterministic
+    on their own.
+    """
+    import torch
+
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    # warn_only=False: an op with no deterministic implementation fails the engine instead of silently
+    # breaking reproducibility.
+    torch.use_deterministic_algorithms(True, warn_only=False)
+    logger.info("Rollout engine scheduler: torch deterministic algorithms enabled")
+
+
+def _bootstrap_scheduler_process_for_miles(spec):
+    # The spawned scheduler grandchild re-imports modules fresh, losing the parent's patches and torch flags, so
+    # apply them here, after platform init as bootstrap orders it; its own init call is then a no-op.
     from sglang.multimodal_gen.runtime.managers.worker_bootstrap import bootstrap_scheduler_process
     from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
 
@@ -53,21 +72,23 @@ def _bootstrap_scheduler_process_with_rollout_patches(spec):
 
     initialize_current_platform()
     apply_env_selected_rollout_patches()
+    if os.environ.get(ROLLOUT_DETERMINISTIC_ENV) == "1":
+        _enable_deterministic_rollout()
     bootstrap_scheduler_process(spec)
 
 
-def _launch_server_target(server_args, apply_rollout_patches: bool = False):
+def _launch_server_target(server_args, wrap_scheduler_bootstrap: bool = False):
     # addict.Dict loses its `__frozen` attribute across spawn pickle; rebuild it.
     import addict
 
     if server_args.attention_backend_config is not None:
         server_args.attention_backend_config = addict.Dict(server_args.attention_backend_config)
 
-    if apply_rollout_patches:
-        # Rebind the scheduler entrypoint in launch_server's module so spawn pickles our patched wrapper by qualname.
+    if wrap_scheduler_bootstrap:
+        # Rebind the scheduler entrypoint in launch_server's module so spawn pickles our wrapper by qualname.
         import sglang.multimodal_gen.runtime.launch_server as _ls_mod
 
-        _ls_mod.bootstrap_scheduler_process = _bootstrap_scheduler_process_with_rollout_patches
+        _ls_mod.bootstrap_scheduler_process = _bootstrap_scheduler_process_for_miles
 
     from sglang.multimodal_gen.runtime.launch_server import launch_server
 
@@ -76,14 +97,14 @@ def _launch_server_target(server_args, apply_rollout_patches: bool = False):
 
 def launch_server_process(
     server_args: ServerArgs,
-    apply_rollout_patches: bool = False,
+    wrap_scheduler_bootstrap: bool = False,
 ) -> multiprocessing.Process:
     # use spawn to avoid potential risks of fork in terms of subthreads or CUDA.
     multiprocessing.set_start_method("spawn", force=True)
     server_args.host = server_args.host.strip("[]")
     p = multiprocessing.Process(
         target=_launch_server_target,
-        args=(server_args, apply_rollout_patches),
+        args=(server_args, wrap_scheduler_bootstrap),
     )
     p.start()
 
@@ -167,7 +188,7 @@ class SGLangDiffusionEngine(RayActor):
             logger.info("Launching sglang-d with rollout patch groups: %s", patch_groups)
         self.process = launch_server_process(
             ServerArgs.from_kwargs(**server_args_dict),
-            apply_rollout_patches=bool(patch_groups),
+            wrap_scheduler_bootstrap=bool(patch_groups) or self.args.deterministic_mode,
         )
 
         if self.node_rank == 0 and self.router_ip and self.router_port:
