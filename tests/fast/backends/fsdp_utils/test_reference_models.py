@@ -521,6 +521,22 @@ def test_lora_base_forward_restores_adapters_and_actor_gradients(tmp_path, unsha
         if actual.requires_grad:
             torch.testing.assert_close(actual.grad, expected.grad)
 
+    # ART's recompute pass stores the actor's own prediction: a reference forward there would go unread.
+    for loss_type, forwards in (("policy_loss", 2), ("art", 1)):
+        harness.args.loss_type = loss_type
+        before = model.base_model.model.forward_count.item()
+        load_actor_forward_method()(
+            harness,
+            None,
+            [],
+            microbatch_id=1,
+            optim_step_idx=1,
+            train_output_inputs=[],
+            metrics=None,
+            write_old_log_prob=True,
+        )
+        assert model.base_model.model.forward_count.item() - before == forwards, loss_type
+
 
 def test_first_forward_with_adapters_disabled_keeps_master_dtype_gradients():
     # FSDP2 fixes each group's gradient dtype at its lazy init from the parameters that require grad:
