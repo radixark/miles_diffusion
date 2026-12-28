@@ -428,7 +428,8 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--use-wandb` | flag | off | |
 | `--wandb-project` | str | – | |
-| `--wandb-group` / `--wandb-run-id` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-group` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-run-id` | str | – | Logs to the W&B run with this id, resuming it if it exists, so a job restarted from a checkpoint keeps one run. Default: a new run. |
 | `--wandb-mode` | enum | – | `online` / `offline` / `disabled`. Overrides `WANDB_MODE`. |
 | `--wandb-dir` | str | – | Defaults to `./wandb`. |
 | `--disable-wandb-random-suffix` | flag | off | Run names include a random suffix by default; pass this flag to disable it. |
