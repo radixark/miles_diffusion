@@ -377,10 +377,12 @@ all have equal rewards (`train/art_guided_frac` 0) still takes its optimizer ste
 weight decay still act), where the reference skips it. `v_old` is the trainer's prediction before the rollout's first optimizer step (the
 reference caches the rollout's own): its hooks ask (`LossHooks.recompute_old`) for the no-grad pass over the later
 steps' pairs that `--diffusion-recompute-old-log-prob` runs for Flow-GRPO, and the formula stores it there. It
-needs an `ode` rollout from the actor's weights with every step trained through `sde_window`, no reference
-model, plain `--micro-batch-size` without a shape strategy, at most 2 optimizer steps per rollout, at least 2
+needs an `ode` rollout from the actor's weights with every step trained through `sde_window`, no KL term,
+plain `--micro-batch-size` without a shape strategy, at most 2 optimizer steps per rollout, at least 2
 samples per prompt split evenly over those steps, and the contiguous DP split with whole prompts per rank; it
-does not run under `train_diffusion_async.py`. On multi-stream audio-video families (`ltx_av`, `h3` `t2va`), pass
+does not run under `train_diffusion_async.py`. `--diffusion-art-reference-mse-beta` with `--ref-mode lora_base`
+or `ref` adds the MSE to the reference model's velocity to every pair's loss, a masked pair's too, as the
+reference's `reference_mse_beta` does. On multi-stream audio-video families (`ltx_av`, `h3` `t2va`), pass
 `--stream-mode separate` to compute an independent `G_s(c)`, guidance check, and trust-region mask per supervised
 stream (logged under `art_*_<stream>`), or `--stream-mode flatten` to concatenate supervised streams into one `joint`
 view sharing a single scalar reward, a single `has_guidance` flag, and a single joint trust-region `masked` boolean

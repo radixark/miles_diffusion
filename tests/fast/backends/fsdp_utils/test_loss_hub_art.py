@@ -10,6 +10,7 @@
         v == v_old + d (later steps)        sigma mean((G + d)^2)      gradient 2 sigma (G + d) / D
         SDE-step KL >= delta and outward    masked: no loss, no gradient
         prompt without guidance             no loss, no gradient; the pair still counts in the mean
+    + --diffusion-art-reference-mse-beta * mean((v - v_ref)^2) for every pair, a masked one's too
     SDE-step KL = KL per element of the two velocities' FlowSdeStepBackend steps at noise level 0.8
 """
 
@@ -166,7 +167,17 @@ def _batch(step, *, with_velocity_old=True):
     return batch
 
 
-def _loss(step, velocity, *, batch=None, metrics=None, mask_threshold=math.inf, **kwargs):
+def _loss(
+    step,
+    velocity,
+    *,
+    batch=None,
+    metrics=None,
+    mask_threshold=math.inf,
+    reference_mse_beta=0.0,
+    ref_pred=None,
+    **kwargs,
+):
     """The formula on ``step``'s pairs; no pair is masked unless the test sets the trust region."""
     nan = torch.full((4,), math.nan)
     return art_loss_formula(
@@ -177,6 +188,7 @@ def _loss(step, velocity, *, batch=None, metrics=None, mask_threshold=math.inf, 
                 stream_views=build_stream_views((STREAM,)),
                 fsdp_supervised_streams=[STREAM],
                 diffusion_art_mask_threshold=mask_threshold,
+                diffusion_art_reference_mse_beta=reference_mse_beta,
             ),
             device=torch.device("cpu"),
         ),
@@ -186,7 +198,7 @@ def _loss(step, velocity, *, batch=None, metrics=None, mask_threshold=math.inf, 
         ),
         new_pred={STREAM: velocity, OTHER: nan},
         old_pred=None,
-        ref_pred=None,
+        ref_pred=ref_pred,
         metrics=_metrics() if metrics is None else metrics,
         optim_step_idx=0,
         train_output_inputs=[],
@@ -294,6 +306,25 @@ def test_a_pair_of_a_prompt_without_guidance_trains_nothing_and_still_counts(ste
     logged = metrics.reduce()
     assert logged["loss"] == pytest.approx(loss.item() / 4)
     assert logged["art_guided_frac"] == 0.75
+
+
+def test_the_anchor_to_the_reference_model_also_holds_a_masked_pair(step):
+    """Half way along the guidance every pair still moves outward, so a zero threshold leaves the anchor alone."""
+    velocity = step.velocity_old - 0.5 * step.guidance
+    reference = {STREAM: velocity - 0.5, OTHER: torch.full((4,), math.nan)}
+    metrics = _metrics()
+
+    masked = _loss(step, velocity, mask_threshold=1e-12, reference_mse_beta=0.1, ref_pred=reference, metrics=metrics)
+
+    torch.testing.assert_close(masked, torch.tensor(0.1 * 4 * 0.25))
+    logged = metrics.reduce()
+    assert logged["art_masked_frac"] == 1 and logged["art_reference_mse"] == pytest.approx(0.25)
+    torch.testing.assert_close(
+        _loss(step, velocity, reference_mse_beta=0.1, ref_pred=reference),
+        _loss(step, velocity) + torch.tensor(0.1 * 4 * 0.25),
+    )
+    with pytest.raises(ValueError, match="--ref-mode"):
+        _loss(step, velocity, reference_mse_beta=0.1)
 
 
 def test_debug_mode_compares_v_old_with_the_engines_velocity(step):
@@ -448,6 +479,7 @@ def test_converted_pairs_run_through_the_hooks_in_the_trunks_order():
             n_samples_per_prompt=2,
             num_steps_per_rollout=2,
             diffusion_art_mask_threshold=MASK_THRESHOLD,
+            diffusion_art_reference_mse_beta=0.0,
             diffusion_adv_clip_max=5.0,
             diffusion_guidance_scale=1.0,
             diffusion_true_cfg_scale=None,

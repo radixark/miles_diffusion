@@ -2,7 +2,8 @@
 
     rollout       ──► every stream ode, every step a train pair (sde_window over all --diffusion-num-steps, no
                       window range), sampled with the actor's weights
-    train         ──► no reference model, no --diffusion-recompute-old-log-prob (the loss hooks ask for the pass),
+    train         ──► no KL term, a reference model exactly with --diffusion-art-reference-mse-beta > 0, no
+                      --diffusion-recompute-old-log-prob (the loss hooks ask for the pass),
                       plain --micro-batch-size, no shape strategy
     layout        ──► at most 2 optimizer steps per rollout, contiguous DP split, prompts divisible by the DP
                       ranks, >= 2 samples per prompt and divisible by --num-steps-per-rollout, a rollout's
@@ -35,6 +36,8 @@ def _args(**overrides):
         diffusion_num_sde_steps=4,
         rollout_weights="actor",
         ref_mode="none",
+        diffusion_kl_beta={"visual": 0.0},
+        diffusion_art_reference_mse_beta=0.0,
         diffusion_recompute_old_log_prob=False,
         micro_batch_size_sample=None,
         diffusion_shape_strategy_path=None,
@@ -63,6 +66,9 @@ def _args(**overrides):
             "diffusion_sde_window_range": "0,3",
             "diffusion_num_sde_steps": 2,
         },
+        # The anchor to the reference model, through the actor's LoRA base or a loaded one.
+        {"diffusion_art_reference_mse_beta": 1e-3, "ref_mode": "lora_base"},
+        {"diffusion_art_reference_mse_beta": 1e-3, "ref_mode": "ref"},
         # What neither runs the art loss nor trains is not held to its layout.
         {"loss_type": "policy_loss", "diffusion_sde_type": {"visual": "sde"}},
         {"debug_rollout_only": True, "diffusion_sde_type": {"visual": "sde"}},
@@ -104,7 +110,10 @@ def test_valid_art_args_pass_unchanged(overrides):
             "sde_window.*random_step_subset_and_return_last",
         ),
         ({"rollout_weights": "ema"}, "drop --use-ema and --rollout-weights ema"),
-        ({"ref_mode": "lora_base"}, "uses no reference model"),
+        ({"ref_mode": "lora_base"}, "go together, got 0.0 and lora_base"),
+        ({"diffusion_art_reference_mse_beta": 1e-3}, "go together, got 0.001 and none"),
+        ({"diffusion_art_reference_mse_beta": -1e-3, "ref_mode": "lora_base"}, "finite and >= 0, got -0.001"),
+        ({"diffusion_kl_beta": {"visual": 0.1}, "ref_mode": "lora_base"}, "has no KL term"),
         ({"diffusion_recompute_old_log_prob": True}, "drop --diffusion-recompute-old-log-prob"),
         ({"micro_batch_size_sample": 2}, "use --micro-batch-size, without"),
         ({"diffusion_shape_strategy_path": "strategies.by_resolution"}, "without --diffusion-shape-strategy-path"),
