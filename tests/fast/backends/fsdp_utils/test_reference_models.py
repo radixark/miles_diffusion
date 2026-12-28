@@ -5,6 +5,7 @@
                            +-> teacher (LoRA) -----------no_grad--/   runs first, when prepare asks for it
     two components         ---> select the matching role component
     LoRA base reference    ---> disable adapter ---> adapters and their gradients back on the actor
+    native LoRA base       ---> reference and teacher through the native model's disable_adapter, adapters back on
     LoRA base teacher      ---> disable adapter, eval mode ---> the loaded teacher's prediction, bit for bit
     FSDP2 kept-gathered    ---> lora_base forward ---> next step still trains the adapters
     FSDP2 mixed precision  ---> lazy init at load ---> fp32 adapter gradients whatever runs first
@@ -119,6 +120,7 @@ def make_model_loader_args():
         gradient_checkpointing=False,
         offload_train=False,
         fsdp_frozen_params_in_forward_dtype=False,
+        lora_implementation="peft",
     )
 
 
@@ -806,6 +808,39 @@ def test_a_teacher_request_without_a_teacher_is_rejected():
     harness, _, _, _ = _teacher_harness(3.0, with_teacher=False)
     with pytest.raises(ValueError, match="--teacher-load"):
         _run_forward(harness)
+
+
+@pytest.mark.parametrize("stage", ["reference", "teacher"])
+def test_a_native_lora_base_forward_runs_the_base_and_turns_the_adapters_back_on(unsharded_model_loader, stage):
+    """The actor turns a native model's adapters off through the disable_adapter PEFT models have."""
+    parallel, _ = unsharded_model_loader
+    args, inputs = make_model_loader_args(), torch.ones(2, 3)
+    lora = dict(lora_rank=1, lora_alpha=1, lora_target_modules=["proj"], lora_init_weights="kaiming-uniform", seed=0)
+    vars(args).update(lora_implementation="native", **lora)
+    actor = model_loader.load_fsdp_models(
+        args, TinyBackend(), TinyPipelineConfig(), parallel, checkpoint_path="actor", trainable=True
+    )
+    model = actor["transformer"]
+    with torch.no_grad():
+        model.block.proj.lora_B.weight.fill_(0.5)
+        base = TinyComponent()
+        base.block.proj.weight.copy_(model.block.proj.weight)
+        target, adapted = base(inputs), model(inputs)
+    assert not torch.equal(target, adapted)
+    harness, observed = make_actor_forward_harness(
+        actor,
+        {},
+        "transformer",
+        inputs,
+        "lora_base" if stage == "reference" else "none",
+        teacher_is_lora_base=stage == "teacher",
+    )
+    if stage == "teacher":
+        observed["extra_stages"]["teacher"] = harness.loss_hooks.prepare(None, []).actor
+    _run_forward(harness, reshard_model=lambda model: None).backward()
+    torch.testing.assert_close(observed["ref_pred" if stage == "reference" else "teacher_pred"], target)
+    torch.testing.assert_close(observed["new_pred"], adapted)
+    assert model.block.proj.lora_enabled and model.block.proj.lora_B.weight.grad is not None
 
 
 def test_a_lora_base_teacher_predicts_what_the_loaded_teacher_predicts(tmp_path, unsharded_model_loader):

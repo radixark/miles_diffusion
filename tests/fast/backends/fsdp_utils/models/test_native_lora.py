@@ -11,6 +11,7 @@
     forward                lora_B zero --> the base output, bit for bit; else the merged weights' output, gradients
                            reaching the adapters alone; disable_adapter --> the base, and back on after
     merge                  float32, rounded once, the same in any run of groups, in the layout the weight is stored
+    weight sync            each adapted weight leaves merged under its own name, the adapters themselves never
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -24,6 +25,8 @@ import torch
 from peft import LoraConfig
 from torch import nn
 
+from miles.backends.fsdp_utils import hf_weight_iterator
+from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.fsdp_utils.model_loader import lora_config_from_args
 from miles.backends.fsdp_utils.models.grouped_linear import GroupedLinear
 from miles.backends.fsdp_utils.models.native_lora import (
@@ -228,3 +231,20 @@ def test_a_merge_keeps_the_layout_the_module_stores_its_weight_in():
             module.lora_B.weight.normal_(generator=torch.Generator().manual_seed(2))
     assert merged(concatenated).shape == (24, 16)
     assert torch.equal(merged(concatenated), merged(stacked).flatten(0, 1))
+
+
+def test_the_weight_sync_sends_each_adapted_weight_merged(monkeypatch):
+    monkeypatch.setattr(hf_weight_iterator, "gather_full_param", lambda param, async_op=False: param.detach())
+    block = adapt(make_block())
+    randomize_lora_B(block)
+    args = Namespace(update_weight_buffer_size=1 << 30)
+    sent = dict(
+        pair
+        for unit in FSDPHfWeightIterator(args, block, diffusion_model_family=None)._iter_hf_param_units()
+        for pair in unit
+    )
+    assert set(sent) == {"proj.weight", "proj.bias", "experts.weight", "norm.weight", "norm.bias"}
+    for name in ("proj", "experts"):
+        module = getattr(block, name)
+        assert torch.equal(sent[f"{name}.weight"], merged(module, max_bytes=1))
+    assert torch.equal(sent["proj.bias"], block.proj.bias)

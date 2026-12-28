@@ -2,7 +2,8 @@
 
     the index's files, or the single file                 --> every rank on meta --> dcp.load of its own shards
     a variant file beside them, a tensor the model lacks  --> not read
-    listed file missing / LoRA                            --> rank 0 loads and broadcasts, decided before building
+    listed file missing / PEFT LoRA                       --> rank 0 loads and broadcasts, decided before building
+    native LoRA                                           --> every rank reads the base, the adapters valued after
     a module read from another checkpoint component       --> both backend calls take the component, on either path;
                                                               the model is keyed by the module
     files only some ranks see, files that lack a tensor   --> ValueError on every rank (never a silent fallback)
@@ -34,6 +35,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from miles.backends.fsdp_utils import checkpoint, model_loader
 from miles.backends.fsdp_utils.model_backend import diffusers_weight_files
+from miles.backends.fsdp_utils.models.native_lora import LoraLinear
 
 BROADCAST_VALUE = 0.75
 
@@ -86,6 +88,8 @@ def load(
     holds=lambda condition, **_: condition,
     backend_cls=None,
     use_lora=False,
+    lora_implementation="peft",
+    lora_settings=None,
     hf_checkpoint_components=None,
     frozen_params_in_forward_dtype=None,
     **kwargs,
@@ -103,6 +107,8 @@ def load(
         parallel = SimpleNamespace(get_mesh=lambda name: mesh, get_optional_mesh=lambda name: None)
         args, backend = make_model_loader_args(), (backend_cls or FileBackend)()
         args.use_lora = use_lora
+        args.lora_implementation = lora_implementation
+        vars(args).update(lora_settings or {})
         if frozen_params_in_forward_dtype is not None:
             args.fsdp_frozen_params_in_forward_dtype = True
             args.diffusion_forward_dtype = frozen_params_in_forward_dtype
@@ -194,6 +200,33 @@ def test_a_module_is_read_from_the_checkpoint_component_named_for_it(tmp_path, m
         assert torch.equal(weight, saved_weight("transformer_ref").float())
     else:
         assert materialize_requests == [True] and len(broadcasts) == 1
+
+
+def test_native_lora_reads_the_base_on_every_rank_and_values_the_adapters_after(tmp_path, monkeypatch):
+    save_checkpoint(tmp_path)
+    models, materialize_requests, broadcasts = load(
+        monkeypatch,
+        tmp_path,
+        use_lora=True,
+        lora_implementation="native",
+        lora_settings=dict(
+            lora_rank=2, lora_alpha=2, lora_target_modules=["proj"], lora_init_weights="gaussian", seed=0
+        ),
+        trainable=True,
+    )
+    assert materialize_requests == [False, False] and broadcasts == []
+    for component, model in models.items():
+        proj = model.block.proj
+        assert isinstance(proj, LoraLinear)
+        assert torch.equal(proj.weight.to_local(), saved_weight(component).float())
+        assert not proj.lora_B.weight.to_local().any() and proj.lora_A.weight.to_local().abs().sum() > 0
+        assert [name for name, parameter in model.named_parameters() if parameter.requires_grad] == [
+            "block.proj.lora_A.weight",
+            "block.proj.lora_B.weight",
+        ]
+        torch.testing.assert_close(
+            model(torch.ones(2, 3)), (torch.ones(2, 3) @ saved_weight(component).float().T).tanh()
+        )
 
 
 def remove_a_listed_file(path):
