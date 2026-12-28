@@ -162,7 +162,7 @@ def _parse_cond_kwargs(
             data.get("audio_encoder_attention_mask"), deserialize_func=deserialize_func
         ),
         pooled_projections=_parse_tensor_or_list(data.get("pooled_projections"), deserialize_func=deserialize_func),
-        h3_packed_layout=_parse_h3_packed_layout(data.get("h3_packed_layout"), deserialize_func=deserialize_func),
+        h3_packed_layout=_parse_tensor_dict(data.get("h3_packed_layout"), deserialize_func=deserialize_func),
         h3_token_tags=_deserialize_optional_tensor(data.get("h3_token_tags"), deserialize_func=deserialize_func),
         h3_reference_visual=_deserialize_optional_tensor(
             data.get("h3_reference_visual"), deserialize_func=deserialize_func
@@ -172,6 +172,7 @@ def _parse_cond_kwargs(
         ),
         h3_reference_visual_timestep=data.get("h3_reference_visual_timestep"),
         h3_reference_audio_timestep=data.get("h3_reference_audio_timestep"),
+        magi2_packed_sequence=_parse_tensor_dict(data.get("magi2_packed_sequence"), deserialize_func=deserialize_func),
         pos=deserialize_func(data.get("pos")),
         mask=deserialize_func(data.get("mask")),
         text_ids=deserialize_func(data.get("text_ids")),
@@ -192,7 +193,7 @@ def _deserialize_optional_tensor(value, *, deserialize_func):
     return value
 
 
-def _parse_h3_packed_layout(value, *, deserialize_func):
+def _parse_tensor_dict(value, *, deserialize_func):
     if value is None:
         return None
     if not isinstance(value, dict):

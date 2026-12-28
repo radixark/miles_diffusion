@@ -2391,6 +2391,20 @@ def rollout_merges_lora(args) -> bool:
     return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
 
 
+def validate_native_lora_args(args, train_pipeline_config_cls) -> None:
+    """A model that merges its adapters itself is no PEFT model, and its engine gets merged weights only."""
+    if not (args.use_lora and train_pipeline_config_cls.merges_lora_in_forward):
+        return
+    name = train_pipeline_config_cls.__name__
+    # A --debug-rollout-only run, which has turned --colocate off by now, syncs nothing.
+    if rollout_merges_lora(args) and not args.debug_rollout_only:
+        raise ValueError(f"{name} syncs its LoRA merged: drop --lora-ipc-weight-sync and pass --colocate")
+    if args.teacher_from_lora_base:
+        raise ValueError(f"--teacher-from-lora-base runs a PEFT base, which {name} has none of; drop the flag")
+    if args.lora_init_weights not in ("gaussian", "kaiming-uniform"):
+        raise ValueError(f"{name} takes --lora-init-weights gaussian or kaiming-uniform, got {args.lora_init_weights}")
+
+
 def validate_offload_rollout_drop_weights_args(args) -> None:
     # A --debug-rollout-only run never puts its engines to sleep.
     if not args.offload_rollout_drop_weights or args.debug_rollout_only:
@@ -2593,7 +2607,7 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
-def validate_frozen_params_in_forward_dtype_args(args) -> None:
+def validate_frozen_params_in_forward_dtype_args(args, train_pipeline_config_cls) -> None:
     if not args.fsdp_frozen_params_in_forward_dtype:
         return
     if not args.use_lora and args.ref_load is None and args.teacher_load is None:
@@ -2608,7 +2622,8 @@ def validate_frozen_params_in_forward_dtype_args(args) -> None:
             "--fsdp-frozen-params-in-forward-dtype casts frozen parameters down from an fp32 master, got "
             f"--fsdp-master-dtype {args.fsdp_master_dtype}"
         )
-    if args.use_lora and not args.train_only and not rollout_merges_lora(args):
+    merges_as_stored = args.use_lora and not args.train_only and not rollout_merges_lora(args)
+    if merges_as_stored and not train_pipeline_config_cls.merges_lora_in_forward:
         raise ValueError(
             "--fsdp-frozen-params-in-forward-dtype: this weight sync merges the adapters into the base weights in "
             "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
@@ -3302,7 +3317,7 @@ def miles_validate_args(args):
 
     validate_sp_args(args)
     validate_hybrid_shard_args(args)
-    validate_expert_parallel_args(args)
+    validate_expert_parallel_args(args, cfg_cls)
     validate_attention_output_cache_args(args, cfg_cls)
 
     # Offload defaults on under --colocate; an explicit --no-offload-* is kept.
@@ -3462,7 +3477,8 @@ def miles_validate_args(args):
     validate_art_args(args)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights
-    validate_frozen_params_in_forward_dtype_args(args)
+    validate_native_lora_args(args, cfg_cls)
+    validate_frozen_params_in_forward_dtype_args(args, cfg_cls)
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:

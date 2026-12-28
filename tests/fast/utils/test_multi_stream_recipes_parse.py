@@ -9,6 +9,7 @@ and validated as train_diffusion.py does.
     its --reference renders           train nothing; the audio is rolled out as ode next to the video
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     MiniMax H3 Ref2VA Flow-GRPO       video trained, scored by a colocated DOVER++; audio rolled out as ode
+    MAGI-2 Ref2VA DiffusionART-Flash  video trained, scored by a colocated DOVER++; audio rolled out as ode
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -88,6 +89,21 @@ def test_h3_ref2va_flow_grpo_trains_the_video_on_a_colocated_dover_reward(monkey
     assert args.diffusion_log_prob_weight is None
     # Every GPU is in the colocated placement group: a reward pool outside it would never be placed.
     assert args.rm_type == "dover" and args.dover_reward_colocate
+
+
+def test_magi2_ref2va_art_trains_the_video_on_a_colocated_dover_reward(monkeypatch):
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_art_magi2_ref2va_8gpu",
+        execute_args=(Path("/rows"), "/dover.pth"),
+        rollout_batch_size=8,
+    )
+    assert args.forward_extra_streams == ["audio"]
+    assert args.fsdp_supervised_streams == ["visual"]
+    assert args.diffusion_step_strategy_path.endswith("random_step_subset_and_return_last")
+    assert (args.diffusion_num_sde_steps, args.diffusion_sde_window_range) == (2, "0,4")
+    assert args.rm_type == "dover" and args.dover_reward_colocate
+    assert args.lr == 3e-4
 
 
 @pytest.mark.parametrize(

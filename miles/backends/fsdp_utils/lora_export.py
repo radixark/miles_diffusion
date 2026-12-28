@@ -35,7 +35,7 @@ def convert_lora_state(flat) -> dict:
         if "lora_" not in name:
             continue
         if not name.startswith(DCP_PREFIX):
-            raise ValueError(f"unexpected LoRA key layout: {name}")
+            raise ValueError(f"unexpected LoRA key layout, only PEFT's can be exported: {name}")
         out["transformer." + name.removeprefix(DCP_PREFIX).replace(".default.", ".")] = tensor.contiguous()
     if not out:
         raise ValueError("checkpoint holds no LoRA tensors")

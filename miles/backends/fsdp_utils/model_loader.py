@@ -34,11 +34,14 @@ def load_fsdp_models(
         component = args.hf_checkpoint_components[module_name]
         # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
         use_lora = lora_adapter_paths is not None or (trainable and args.use_lora)
+        # A family's own LoRA has no values until the model is sharded, so the base is read as without LoRA.
+        native_lora = model_backend.native_lora if use_lora else None
+        reads_files = native_lora is not None or not use_lora
         safetensors_files = (
-            None if use_lora else model_backend.safetensors_files(component, checkpoint_path=checkpoint_path)
+            model_backend.safetensors_files(component, checkpoint_path=checkpoint_path) if reads_files else None
         )
         # Decided before building, on every rank alike: ranks that see the files while others do not raise together.
-        if not use_lora and not checkpoint.holds_on_every_rank(
+        if reads_files and not checkpoint.holds_on_every_rank(
             safetensors_files is not None,
             what=f"the safetensors files of {component} under {checkpoint_path} are seen",
         ):
@@ -62,7 +65,21 @@ def load_fsdp_models(
                 model_backend.enable_attention_output_cache(
                     model, max_nbytes=int(args.gradient_checkpointing_attention_output_cache_gib * 2**30)
                 )
-        if lora_adapter_paths is not None:
+        if native_lora is not None:
+            if lora_adapter_paths is not None:
+                raise ValueError(
+                    f"{module_name} has its own LoRA, which does not read PEFT adapters: --lora-adapter-path"
+                )
+            if safetensors_files is None:
+                raise FileNotFoundError(f"LoRA on {module_name} reads its base from safetensors files on every rank")
+            native_lora.add_lora(
+                model,
+                rank=args.lora_rank,
+                alpha=args.lora_alpha,
+                targets=tuple(args.lora_target_modules),
+                dtype=master_dtype,
+            )
+        elif lora_adapter_paths is not None:
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
@@ -96,7 +113,11 @@ def load_fsdp_models(
             args=args,
         )
         if safetensors_files is not None:
-            checkpoint.load_safetensors_to_fsdp(model, safetensors_files, cpu_offload=cpu_offload)
+            checkpoint.load_safetensors_to_fsdp(
+                model, safetensors_files, cpu_offload=cpu_offload, checkpoint_name=model_backend.checkpoint_name
+            )
+            if native_lora is not None:
+                native_lora.init_lora(model, seed=args.seed, init_weights=args.lora_init_weights)
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state

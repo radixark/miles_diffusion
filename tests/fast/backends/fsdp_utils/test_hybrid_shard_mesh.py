@@ -108,6 +108,18 @@ def test_expert_parallel_weight_sync_accepts(ep_size, colocate, gpus_per_engine,
     validate_expert_parallel_args(args)
 
 
+# A family whose engine splits the experts over all its GPUs needs them split alike, also at --expert-parallel-size 1.
+@pytest.mark.parametrize("ep_size, gpus_per_engine, accepted", [(1, 8, False), (1, 1, True), (4, 4, True)])
+def test_an_engine_that_splits_experts_wants_the_same_split(ep_size, gpus_per_engine, accepted):
+    args = expert_parallel_args(ep_size, colocate=True, gpus_per_engine=gpus_per_engine)
+    family = Namespace(engine_splits_experts=True)
+    if accepted:
+        validate_expert_parallel_args(args, family)
+    else:
+        with pytest.raises(ValueError, match="--expert-parallel-size 1 must equal --rollout-num-gpus-per-engine 8"):
+            validate_expert_parallel_args(args, family)
+
+
 def test_mesh_axes():
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"

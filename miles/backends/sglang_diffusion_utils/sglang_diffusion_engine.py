@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import multiprocessing
 import os
+import secrets
 import time
 from typing import TYPE_CHECKING
 
@@ -56,6 +57,19 @@ def _bootstrap_scheduler_process_with_rollout_patches(spec):
     bootstrap_scheduler_process(spec)
 
 
+def _launch_server_module():
+    """The module whose ``launch_server`` runs: newer sglang-diffusion moved it and left a shim at the old path."""
+    import importlib
+
+    path = "sglang.multimodal_gen.runtime"
+    try:
+        return importlib.import_module(f"{path}.entrypoints.launch_server")
+    except ModuleNotFoundError as error:
+        if error.name != f"{path}.entrypoints.launch_server":
+            raise
+        return importlib.import_module(f"{path}.launch_server")
+
+
 def _launch_server_target(server_args, apply_rollout_patches: bool = False):
     # addict.Dict loses its `__frozen` attribute across spawn pickle; rebuild it.
     import addict
@@ -63,15 +77,12 @@ def _launch_server_target(server_args, apply_rollout_patches: bool = False):
     if server_args.attention_backend_config is not None:
         server_args.attention_backend_config = addict.Dict(server_args.attention_backend_config)
 
+    launch_server_module = _launch_server_module()
     if apply_rollout_patches:
         # Rebind the scheduler entrypoint in launch_server's module so spawn pickles our patched wrapper by qualname.
-        import sglang.multimodal_gen.runtime.launch_server as _ls_mod
+        launch_server_module.bootstrap_scheduler_process = _bootstrap_scheduler_process_with_rollout_patches
 
-        _ls_mod.bootstrap_scheduler_process = _bootstrap_scheduler_process_with_rollout_patches
-
-    from sglang.multimodal_gen.runtime.launch_server import launch_server
-
-    launch_server(server_args)
+    launch_server_module.launch_server(server_args)
 
 
 def launch_server_process(
@@ -122,6 +133,7 @@ class SGLangDiffusionEngine(RayActor):
         self.args = args
         self.rank = rank
         self.base_gpu_id = base_gpu_id
+        self._admin_api_key = None
 
     def init(self, dist_init_addr, port, nccl_port, host=None, node_rank=0):
         self.router_ip = self.args.sglang_router_ip
@@ -150,6 +162,7 @@ class SGLangDiffusionEngine(RayActor):
             node_rank=node_rank,
         )
 
+        self._admin_api_key = server_args_dict.get("admin_api_key")
         self.node_rank = server_args_dict.get("node_rank", 0)
         self.server_host = server_args_dict["host"]
         self.server_port = server_args_dict["port"]
@@ -214,7 +227,9 @@ class SGLangDiffusionEngine(RayActor):
             return
 
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        # An engine started with an admin key refuses weight updates and sleep requests without it.
+        auth = {"headers": {"Authorization": f"Bearer {self._admin_api_key}"}} if self._admin_api_key else {}
+        response = requests.post(url, json=payload or {}, **auth)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -409,6 +424,10 @@ def _compute_server_args(args, host, port, nccl_port, dist_init_addr=None, node_
     for attr in dataclasses.fields(ServerArgs):
         if hasattr(args, f"sglang_{attr.name}") and attr.name not in kwargs:
             kwargs[attr.name] = getattr(args, f"sglang_{attr.name}")
+
+    # Engines that take the key refuse weight updates and sleep requests without one.
+    if "admin_api_key" in kwargs and kwargs["admin_api_key"] is None:
+        kwargs["admin_api_key"] = os.environ.get("SGLANG_ADMIN_API_KEY") or secrets.token_urlsafe(32)
 
     if args.use_output_store:
         kwargs.update(sglang_output_store_server_args(args, local_hostname=host.strip("[]")))

@@ -92,6 +92,8 @@ class TrainPipelineConfig(abc.ABC):
     # The streams the trained forward reads besides the primary one; the engine rolls them out next to it.
     forward_extra_streams: tuple[str, ...] = ()
     lora_target_modules: list[str] = ["to_q", "to_k", "to_v", "to_out.0"]
+    # The forward uses each weight merged with its adapters, as the weight sync sends it.
+    merges_lora_in_forward: bool = False
     optimizer_state_allowed_missing: list[str] = []
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
     hf_ckpt_name_patterns: tuple[str, ...] = ()
@@ -102,6 +104,8 @@ class TrainPipelineConfig(abc.ABC):
     resolution_granularity: int | None = None
     # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
     supports_mixed_num_frames: bool = False
+    # The rollout engine splits the experts over all of its GPUs, also when the trainer keeps them whole.
+    engine_splits_experts: bool = False
     # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
     attention_output_cache_backends: tuple[str, ...] = ()
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).

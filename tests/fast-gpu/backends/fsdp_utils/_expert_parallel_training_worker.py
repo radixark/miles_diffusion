@@ -114,6 +114,8 @@ class TinyMoE(nn.Module):
 class TinyBackend:
     """Builds the model from a seed on rank 0, or from ``files`` on every rank."""
 
+    native_lora = None
+
     def __init__(self, attention_dtype, files=None):
         self.attention_dtype = attention_dtype
         self.files = files
@@ -127,6 +129,9 @@ class TinyBackend:
 
     def safetensors_files(self, component, *, checkpoint_path):
         return self.files
+
+    def checkpoint_name(self, name):
+        return name
 
     def enable_gradient_checkpointing(self, model):
         model.gradient_checkpointing = True

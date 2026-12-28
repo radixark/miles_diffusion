@@ -217,9 +217,9 @@ def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_r
     )
     vars(args).update(run)
     if message is None:
-        validate_frozen_params_in_forward_dtype_args(args)
+        validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
     else:
         with pytest.raises(ValueError, match=message):
-            validate_frozen_params_in_forward_dtype_args(args)
+            validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
     args.fsdp_frozen_params_in_forward_dtype = False
-    validate_frozen_params_in_forward_dtype_args(args)
+    validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
