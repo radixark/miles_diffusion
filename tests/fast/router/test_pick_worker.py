@@ -15,8 +15,10 @@ from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
+import asyncio
 from argparse import Namespace
 
+import httpx
 from starlette.testclient import TestClient
 
 from miles.router.router import MilesRouter
@@ -58,3 +60,16 @@ def test_empty_pool_returns_503():
     router = _router()
     with TestClient(router.app) as client:
         assert client.get("/pick_worker_for_request").status_code == 503
+
+
+def test_a_running_generation_does_not_fail_the_health_check():
+    """One engine at concurrency 1 gives the proxy a single connection, which a clip holds for its whole generation."""
+
+    class OneConnection(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise httpx.PoolTimeout("the one connection is in use")
+
+    router = _router()
+    router.client = httpx.AsyncClient(transport=OneConnection())
+    router.health_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    assert asyncio.run(router._check_worker_health("http://a:1")) == ("http://a:1", True)
