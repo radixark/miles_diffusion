@@ -8,7 +8,7 @@ and ``redistribute`` on a 1-rank mesh trips an assert (so world_size==1 falls ba
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 
 def gather_full_param(param: torch.Tensor, *, async_op: bool = False) -> torch.Tensor:
@@ -27,3 +27,16 @@ def gather_full_param(param: torch.Tensor, *, async_op: bool = False) -> torch.T
         placements=[Replicate()] * full.device_mesh.ndim,
         async_op=async_op,
     ).to_local()
+
+
+def is_expert_parallel(param: torch.Tensor) -> bool:
+    """Whether ``param`` is a stacked expert parameter split over expert-parallel ranks."""
+    return isinstance(param, DTensor) and "ep" in (param.device_mesh.mesh_dim_names or ())
+
+
+def gather_expert_parallel_share(param: DTensor, *, async_op: bool = False) -> torch.Tensor:
+    """This rank's expert-parallel share of a stacked expert parameter, all-gathered on CUDA over its other mesh
+    dimensions. The colocated rollout engine rank holds the same share."""
+    share = param.cuda()
+    placements = [Shard(0) if name == "ep" else Replicate() for name in share.device_mesh.mesh_dim_names]
+    return share.redistribute(placements=placements, async_op=async_op).to_local()

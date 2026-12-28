@@ -146,7 +146,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
-| `--expert-parallel-size` | int | `1` | Splits each MoE layer's experts over this many ranks; tokens travel to their experts. Needs a model whose experts are a `StackedExperts`. With `--expert-fsdp-size`, must divide the world size. |
+| `--expert-parallel-size` | int | `1` | Splits each MoE layer's experts over this many ranks; tokens travel to their experts. Needs a model whose experts are a `StackedExperts`. With `--expert-fsdp-size`, must divide the world size. With rollout engines it needs `--colocate` and equals `--rollout-num-gpus-per-engine`: each GPU sends its engine rank the experts it trains. |
 | `--expert-fsdp-size` | int | `1` | Shards each expert-parallel rank's experts over this many ranks, as FSDP does; the ranks left over by it and `--expert-parallel-size` hold whole copies of the experts. Independent of `--dp-replicate-size`. |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). The ring degree is SP ÷ this. |
