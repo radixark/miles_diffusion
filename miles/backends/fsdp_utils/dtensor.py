@@ -11,6 +11,11 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate
 
 
+def to_local(tensor: torch.Tensor) -> torch.Tensor:
+    """This rank's shard of a DTensor; any other tensor as it is."""
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
 def gather_full_param(param: torch.Tensor, *, async_op: bool = False) -> torch.Tensor:
     """Materialize a (possibly FSDP2-sharded) param to a full local tensor on CUDA.
 
