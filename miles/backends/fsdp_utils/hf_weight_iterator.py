@@ -6,7 +6,7 @@ import torch
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from miles.backends.fsdp_utils.adaptations import get_param_transform
-from miles.backends.fsdp_utils.dtensor import gather_expert_parallel_share, gather_full_param, is_expert_parallel
+from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.fsdp_utils.mixed_precision import parse_dtype_from_str
 from miles.backends.fsdp_utils.models.native_lora import Adapted
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
@@ -25,11 +25,6 @@ def to_hf_name(train_name: str) -> str:
     """
     name = train_name.removeprefix("base_model.model.").replace(".base_layer.", ".")
     return _PEFT_LORA_SUFFIX.sub(r".\1", name)
-
-
-def _gather(param: torch.Tensor, *, async_op: bool = False) -> torch.Tensor:
-    gather = gather_expert_parallel_share if is_expert_parallel(param) else gather_full_param
-    return gather(param, async_op=async_op)
 
 
 class FSDPHfWeightIterator(HfWeightIteratorBase):
@@ -61,7 +56,7 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
             elif name in self._adapted_weights:
                 module, weight_name = self._adapted_weights[name]
                 forward_dtype = parse_dtype_from_str(self.args.diffusion_forward_dtype)
-                full = module.merged(weight_name, full.to(forward_dtype), _gather)
+                full = module.merged(weight_name, full.to(forward_dtype), gather_full_param)
             hf_name = to_hf_name(name)
             expand = get_param_transform(hf_name, full, self.diffusion_model_family)
             yield [(hf_name, full)] if expand is None else list(expand(hf_name, full, self.model))
@@ -85,12 +80,11 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
         return get_hf_atomic_update_groups(self.diffusion_model_family)
 
     def _iter_full_params(self, named_params) -> Iterator[tuple[str, torch.Tensor]]:
-        """Params as full CUDA tensors in order, with all-gathers issued up to one buffer ahead; an expert-parallel
-        param as this rank's share of its experts."""
+        """Params as full CUDA tensors in order, with all-gathers issued up to one buffer ahead."""
         pending: deque[tuple[str, torch.Tensor]] = deque()
         pending_bytes = 0
         for name, param in named_params:
-            pending.append((name, _gather(param, async_op=True)))
+            pending.append((name, gather_full_param(param, async_op=True)))
             pending_bytes += param.numel() * param.element_size()
             if pending_bytes >= self.args.update_weight_buffer_size:
                 yield from self._drain(pending)

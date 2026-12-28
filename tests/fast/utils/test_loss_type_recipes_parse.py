@@ -27,9 +27,6 @@ recipe distills both streams.
 The run's extra streams come from the model config alone: the old flag, a key of that name in either config file
 and the old config attribute are each an error.
 
-A model whose engine splits its experts over the engine's GPUs takes an expert-parallel size of the engine's size,
-unless no weights reach an engine, as in a replay of saved rollouts.
-
 --hf-checkpoint-component names the checkpoint component a trained module is read from; a module it does not list
 reads the component of its own name. A malformed term, a module named twice and a module the run does not train are
 each an error. MiniMax H3 trains its DiT as ``transformer`` for both tasks and asserts the component of the task.
@@ -101,7 +98,6 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         primary_stream = "main"
         forward_extra_streams = ()
         supports_cfg_training = True
-        engine_splits_experts = False
         merges_lora_in_forward = False
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
@@ -113,10 +109,7 @@ def parse(monkeypatch: pytest.MonkeyPatch):
     class _FakeEchoPipelineConfig(_FakePipelineConfig):
         forward_extra_streams = ("echo",)
 
-    class _FakeSplitExpertsPipelineConfig(_FakePipelineConfig):
-        engine_splits_experts = True
-
-    configs = {"echo_model": _FakeEchoPipelineConfig, "split_experts_model": _FakeSplitExpertsPipelineConfig}
+    configs = {"echo_model": _FakeEchoPipelineConfig}
     monkeypatch.setattr(
         train_pipeline_config, "get_train_pipeline_config_cls", lambda family: configs.get(family, _FakePipelineConfig)
     )
@@ -661,18 +654,6 @@ def test_a_replayed_rollout_syncs_no_weights_so_its_lora_base_may_take_the_forwa
     merged sync of --colocate and reject the run."""
     argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --use-lora --colocate --fsdp-frozen-params-in-forward-dtype"
     with pytest.raises(ValueError, match="merges the adapters into the base weights"):
-        parse(argv)
-    assert parse(argv + " --load-debug-rollout-data rollout_{rollout_id}.pt").train_only
-
-
-def test_a_replayed_rollout_syncs_no_experts_to_an_engine_of_another_size(parse):
-    """--load-debug-rollout-data turns the weight sync off late in validation; the engine's expert split is checked
-    after it."""
-    argv = (
-        ARGV_BY_LOSS_TYPE["policy_loss"]
-        + " --diffusion-model-family split_experts_model --rollout-num-gpus-per-engine 2 --colocate"
-    )
-    with pytest.raises(ValueError, match="--expert-parallel-size 1 must equal --rollout-num-gpus-per-engine 2"):
         parse(argv)
     assert parse(argv + " --load-debug-rollout-data rollout_{rollout_id}.pt").train_only
 

@@ -23,8 +23,7 @@ class Adapted(nn.Module):
         raise NotImplementedError
 
     def merged(self, weight_name: str, weight: torch.Tensor, gather) -> torch.Tensor:
-        """``weight``, whole or this rank's experts of it, as the forward uses it; ``gather`` completes an adapter
-        as ``weight`` was completed.
+        """``weight``, whole, as the forward uses it; ``gather`` completes an adapter as ``weight`` was completed.
 
         A few adapters at a time: the float32 copies of a whole layer of experts take tens of GiB.
         """
