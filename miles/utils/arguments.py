@@ -1533,7 +1533,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "By default, we will add a random 6 length string with characters to the run name."
                 ),
             )
-            parser.add_argument("--wandb-run-id", type=str, default=None)
+            parser.add_argument(
+                "--wandb-run-id",
+                type=str,
+                default=None,
+                help="Log to the W&B run with this id, resuming it if it exists, so a job restarted from a checkpoint "
+                "keeps one run. Default: a new run.",
+            )
             parser.add_argument(
                 "--wandb-log-num-images",
                 type=int,
