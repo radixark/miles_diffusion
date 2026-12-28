@@ -208,6 +208,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--offload-rollout-drop-weights",
+                action="store_true",
+                default=False,
+                help=(
+                    "While the engines sleep, free the trained modules' weights instead of copying them to host "
+                    "memory; the weight sync that follows every sleep rewrites them. Needs an sglang-diffusion with "
+                    "drop_weights on /release_memory_occupation; an older one ignores it and copies."
+                ),
+            )
+            parser.add_argument(
                 "--skip-train-actor-gc-collect",
                 action="store_true",
                 help=(
@@ -2361,6 +2371,21 @@ def rollout_merges_lora(args) -> bool:
     return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
 
 
+def validate_offload_rollout_drop_weights_args(args) -> None:
+    # A --debug-rollout-only run never puts its engines to sleep.
+    if not args.offload_rollout_drop_weights or args.debug_rollout_only:
+        return
+    if not args.offload_rollout:
+        raise ValueError(
+            "--offload-rollout-drop-weights changes how --offload-rollout frees the engines' weights: add it"
+        )
+    if rollout_merges_lora(args):
+        raise ValueError(
+            "--offload-rollout-drop-weights needs a weight sync that rewrites every weight; this one sends the LoRA "
+            "adapters alone: drop --lora-ipc-weight-sync, or the flag"
+        )
+
+
 def validate_score_centering_args(args) -> None:
     """Score centering closes the Gaussian integral the stock flow-SDE step and its recorded log-probs define."""
     if not args.diffusion_score_centering:
@@ -3269,6 +3294,7 @@ def miles_validate_args(args):
         args.offload_train = False
     if args.offload_rollout is None:
         args.offload_rollout = False
+    validate_offload_rollout_drop_weights_args(args)
 
     if args.hps_num_workers <= 0:
         raise ValueError(f"--hps-num-workers must be positive, got {args.hps_num_workers}")

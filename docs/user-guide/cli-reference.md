@@ -129,6 +129,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--offload` | flag | off | `--offload-train` + `--offload-rollout`. |
 | `--offload-train` / `--no-offload-train` | tri-state | – | On by default under `--colocate`. |
 | `--offload-rollout` / `--no-offload-rollout` | tri-state | – | On by default under `--colocate`. |
+| `--offload-rollout-drop-weights` | flag | off | Frees the engines' trained weights while they sleep instead of copying them to host memory; the next weight sync rewrites them. Not with a sync that sends LoRA adapters alone. |
 | `--skip-train-actor-gc-collect` | flag | off | The train actor's `clear_memory` after each rollout's training skips `gc.collect()` and only releases the CUDA cache; saves 0.2-0.5 s per rollout on a large actor process. |
 | `--distributed-backend` | str | `nccl` | |
 | `--distributed-timeout-minutes` | int | `10` | |

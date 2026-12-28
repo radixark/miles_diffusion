@@ -348,8 +348,11 @@ class SGLangDiffusionEngine(RayActor):
                 response.raise_for_status()
         kill_process_tree(self.process.pid)
 
-    def release_memory_occupation(self):
-        return self._make_request("release_memory_occupation")
+    def release_memory_occupation(self, drop_weights: list[str] | None = None):
+        """Move the engine off the GPU; the weights of ``drop_weights`` modules are freed, for a full sync to rewrite."""
+        return self._make_request(
+            "release_memory_occupation", {"drop_weights": drop_weights} if drop_weights else None
+        )
 
     def resume_memory_occupation(self, tags: list[str] | None = None):
         return self._make_request("resume_memory_occupation")
