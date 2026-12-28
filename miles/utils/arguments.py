@@ -640,6 +640,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-deterministic-mode",
+                action="store_true",
+                default=False,
+                help="Run every sglang-d scheduler with torch deterministic algorithms and the NCCL/cuBLAS determinism "
+                "env. Independent of --deterministic-mode, which covers the training side only.",
+            )
+            parser.add_argument(
                 "--update-weight-target-module",
                 type=str,
                 default="transformer",

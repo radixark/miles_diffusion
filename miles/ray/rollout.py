@@ -685,7 +685,7 @@ def init_rollout_engines(args, pg, all_rollout_engines):
         if rollout_merges_lora(args):
             # Merge in the train forward dtype, not fp32, to cut train/rollout consistency error.
             env_vars["SGLANG_DIFFUSION_LORA_MERGE_FP32"] = "1" if args.diffusion_forward_dtype == "fp32" else "0"
-        if args.deterministic_mode:
+        if args.rollout_deterministic_mode:
             env_vars |= DETERMINISTIC_SPAWN_ENV_VARS | {ROLLOUT_DETERMINISTIC_ENV: "1"}
 
         rollout_engine = RolloutRayActor.options(

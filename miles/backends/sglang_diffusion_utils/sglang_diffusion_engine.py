@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Set in the engine's spawn env under --deterministic-mode; the scheduler grandchildren inherit it.
+# Set in the engine's spawn env under --rollout-deterministic-mode; the scheduler grandchildren inherit it.
 ROLLOUT_DETERMINISTIC_ENV = "MILES_ROLLOUT_DETERMINISTIC"
 
 
@@ -47,10 +47,10 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
 
 
 def _enable_deterministic_rollout() -> None:
-    """Rollout-engine half of --deterministic-mode; NCCL/cuBLAS env is set at spawn (init_rollout_engines).
+    """--rollout-deterministic-mode, in a scheduler; NCCL/cuBLAS env is set at spawn (init_rollout_engines).
 
-    Like the train actor's, this only governs torch-native ops: sglang-d's custom kernels must be deterministic
-    on their own.
+    Like --deterministic-mode on the train actor, this only governs torch-native ops: sglang-d's custom kernels
+    must be deterministic on their own.
     """
     import torch
 
@@ -188,7 +188,7 @@ class SGLangDiffusionEngine(RayActor):
             logger.info("Launching sglang-d with rollout patch groups: %s", patch_groups)
         self.process = launch_server_process(
             ServerArgs.from_kwargs(**server_args_dict),
-            wrap_scheduler_bootstrap=bool(patch_groups) or self.args.deterministic_mode,
+            wrap_scheduler_bootstrap=bool(patch_groups) or self.args.rollout_deterministic_mode,
         )
 
         if self.node_rank == 0 and self.router_ip and self.router_port:
