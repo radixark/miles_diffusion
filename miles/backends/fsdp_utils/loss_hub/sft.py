@@ -176,7 +176,6 @@ def sft_batch(
         pos_cond=pos_cond,
         neg_cond=None,
         joint_cond=None,
-        advantage=torch.ones(bsz, device=device, dtype=torch.float32),
         extras={"target": targets, "sigmas": sigmas},
     )
 

@@ -27,14 +27,7 @@ def _sde_steps_to_latent_indices(indices: list[int]) -> list[int]:
     return sorted({int(i) for i in indices} | {int(i) + 1 for i in indices})
 
 
-def sde_window(
-    args: Namespace, sample: Sample, num_steps: int, seed: int
-) -> tuple[list[int] | None, list[int] | None, int | None]:
-    """flow_grpo-style random contiguous SDE window; the engine returns all
-    latents the window's steps touch (x_i and x_{i+1} for each step i)."""
-    window_size = int(args.diffusion_num_sde_steps)
-    if window_size <= 0:
-        raise ValueError("sde_window requires --diffusion-num-sde-steps > 0")
+def parse_step_window_range(args: Namespace, num_steps: int) -> tuple[int, int]:
     range_raw = args.diffusion_sde_window_range
     if range_raw:
         parts = [int(x) for x in str(range_raw).split(",")]
@@ -45,12 +38,41 @@ def sde_window(
         lo, hi = 0, num_steps
     if not 0 <= lo < hi <= num_steps:
         raise ValueError(f"--diffusion-sde-window-range [{lo},{hi}) out of range for a {num_steps}-step schedule")
+    return lo, hi
+
+
+def sde_window(
+    args: Namespace, sample: Sample, num_steps: int, seed: int
+) -> tuple[list[int] | None, list[int] | None, int | None]:
+    """flow_grpo-style random contiguous SDE window; the engine returns all
+    latents the window's steps touch (x_i and x_{i+1} for each step i)."""
+    window_size = int(args.diffusion_num_sde_steps)
+    if window_size <= 0:
+        raise ValueError("sde_window requires --diffusion-num-sde-steps > 0")
+    lo, hi = parse_step_window_range(args, num_steps)
     if window_size > hi - lo:
         raise ValueError(f"--diffusion-num-sde-steps {window_size} does not fit in window range [{lo},{hi})")
     rng = np.random.default_rng(seed)
     start = int(rng.integers(lo, hi - window_size + 1))
     indices = list(range(start, start + window_size))
     return indices, _sde_steps_to_latent_indices(indices), None
+
+
+def random_step_subset_and_return_last(
+    args: Namespace, sample: Sample, num_steps: int, seed: int
+) -> tuple[list[int] | None, list[int] | None, int | None]:
+    """ART-Flash-style random subset of distinct steps in ``--diffusion-sde-window-range``,
+    always returning the final clean latent ``num_steps`` alongside the selected steps' latents."""
+    num_selected = int(args.diffusion_num_sde_steps)
+    if num_selected <= 0:
+        raise ValueError("random_step_subset_and_return_last requires --diffusion-num-sde-steps > 0")
+    lo, hi = parse_step_window_range(args, num_steps)
+    if num_selected > hi - lo:
+        raise ValueError(f"--diffusion-num-sde-steps {num_selected} does not fit in window range [{lo},{hi})")
+    rng = np.random.default_rng(seed)
+    indices = sorted(int(i) for i in rng.choice(np.arange(lo, hi), size=num_selected, replace=False))
+    returned = sorted({*_sde_steps_to_latent_indices(indices), num_steps})
+    return indices, returned, None
 
 
 def epoch_global_random_choice(

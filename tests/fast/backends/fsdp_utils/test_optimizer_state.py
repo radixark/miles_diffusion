@@ -57,7 +57,13 @@ def _actor(path, stepped=()):
         micro_step=3,
         train_pipeline_config=SimpleNamespace(optimizer_state_allowed_missing=["audio"]),
         args=SimpleNamespace(
-            save=str(path), load=str(path), ckpt_step=None, use_lora=False, no_save_optim=False, no_load_optim=False
+            save=str(path),
+            load=str(path),
+            ckpt_step=None,
+            use_lora=False,
+            no_save_optim=False,
+            no_load_optim=False,
+            save_total_limit=None,
         ),
     )
 
