@@ -1,6 +1,6 @@
 """E2E: MiniMax H3 t2va 4-step DMD2 (data-free) with --rollout-denoise-backend trainer,
 2-GPU colocate (FSDP DP=2 over the student, the critic and the teacher; one tp2 sglang
-0-step encode engine with --skip-dit-load and --skip-vae-load, no reward), 2 rollouts of
+0-step encode engine with --skip-dit-load and --vae-load-mode none, no reward), 2 rollouts of
 4 prompts: 2 critic steps of 2 samples, then 1 student step on the last 2, both streams
 distilled — runs the DMD2 recipe script with --rollout-denoise-backend trainer and checks
 its metric series, including bitwise train-rollout x0 parity (train/x0_max_abs_diff == 0.0),
