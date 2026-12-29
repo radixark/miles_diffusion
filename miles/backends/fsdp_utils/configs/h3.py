@@ -123,7 +123,6 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     resolution_granularity = H3_CANVAS_MULTIPLE
     # The packed layout carries each sample's video and audio length too.
     supports_mixed_num_frames = True
-    supports_skip_vae_decoder_load = True
     attention_output_cache_backends = tuple(FLASH_ATTN_FUNC_RETURN_LSE_KEYWORD)
 
     lora_target_modules = [
