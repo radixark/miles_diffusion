@@ -35,7 +35,6 @@ __all__ = [
 _REGISTRY: dict[str, type[TrainerMediaDecoder]] = {}
 _BUILTIN_MODULES = (
     "miles.backends.fsdp_utils.decoder_hub.h3",
-    "miles.backends.fsdp_utils.decoder_hub.qwen_image",
     "miles.backends.fsdp_utils.decoder_hub.wan2_2",
 )
 _BUILTINS_LOADED = False

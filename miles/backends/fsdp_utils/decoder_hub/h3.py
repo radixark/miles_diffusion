@@ -162,6 +162,7 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         target_width: int,
         device: torch.device,
     ) -> torch.Tensor:
+        from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
         from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
         from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
@@ -197,7 +198,7 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         )
         with (
             torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"),
-            use_vae_fast_path(self._video_vae, True),
+            use_vae_fast_path(self._video_vae, quality_allows(self.args.diffusion_quality, "lossless")),
             set_forward_context(current_timestep=0, attn_metadata=None),
         ):
             decoded = self._video_vae.decode_base(visual_decode_latent)

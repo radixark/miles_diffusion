@@ -394,6 +394,7 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             debug_rollout_only=False,
             custom_generate_function_path=None,
             rollout_function_path="miles.rollout.sglang_diffusion_rollout.generate_rollout",
+            eval_function_path=None,
             diffusion_task="t2va",
             diffusion_model_family="h3",
             rm_type="none",
@@ -433,10 +434,12 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     assert generic_ref.rollout_skips_dit is True
     assert generic_ref.rollout_vae_load_mode == "encoder_only"
 
-    # Qwen-Image T2I and Wan2.2 T2V skip both DiT and entire VAE, and support reward / eval decode.
-    qwen = _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore", eval_interval=1)
-    validate_trainer_rollout_args(qwen, QwenImageTrainPipelineConfig)
-    assert qwen.rollout_vae_load_mode == "none"
+    # Text-only T2I skips both DiT and VAE on SGLang; Wan2.2 T2V and H3 T2VA support reward / eval decode.
+    t2i_no_decode = _base(
+        diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="none", eval_interval=None
+    )
+    validate_trainer_rollout_args(t2i_no_decode, QwenImageTrainPipelineConfig)
+    assert t2i_no_decode.rollout_vae_load_mode == "none"
     wan = _base(diffusion_task="t2v", diffusion_model_family="wan2_2", rm_type="pickscore")
     validate_trainer_rollout_args(wan, Wan2_2TrainPipelineConfig)
     assert wan.rollout_vae_load_mode == "none"
@@ -488,6 +491,11 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             _base(diffusion_model_family="sd3", custom_rm_path="my.custom.rm"), H3TrainPipelineConfig
         )
     with pytest.raises(ValueError, match="trainer-side VAE decoder"):
+        validate_trainer_rollout_args(
+            _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore"),
+            QwenImageTrainPipelineConfig,
+        )
+    with pytest.raises(ValueError, match="trainer-side VAE decoder"):
         validate_trainer_rollout_args(_base(diffusion_model_family="sd3", eval_interval=1), H3TrainPipelineConfig)
 
     # Invalid combinations fail fast at startup.
@@ -498,6 +506,11 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     with pytest.raises(ValueError, match="--rollout-function-path"):
         validate_trainer_rollout_args(
             _base(rollout_function_path="miles.rollout.sft_rollout.generate_rollout"), H3TrainPipelineConfig
+        )
+    with pytest.raises(ValueError, match="--eval-function-path"):
+        validate_trainer_rollout_args(
+            _base(eval_interval=1, eval_function_path="miles.rollout.sft_rollout.generate_rollout"),
+            H3TrainPipelineConfig,
         )
 
 
@@ -641,8 +654,10 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
         registered_trainer_decoders,
     )
 
-    assert {"h3", "qwen_image", "wan2_2"} <= set(registered_trainer_decoders())
+    assert {"h3", "wan2_2"} <= set(registered_trainer_decoders())
     assert has_trainer_decoder("h3") is True
+    assert has_trainer_decoder("wan2_2") is True
+    assert has_trainer_decoder("qwen_image") is False
     assert has_trainer_decoder("nonexistent_family") is False
 
     events: list[tuple] = []
@@ -713,39 +728,220 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
     assert events[-1] == ("move", "cpu", True)
 
 
-def test_qwen_image_unpack_latents_and_patch_grid():
-    from miles.backends.fsdp_utils.decoder_hub.qwen_image import _resolve_patch_grid, _unpack_qwen_image_latents
+def test_wan2_2_trainer_decoder_denormalizes_and_clamps():
+    from miles.backends.fsdp_utils.decoder_hub.wan2_2 import Wan2_2TrainerDecoder
 
-    # 2x3 patch grid -> 4x6 latent spatial dims, 16 channels -> 64 packed channels.
-    raw = torch.arange(1 * 16 * 1 * 4 * 6, dtype=torch.float32).reshape(1, 16, 1, 4, 6)
-    packed = raw.view(1, 16, 2, 2, 3, 2).permute(0, 2, 4, 1, 3, 5).reshape(6, 64)
-    unpacked = _unpack_qwen_image_latents(packed, patch_h=2, patch_w=3)
-    assert torch.equal(unpacked, raw)
+    seen_latents: list[torch.Tensor] = []
 
-    uncut = torch.tensor([1.0, 0.0])
-    task_with_shapes = TrainerRolloutTask(
+    class _FakeWanVae:
+        dtype = torch.float32
+
+        def decode(self, z: torch.Tensor, return_dict: bool = False):
+            assert return_dict is False
+            seen_latents.append(z.clone())
+            # Output [-1, 1] range -> should map to [0, 1] after /2 + 0.5 and clamp.
+            return (torch.full((1, 3, 2, 4, 4), 0.5, dtype=torch.float32),)
+
+    dec = Wan2_2TrainerDecoder(Namespace(primary_stream="visual"))
+    dec._vae = _FakeWanVae()
+    dec._latents_mean = torch.tensor([1.0, -1.0]).view(1, 2, 1, 1, 1)
+    dec._latents_std = torch.tensor([2.0, 4.0]).view(1, 2, 1, 1, 1)
+
+    latent_4d = torch.ones(2, 1, 2, 2, dtype=torch.float32)
+    task = TrainerRolloutTask(
         sample_index=0,
         seed=0,
-        initial_latents={"visual": packed},
-        uncut_sigmas={"visual": uncut},
-        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
-        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(img_shapes=[[(1, 32, 48)]])),
-        height=1024,
-        width=1024,
-    )
-    assert _resolve_patch_grid(task_with_shapes, Namespace(diffusion_height=512, diffusion_width=512)) == (32, 48)
-
-    task_fallback = TrainerRolloutTask(
-        sample_index=1,
-        seed=0,
-        initial_latents={"visual": packed},
-        uncut_sigmas={"visual": uncut},
-        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        initial_latents={"visual": latent_4d},
+        uncut_sigmas={"visual": torch.tensor([1.0, 0.0])},
+        uncut_timesteps={"visual": torch.tensor([1000.0])},
         denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
-        height=512,
-        width=768,
     )
-    assert _resolve_patch_grid(task_fallback, Namespace(diffusion_height=256, diffusion_width=256)) == (32, 48)
+    media = dec.decode_one(task, {"visual": latent_4d}, device=torch.device("cpu"), decode_audio=False)
+    assert len(seen_latents) == 1 and seen_latents[0].shape == (1, 2, 1, 2, 2)
+    assert torch.allclose(seen_latents[0][0, 0], torch.full((1, 2, 2), 3.0))
+    assert torch.allclose(seen_latents[0][0, 1], torch.full((1, 2, 2), 3.0))
+    assert media.visual.shape == (3, 2, 4, 4)
+    assert torch.allclose(media.visual, torch.full((3, 2, 4, 4), 0.75))
+
+
+def test_h3_trainer_decoder_honors_diffusion_quality(monkeypatch):
+    from contextlib import contextmanager
+
+    from sglang.multimodal_gen.runtime.models.vaes import fast_path_gate
+
+    from miles.backends.fsdp_utils.decoder_hub.h3 import H3TrainerDecoder
+
+    recorded_fast_path: list[bool] = []
+
+    @contextmanager
+    def _spy_fast_path(vae, enabled: bool, *, high: bool = False):
+        del vae, high
+        recorded_fast_path.append(enabled)
+        yield
+
+    monkeypatch.setattr(fast_path_gate, "use_vae_fast_path", _spy_fast_path)
+
+    class _FakeProcessor:
+        def revert_tensor(self, decoded, runtime_owned: bool = True):
+            del runtime_owned
+            return decoded
+
+    class _FakeVideoVae:
+        processor = _FakeProcessor()
+
+        def decode_base(self, z):
+            del z
+            return torch.zeros(1, 3, 2, 32, 32, dtype=torch.float32)
+
+    for quality, expected in (("exact", False), ("lossless", True)):
+        dec = H3TrainerDecoder(Namespace(diffusion_quality=quality))
+        dec._video_vae = _FakeVideoVae()
+        dec._video_arch = SimpleNamespace(latents_mean=[0.0] * 24, latents_std=[1.0] * 24)
+        visual_rows = torch.zeros(1, 96, dtype=torch.float32)
+        out = dec._decode_video(visual_rows, target_height=32, target_width=32, device=torch.device("cpu"))
+        assert out.shape == (3, 2, 32, 32)
+        assert recorded_fast_path[-1] is expected
+
+
+def test_actor_rollout_denoise_barriers_even_when_decode_raises(monkeypatch):
+    from miles.backends.fsdp_utils import actor as actor_mod
+
+    barriers: list[str] = []
+    monkeypatch.setattr(actor_mod.dist, "barrier", lambda group=None: barriers.append("barrier"))
+    monkeypatch.setattr(actor_mod, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(actor_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(actor_mod.ray, "get", lambda x: x)
+    monkeypatch.setattr(
+        actor_mod,
+        "run_trainer_rollout_denoise",
+        lambda **kwargs: ([TrainerRolloutResult(sample_index=0)], {0: {"visual": torch.zeros(1)}}),
+    )
+
+    actor = object.__new__(actor_mod.FSDPTrainRayActor)
+    actor.parallel_state = SimpleNamespace(dp_rank=0, sp_rank=0)
+    actor.args = Namespace(use_output_store=False, rollout_weights="actor", offload_train=False)
+    actor.ema_optimizer = None
+    actor.models = {}
+    actor.train_pipeline_config = None
+    actor.sde_backends = {}
+    actor._wake_up_for_rollout = lambda: None
+    actor._sleep_after_rollout = lambda: None
+
+    def _boom(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("decode failed on rank 0")
+
+    actor._decode_trainer_rollout_batch = _boom
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": torch.zeros(1)},
+        uncut_sigmas={"visual": torch.tensor([1.0, 0.0])},
+        uncut_timesteps={"visual": torch.tensor([1000.0])},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+        decode_media=True,
+    )
+    with pytest.raises(RuntimeError, match="decode failed on rank 0"):
+        actor.rollout_denoise([[task]], SimpleNamespace(inner=task), offload_after=False)
+    assert barriers == ["barrier"]
+
+
+def test_eval_rollout_async_and_store_cleanup(monkeypatch):
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.utils.eval_config import EvalDatasetConfig
+
+    events: list[tuple] = []
+    deleted_refs: list[object] = []
+
+    class _FakeDataset:
+        def __init__(self, **kwargs):
+            del kwargs
+            self.samples = [Sample(prompt="eval prompt 0")]
+
+    class _FakeStore:
+        def delete_many(self, refs):
+            deleted_refs.extend(refs)
+
+    class _FakeState:
+        def __init__(self):
+            self.train_pipeline_config_cls = None
+            self.output_store = _FakeStore()
+
+        def reset(self):
+            events.append(("reset",))
+
+    async def _fake_encode_group(args, group, encode_params, *, evaluation: bool):
+        del args, encode_params
+        assert evaluation is True
+        group[0].rollout_store_ref = SimpleNamespace(key=f"eval_key_{group[0].index}")
+        group[0].denoising_env = DenoisingEnv(pos_cond_kwargs=CondKwargs())
+        return group, [(group[0], None, None, None)]
+
+    def _fake_dispatch(
+        args, controls, *, evaluation, decode_media, audio_log_budget, offload_after, train_pipeline_config_cls
+    ):
+        del args, train_pipeline_config_cls
+        events.append(("dispatch", evaluation, decode_media, audio_log_budget, offload_after, len(controls)))
+        if fail_dispatch[0]:
+            raise RuntimeError("denoise boom")
+        for sample, *_ in controls:
+            sample.generated_output = torch.zeros(3, 1, 4, 4)
+
+    async def _fake_score(args, state, groups, *, evaluation: bool):
+        del args, state
+        assert evaluation is True
+        for group in groups:
+            for sample in group:
+                sample.reward = {"dover": 0.75}
+
+    fail_dispatch = [False]
+    fake_state = _FakeState()
+    monkeypatch.setattr(tdr, "GenerateState", lambda args: fake_state)
+    monkeypatch.setattr(tdr, "DiffusionDataset", _FakeDataset)
+    monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda args, *, evaluation: {"eval": evaluation})
+    monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
+    monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _fake_dispatch)
+    monkeypatch.setattr(tdr, "_score_groups", _fake_score)
+    monkeypatch.setattr(tdr, "EVAL_PROMPT_DATASET", {})
+
+    args = Namespace(
+        group_rm=False,
+        hf_checkpoint="fake-ckpt",
+        rollout_seed=42,
+        offload_rollout=True,
+        use_output_store=True,
+        eval_reward_key="dover",
+        eval_datasets=[EvalDatasetConfig(name="ds0", path="/tmp/ds0.jsonl", n_samples_per_eval_prompt=2)],
+    )
+    prev_runtime = tdr._RUNTIME
+    try:
+        tdr.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[object()],
+                dp_size=1,
+                sp_size=1,
+                offload_engines=lambda: events.append(("offload",)),
+                onload_engines=lambda: events.append(("onload",)),
+            )
+        )
+        out = asyncio.run(tdr.eval_rollout_async(args, rollout_id=0))
+        assert out.data["ds0"]["rewards"] == [0.75, 0.75]
+        assert len(out.data["ds0"]["samples"]) == 2
+        assert [s.seed for s in out.data["ds0"]["samples"]] == [42, 43]
+        assert all(s.denoising_env is None and s.rollout_store_ref is None for s in out.data["ds0"]["samples"])
+        assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
+        assert events == [("onload",), ("offload",), ("dispatch", True, True, 2, True, 2), ("reset",)]
+
+        # Output-store refs are still deleted in finally when trainer denoise raises.
+        deleted_refs.clear()
+        fail_dispatch[0] = True
+        with pytest.raises(RuntimeError, match="denoise boom"):
+            asyncio.run(tdr.eval_rollout_async(args, rollout_id=1))
+        assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
+    finally:
+        tdr._RUNTIME = prev_runtime
 
 
 def test_needs_decoded_audio_routing_and_inline_media_release():
