@@ -1,6 +1,6 @@
 """E2E: MiniMax H3 t2va PickScore Flow-GRPO + online eval with --rollout-denoise-backend trainer,
 2-GPU colocate (FSDP DP=2 + one tp2 sglang 0-step encode engine with --skip-dit-load and
---skip-vae-load, H3TrainerDecoder with load_encoder=False, CPU PickScore, Mooncake output store),
+--vae-load-mode none, H3TrainerDecoder with load_encoder=False, CPU PickScore, Mooncake output store),
 2 rollouts of 8 videos plus post-rollout online eval (2 prompts) — runs the Flow-GRPO recipe script
 with --rollout-denoise-backend trainer and checks its metric series, including exact on-policy
 log-prob parity (train/log_prob_mean_abs_diff == 0.0 on the first optimizer step of each rollout)
