@@ -27,7 +27,13 @@ from miles.backends.fsdp_utils.trainer_rollout import (
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.rm_hub import batched_async_rm
+from miles.rollout.rm_hub import (
+    COLOCATED_RM_NAMES,
+    batched_async_rm,
+    parse_reward_weights,
+    parse_rm_type_by_stream_view,
+    requires_decoded_media,
+)
 from miles.rollout.sglang_diffusion_rollout import (
     EVAL_PROMPT_DATASET,
     GenerateState,
@@ -86,19 +92,29 @@ def _require_runtime() -> TrainerRolloutRuntime:
 _AUDIO_RM_TYPES = frozenset({"clap", "audiobox", "custom_api"})
 
 
-def _sample_rm_type(args: Namespace, sample: Sample | None) -> str:
+def _sample_rm_names(args: Namespace, sample: Sample | None) -> set[str]:
     metadata = sample.metadata if sample is not None and isinstance(sample.metadata, dict) else {}
-    return (metadata.get("rm_type") or args.rm_type or "").strip()
+    override = (metadata.get("rm_type") or "").strip()
+    weights_by_view = getattr(args, "reward_weights_by_stream_view", None)
+    if override:
+        if weights_by_view:
+            weights_by_view = parse_rm_type_by_stream_view(override, tuple(weights_by_view))
+            return {rm for weights in weights_by_view.values() for rm in weights}
+        return set(parse_reward_weights(override))
+    if weights_by_view is not None:
+        return {rm for weights in weights_by_view.values() for rm in weights}
+    raw = (args.rm_type or "").strip()
+    return set(parse_reward_weights(raw)) if raw else set()
 
 
 def _needs_decoded_media(args: Namespace, *, evaluation: bool, samples: list[Sample] | None = None) -> bool:
-    if evaluation:
-        return True
-    if args.custom_rm_path is not None or (args.rm_type or "none") != "none":
+    if evaluation or args.custom_rm_path is not None:
         return True
     if samples:
-        return any(_sample_rm_type(args, sample) not in ("", "none") for sample in samples)
-    return False
+        return any(bool(_sample_rm_names(args, sample) - {"none"}) for sample in samples)
+    if getattr(args, "reward_weights_by_stream_view", None) is not None:
+        return requires_decoded_media(args)
+    return bool(_sample_rm_names(args, None) - {"none"}) or not (args.rm_type or "").strip()
 
 
 def _needs_decoded_audio(
@@ -111,26 +127,13 @@ def _needs_decoded_audio(
 ) -> bool:
     if not decode_media or "audio" not in args.forward_extra_streams:
         return False
-    if evaluation:
+    if evaluation or args.custom_rm_path is not None or log_media:
         return True
-    if args.custom_rm_path is not None or _sample_rm_type(args, sample) in _AUDIO_RM_TYPES:
-        return True
-    if log_media:
-        return True
-    return False
+    return bool(_sample_rm_names(args, sample) & _AUDIO_RM_TYPES)
 
 
 def _has_colocated_rm(args: Namespace) -> bool:
-    return any(
-        (
-            args.pickscore_reward_colocate,
-            args.hps_reward_colocate,
-            args.hpsv3_reward_colocate,
-            args.clap_reward_colocate,
-            args.dover_reward_colocate,
-            args.audiobox_reward_colocate,
-        )
-    )
+    return any(getattr(args, f"{name}_reward_colocate", False) for name in COLOCATED_RM_NAMES)
 
 
 def _build_encode_only_sampling_params(args: Namespace, *, evaluation: bool) -> dict[str, Any]:

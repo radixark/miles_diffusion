@@ -232,7 +232,7 @@ def test_dmd2_multistream_trainer_rollout_and_data_conversion():
     for sample, res in zip(samples, results, strict=True):
         _apply_trainer_result_to_sample(sample, res, args)
 
-    converted = expand_dmd2_pairs(args, samples, [0.0, 0.0], [0.0, 0.0])["train_data"]
+    converted = expand_dmd2_pairs(args, samples, {"joint": [0.0, 0.0]}, {"joint": [0.0, 0.0]})["train_data"]
     assert len(converted) == 2
     assert [pair["step_index"] for pair in converted] == [0, 2]
     for pair in converted:
@@ -314,7 +314,7 @@ def test_flow_grpo_sde_window_trainer_rollout_zero_logprob_diff_and_microbatch_p
     for sample, res in zip(samples, res_mb1, strict=True):
         _apply_trainer_result_to_sample(sample, res, args)
 
-    pairs = expand_grpo_pairs(args, samples, [1.0, -1.0], [0.8, 0.2])["train_data"]
+    pairs = expand_grpo_pairs(args, samples, {"visual": [1.0, -1.0]}, {"visual": [0.8, 0.2]})["train_data"]
     assert len(pairs) == 4  # 2 samples x 2 SDE steps
     for pair in pairs:
         lat = pair["latent"]["visual"].unsqueeze(0)
@@ -456,6 +456,7 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
         return Namespace(
             **vars(validated),
             hf_checkpoint="MiniMaxAI/MiniMax-H3",
+            num_gpus_per_node=8,
             rollout_num_gpus_per_engine=1,
             sglang_tp_size=1,
             sglang_sp_degree=1,
@@ -771,6 +772,37 @@ def test_needs_decoded_audio_routing_and_inline_media_release():
 
     h3_clap = Namespace(forward_extra_streams=["audio"], rm_type="clap", custom_rm_path=None)
     assert _needs_decoded_audio(h3_clap, evaluation=False, decode_media=True, log_media=False) is True
+
+    # Weighted and per-stream-view --rm-type expressions route audio decoding accurately.
+    h3_weighted_av = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="0.5*dover+0.5*audiobox",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"joint": {"dover": 0.5, "audiobox": 0.5}},
+    )
+    assert _needs_decoded_audio(h3_weighted_av, evaluation=False, decode_media=True, log_media=False) is True
+    h3_weighted_visual = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="0.5*dover+0.5*pickscore",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"joint": {"dover": 0.5, "pickscore": 0.5}},
+    )
+    assert _needs_decoded_audio(h3_weighted_visual, evaluation=False, decode_media=True, log_media=False) is False
+    h3_per_view = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="visual=dover,audio=0.7*clap+0.3*audiobox",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"visual": {"dover": 1.0}, "audio": {"clap": 0.7, "audiobox": 0.3}},
+    )
+    assert _needs_decoded_audio(h3_per_view, evaluation=False, decode_media=True, log_media=False) is True
+    h3_per_view_none = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="visual=none,audio=none",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"visual": {"none": 1.0}, "audio": {"none": 1.0}},
+    )
+    assert _needs_decoded_media(h3_per_view_none, evaluation=False, samples=[Sample(prompt="p")]) is False
+    assert _needs_decoded_media(h3_per_view_none, evaluation=False) is False
 
     h3_custom = Namespace(forward_extra_streams=["audio"], rm_type="none", custom_rm_path="my.rm")
     assert _needs_decoded_audio(h3_custom, evaluation=False, decode_media=True, log_media=False) is True

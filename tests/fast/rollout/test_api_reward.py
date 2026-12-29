@@ -231,7 +231,11 @@ async def test_builtin_dispatch_and_per_sample_override(monkeypatch, module, poo
     monkeypatch.setattr(module, pool_name, lambda args: pool)
     args = _args()
     args.rm_type = rm_type
-    assert await batched_async_rm(args, [_sample(1), _sample(2)]) == [1.0, 2.0]
+    args.reward_weights_by_stream_view = {"visual": {rm_type: 1.0}}
+    assert await batched_async_rm(args, [_sample(1), _sample(2)]) == [
+        {rm_type: 1.0, "visual": 1.0},
+        {rm_type: 2.0, "visual": 2.0},
+    ]
     args.rm_type = "unused"
     sample = _sample(3)
     sample.metadata = {"rm_type": rm_type}

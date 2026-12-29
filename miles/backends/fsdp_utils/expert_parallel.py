@@ -1,0 +1,125 @@
+"""Expert parallelism (EP): each rank of an EP group holds a share of a layer's experts, and tokens travel to them.
+
+A row is one token's vector:
+
+    rows [N, D] --route--> one copy per rank holding any of the row's experts
+                               --> that rank's experts run on the copies they were chosen for
+                               --> weighted and summed into one row per copy
+    rows [N, D] <--sum---- the copies' results, back on the row's own rank
+"""
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
+
+
+class StackedExperts(nn.Module):
+    """Base of a layer's experts, each parameter stacked over all of them: ``[num_experts, D, ...]``.
+
+    A subclass implements ``forward(rows, rows_per_expert)``: ``rows`` are grouped by expert, in the order of the
+    experts this rank holds, ``rows_per_expert`` is a tensor of their counts, and ``held`` gives this rank's weights.
+    It returns one output per row, in order. An expert with no rows runs on its empty share all the same: weights
+    without a gradient skip a reduction that other ranks wait for. What the experts share belongs outside the module.
+    """
+
+    def __init__(self, num_experts: int) -> None:
+        super().__init__()
+        self.num_experts = num_experts
+        self.ep_group: dist.ProcessGroup | None = None
+
+    @staticmethod
+    def held(parameter: torch.Tensor) -> torch.Tensor:
+        """This rank's share of a stacked parameter."""
+        return parameter.to_local() if isinstance(parameter, DTensor) else parameter
+
+
+def split_experts(experts: StackedExperts, ep_mesh: DeviceMesh) -> None:
+    """Keep this rank's share of the experts: every parameter becomes a DTensor sharded over ``ep_mesh``."""
+    if experts.num_experts % ep_mesh.size():
+        raise ValueError(f"{experts.num_experts} experts do not split over {ep_mesh.size()} expert-parallel ranks")
+    if buffers := [name for name, _ in experts.named_buffers()]:
+        raise ValueError(f"{type(experts).__name__} has buffers {buffers}, which are not split; keep them outside")
+    for module in experts.modules():
+        for name, parameter in list(module.named_parameters(recurse=False)):
+            if parameter.ndim < 2 or parameter.shape[0] != experts.num_experts:
+                raise ValueError(
+                    f"{type(module).__name__}.{name} {tuple(parameter.shape)} is not "
+                    f"[{experts.num_experts} experts, D, ...]; keep a parameter they share outside the module"
+                )
+            share = parameter.detach().chunk(ep_mesh.size())[ep_mesh.get_local_rank()].clone()
+            share = DTensor.from_local(share, ep_mesh, [Shard(0)])
+            setattr(module, name, nn.Parameter(share, requires_grad=parameter.requires_grad))
+    experts.ep_group = ep_mesh.get_group()
+
+
+def run_experts(
+    rows: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor, experts: StackedExperts
+) -> torch.Tensor:
+    """Run every row through its chosen experts and sum their outputs, weighted.
+
+    Args:
+        rows: ``[N, D]``; N may differ between ranks and may be 0.
+        expert_ids: ``[N, k]`` ids over all experts of the layer.
+        weights: ``[N, k]`` factors of the experts' outputs.
+        experts: the layer's experts, split by ``split_experts`` or whole.
+
+    Returns:
+        ``[N, D]`` in the dtype of ``rows``, summed in at least float32.
+    """
+    group = experts.ep_group
+    ep_size = 1 if group is None else dist.get_world_size(group)
+    experts_per_rank = experts.num_experts // ep_size
+
+    owner = expert_ids // experts_per_rank
+    is_sent = torch.zeros(ep_size, rows.shape[0], dtype=torch.bool, device=rows.device)
+    is_sent[owner, torch.arange(rows.shape[0], device=rows.device)[:, None]] = True
+    destination, source_row = is_sent.nonzero(as_tuple=True)  # one per copy, grouped by destination
+    chosen_there = owner[source_row] == destination[:, None]
+    held_ids = torch.where(chosen_there, expert_ids[source_row] % experts_per_rank, -1)
+
+    send_counts = is_sent.sum(dim=1)
+    receive_counts = _exchange(send_counts, [1] * ep_size, [1] * ep_size, group)
+    send_counts, receive_counts = torch.stack([send_counts, receive_counts]).tolist()
+
+    merged = _run_held_experts(
+        _exchange(rows.index_select(0, source_row), send_counts, receive_counts, group),
+        _exchange(held_ids, send_counts, receive_counts, group),
+        _exchange(weights.index_select(0, source_row), send_counts, receive_counts, group),
+        experts,
+        experts_per_rank,
+    )
+    results = _exchange(merged, receive_counts, send_counts, group)
+    return results.new_zeros(rows.shape).index_add(0, source_row, results).to(rows.dtype)
+
+
+def _run_held_experts(rows, held_ids, weights, experts, experts_per_rank):
+    """``run_experts`` on one rank: ``held_ids`` [R, k] index its own experts, -1 for a choice held elsewhere."""
+    row, choice = (held_ids >= 0).nonzero(as_tuple=True)
+    expert = held_ids[row, choice]
+    by_expert = expert.argsort(stable=True)
+    row, choice, expert = row[by_expert], choice[by_expert], expert[by_expert]
+    outputs = experts(rows.index_select(0, row), torch.bincount(expert, minlength=experts_per_rank))
+    sum_dtype = torch.promote_types(outputs.dtype, torch.float32)
+    weighted = outputs.to(sum_dtype) * weights[row, choice, None]
+    return weighted.new_zeros(rows.shape).index_add(0, row, weighted)
+
+
+class _AllToAllByCounts(torch.autograd.Function):
+    """All-to-all of rows with a count per rank; backward sends each row's gradient back to where it came from."""
+
+    @staticmethod
+    def forward(ctx, rows, send_counts, receive_counts, group):
+        ctx.send_counts, ctx.receive_counts, ctx.group = send_counts, receive_counts, group
+        received = rows.new_empty(sum(receive_counts), *rows.shape[1:])
+        dist.all_to_all_single(received, rows.contiguous(), receive_counts, send_counts, group=group)
+        return received
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _AllToAllByCounts.apply(grad, ctx.receive_counts, ctx.send_counts, ctx.group), None, None, None
+
+
+def _exchange(rows, send_counts, receive_counts, group):
+    return rows if group is None else _AllToAllByCounts.apply(rows, send_counts, receive_counts, group)

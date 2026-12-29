@@ -39,7 +39,9 @@ def _args(**overrides):
         use_output_store=False,
     )
     values.update(overrides)
-    return Namespace(**values)
+    ns = Namespace(**values)
+    ns.reward_weights_by_stream_view = {"visual": {ns.rm_type: 1.0} if ns.rm_type else {}}
+    return ns
 
 
 def test_training_rollouts_skip_the_decode_when_no_reward_reads_it():

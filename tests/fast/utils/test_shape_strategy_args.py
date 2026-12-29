@@ -50,6 +50,7 @@ class _LengthsAloneConfig(TrainPipelineConfig):
 def _args(**overrides):
     # Default mirrors the 5-GPU recipe: 32 groups x 16 samples, 4 DP ranks, 2 optim steps, 2 SDE steps -> 8 pairs/group/rank.
     values = dict(
+        loss_type="policy_loss",
         custom_expand_samples_to_train_pairs_path=None,
         custom_convert_samples_to_train_data_path=None,
         diffusion_shape_strategy_path=WEIGHTED_BUCKETS,

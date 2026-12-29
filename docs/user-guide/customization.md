@@ -236,13 +236,14 @@ fewer. Every hook that runs after scoring sees that.
 ### `--custom-rm-path`
 
 ```python
-async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float]:
+async def custom_rm(args, samples: list[Sample], **kwargs) -> list[float | dict[str, float]]:
     ...
 ```
 
 Wired only through `batched_async_rm` — implement per-sample routing inside your
 batched function if needed. Once set, `--rm-type` and `metadata.rm_type` are ignored: the
-custom function is the whole dispatch.
+custom function is the whole dispatch (returning scalar floats, a dict selected by
+`--reward-key`, or a dict containing `<stream_view_name>` entries on multi-view runs).
 
 ```bash
 --custom-rm-path my_project.rewards.aesthetic_rm
@@ -293,8 +294,8 @@ Replace GRPO advantage normalization in
 `RolloutManager._post_process_rewards`.
 
 ```python
-def post_process(args, samples) -> tuple[list[float], list[float]]:
-    # Returns (raw_rewards, normalized_rewards)
+def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+    # Returns (raw_rewards_by_stream_view, rewards_by_stream_view)
     ...
 ```
 
@@ -379,7 +380,12 @@ steps' pairs that `--diffusion-recompute-old-log-prob` runs for Flow-GRPO, and t
 needs an `ode` rollout from the actor's weights with every step trained through `sde_window`, no reference
 model, plain `--micro-batch-size` without a shape strategy, at most 2 optimizer steps per rollout, at least 2
 samples per prompt split evenly over those steps, and the contiguous DP split with whole prompts per rank; it
-trains the primary stream only and does not run under `train_diffusion_async.py`.
+does not run under `train_diffusion_async.py`. On multi-stream audio-video families (`ltx_av`, `h3` `t2va`), pass
+`--stream-mode separate` to compute an independent `G_s(c)`, guidance check, and trust-region mask per supervised
+stream (logged under `art_*_<stream>`), or `--stream-mode flatten` to concatenate supervised streams into one `joint`
+view sharing a single scalar reward, a single `has_guidance` flag, and a single joint trust-region `masked` boolean
+(so non-zero guidance on one modality trains the concatenated vector, and exceeding `--diffusion-art-mask-threshold`
+masks both streams together).
 
 DiT forward always stays in the FSDP actor; the loss hook only computes the
 objective.
