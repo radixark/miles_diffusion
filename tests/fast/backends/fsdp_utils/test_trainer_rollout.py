@@ -232,7 +232,7 @@ def test_dmd2_multistream_trainer_rollout_and_data_conversion():
     for sample, res in zip(samples, results, strict=True):
         _apply_trainer_result_to_sample(sample, res, args)
 
-    converted = expand_dmd2_pairs(args, samples, [0.0, 0.0], [0.0, 0.0])["train_data"]
+    converted = expand_dmd2_pairs(args, samples, {"joint": [0.0, 0.0]}, {"joint": [0.0, 0.0]})["train_data"]
     assert len(converted) == 2
     assert [pair["step_index"] for pair in converted] == [0, 2]
     for pair in converted:
@@ -314,7 +314,7 @@ def test_flow_grpo_sde_window_trainer_rollout_zero_logprob_diff_and_microbatch_p
     for sample, res in zip(samples, res_mb1, strict=True):
         _apply_trainer_result_to_sample(sample, res, args)
 
-    pairs = expand_grpo_pairs(args, samples, [1.0, -1.0], [0.8, 0.2])["train_data"]
+    pairs = expand_grpo_pairs(args, samples, {"visual": [1.0, -1.0]}, {"visual": [0.8, 0.2]})["train_data"]
     assert len(pairs) == 4  # 2 samples x 2 SDE steps
     for pair in pairs:
         lat = pair["latent"]["visual"].unsqueeze(0)
@@ -451,6 +451,7 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
         return Namespace(
             **vars(validated),
             hf_checkpoint="MiniMaxAI/MiniMax-H3",
+            num_gpus_per_node=8,
             rollout_num_gpus_per_engine=1,
             sglang_tp_size=1,
             sglang_sp_degree=1,

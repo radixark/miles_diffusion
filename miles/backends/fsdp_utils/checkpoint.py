@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from itertools import chain
@@ -438,5 +439,10 @@ def save(actor: Any, iteration: int) -> None:
         tracker_file = base_dir / "latest_checkpointed_iteration.txt"
         tracker_file.write_text(str(step_id))
         logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
+        if actor.args.save_total_limit is not None:
+            # By time, not by step: the directory may hold later steps of an earlier run.
+            by_time = sorted(base_dir.glob("iter_*"), key=lambda path: path.stat().st_mtime)
+            for old_dir in by_time[: -actor.args.save_total_limit]:
+                shutil.rmtree(old_dir)
 
     dist.barrier()

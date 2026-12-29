@@ -142,7 +142,7 @@ def test_l2_converter_pairs_match_direct_indexing():
     rewards = [0.1, 0.2, 0.3]
     raw_rewards = [0.4, 0.5, 0.6]
 
-    out = expand_samples_to_train_pairs(_ARGS, samples, rewards, raw_rewards)
+    out = expand_samples_to_train_pairs(_ARGS, samples, {"visual": rewards}, {"visual": raw_rewards})
     pairs = out["train_data"]
 
     # count + sample-major ordering; no batch-level grid rides along
@@ -162,8 +162,8 @@ def test_l2_converter_pairs_match_direct_indexing():
             # per-sample fields
             assert p["sample_index"] == s.index
             assert p["prompt"] == s.prompt
-            assert p["advantage"] == float(rewards[si])
-            assert p["raw_reward"] == float(raw_rewards[si])
+            assert p["advantage"] == {"visual": float(rewards[si])}
+            assert p["raw_reward"] == {"visual": float(raw_rewards[si])}
             assert p["denoising_env"] is s.denoising_env
             # per-timestep fields, under their stream name == direct sde-indexed trajectory rows
             assert torch.equal(p["latent"]["visual"], lat[idx])
@@ -188,7 +188,7 @@ def test_l2_converter_requires_sigmas():
     T, sde = 4, [0, 2]
     samples = [_mk_sample(i, T, sde, with_sigmas=False, with_debug=False) for i in range(2)]
     try:
-        expand_samples_to_train_pairs(_ARGS, samples, [1.0, 2.0], [1.0, 2.0])
+        expand_samples_to_train_pairs(_ARGS, samples, {"visual": [1.0, 2.0]}, {"visual": [1.0, 2.0]})
     except ValueError:
         pass
     else:

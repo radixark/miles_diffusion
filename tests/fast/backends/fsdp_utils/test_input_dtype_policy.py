@@ -42,7 +42,6 @@ def _prepared(**overrides):
         pos_cond=pos_cond,
         neg_cond=None,
         joint_cond=None,
-        advantage=torch.zeros(1),
     )
     return PreparedBatch(**{**fields, **overrides})
 

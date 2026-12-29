@@ -25,7 +25,7 @@ from miles.backends.fsdp_utils.trainer_rollout import (
 from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
-from miles.rollout.rm_hub import batched_async_rm
+from miles.rollout.rm_hub import COLOCATED_RM_NAMES, batched_async_rm, requires_decoded_media
 from miles.rollout.sglang_diffusion_rollout import (
     GenerateState,
     apply_shape_strategy,
@@ -82,22 +82,13 @@ def _require_runtime() -> TrainerRolloutRuntime:
 def _needs_decoded_media(args: Namespace, *, evaluation: bool) -> bool:
     if evaluation:
         return True
-    if args.rm_type != "none" or args.custom_rm_path is not None:
-        return True
-    return False
+    if getattr(args, "reward_weights_by_stream_view", None) is not None:
+        return requires_decoded_media(args)
+    return args.custom_rm_path is not None or args.rm_type != "none"
 
 
 def _has_colocated_rm(args: Namespace) -> bool:
-    return any(
-        (
-            args.pickscore_reward_colocate,
-            args.hps_reward_colocate,
-            args.hpsv3_reward_colocate,
-            args.clap_reward_colocate,
-            args.dover_reward_colocate,
-            args.audiobox_reward_colocate,
-        )
-    )
+    return any(getattr(args, f"{name}_reward_colocate", False) for name in COLOCATED_RM_NAMES)
 
 
 def _build_encode_only_sampling_params(args: Namespace, *, evaluation: bool) -> dict[str, Any]:

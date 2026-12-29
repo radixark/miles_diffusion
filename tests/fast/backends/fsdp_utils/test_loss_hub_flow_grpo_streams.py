@@ -132,7 +132,7 @@ def _prepared(rollout, stream_names):
     streams = {stream_name: rollout.streams[stream_name] for stream_name in stream_names}
     return SimpleNamespace(
         latents={stream_name: stream.latent for stream_name, stream in streams.items()},
-        advantage=rollout.advantage,
+        advantage={"joint": rollout.advantage},
         component_name="dit",
         extras={
             "next_latents": {stream_name: stream.next_latent for stream_name, stream in streams.items()},
@@ -220,7 +220,7 @@ def test_converted_pairs_are_keyed_by_the_primary_stream_and_prepare_reads_them(
         train_metadata={"sde_step_indices": sde_steps},
     )
     args = SimpleNamespace(primary_stream="main", forward_extra_streams=[])
-    pairs = expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])["train_data"]
+    pairs = expand_samples_to_train_pairs(args, [sample], {"main": [0.5]}, {"main": [0.5]})["train_data"]
 
     prepared = flow_grpo_batch(_prepare_ctx(), pairs, microbatch_id=0, optim_step_idx=0)
 
@@ -268,7 +268,7 @@ def test_converter_pairs_every_requested_stream_from_its_own_trajectory():
     sample = _sample_with_an_extra_stream({"echo": echo})
     args = SimpleNamespace(primary_stream="main", forward_extra_streams=["echo"])
 
-    pairs = expand_samples_to_train_pairs(args, [sample], [0.5], [0.5])["train_data"]
+    pairs = expand_samples_to_train_pairs(args, [sample], {"joint": [0.5]}, {"joint": [0.5]})["train_data"]
 
     assert len(pairs) == 2
     for pair, step in zip(pairs, [1, 2], strict=True):
@@ -296,7 +296,9 @@ def test_a_rolled_out_stream_the_models_forward_does_not_read_is_an_error():
     echo = RolloutStreamData(rollout_log_probs=torch.zeros(4))
 
     with pytest.raises(ValueError, match=r"rolled-out streams \['echo'\] that the model's forward does not read"):
-        expand_samples_to_train_pairs(args, [_sample_with_an_extra_stream({"echo": echo})], [0.5], [0.5])
+        expand_samples_to_train_pairs(
+            args, [_sample_with_an_extra_stream({"echo": echo})], {"main": [0.5]}, {"main": [0.5]}
+        )
 
 
 def test_a_requested_stream_the_response_lacks_is_an_error():
@@ -304,14 +306,14 @@ def test_a_requested_stream_the_response_lacks_is_an_error():
     args = SimpleNamespace(primary_stream="main", forward_extra_streams=["echo"])
 
     with pytest.raises(ValueError, match="no rollout data for the extra streams"):
-        expand_samples_to_train_pairs(args, [_sample_with_an_extra_stream({})], [0.5], [0.5])
+        expand_samples_to_train_pairs(args, [_sample_with_an_extra_stream({})], {"joint": [0.5]}, {"joint": [0.5]})
 
 
 def test_prepare_stacks_every_stream_of_the_pairs(rollout):
     """Reading one stream by name would drop the other's latents, sigmas and old log-probs without an error."""
     pairs = [
         {
-            "advantage": ADVANTAGE[index],
+            "advantage": {"joint": ADVANTAGE[index]},
             "denoising_env": DenoisingEnv(),
             "latent": {stream_name: stream.latent[index] for stream_name, stream in rollout.streams.items()},
             "next_latent": {stream_name: stream.next_latent[index] for stream_name, stream in rollout.streams.items()},
@@ -354,7 +356,7 @@ def test_a_multi_dit_family_routes_by_the_primary_streams_timestep(rollout):
     # The two streams sit in different phases: 100 is low-noise, 900 is high-noise.
     timestep = {"wide": torch.tensor(100.0), "narrow": torch.tensor(900.0)}
     pair = {
-        "advantage": 1.0,
+        "advantage": {"joint": 1.0},
         "denoising_env": DenoisingEnv(),
         "latent": {stream_name: stream.latent[0] for stream_name, stream in rollout.streams.items()},
         "next_latent": {stream_name: stream.next_latent[0] for stream_name, stream in rollout.streams.items()},

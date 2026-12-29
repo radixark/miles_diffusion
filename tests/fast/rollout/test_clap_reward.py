@@ -172,10 +172,10 @@ async def test_the_clap_pool_refuses_silence_and_sends_no_video(monkeypatch):
 async def test_batched_async_rm_uses_clap_batch_fast_path(monkeypatch):
     clap_rm = AsyncMock(return_value=[0.3, 0.1])
     monkeypatch.setattr(clap_module, "clap_rm", clap_rm)
-    args = Namespace(custom_rm_path=None, rm_type="clap")
+    args = Namespace(custom_rm_path=None, rm_type="clap", reward_weights_by_stream_view={"visual": {"clap": 1.0}})
     samples = [Sample(index=3), Sample(index=1)]
 
-    assert await batched_async_rm(args, samples) == [0.3, 0.1]
+    assert await batched_async_rm(args, samples) == [{"clap": 0.3, "visual": 0.3}, {"clap": 0.1, "visual": 0.1}]
     clap_rm.assert_awaited_once_with(args, samples)
 
 

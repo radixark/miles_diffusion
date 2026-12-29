@@ -441,7 +441,10 @@ def test_media_logging_takes_the_samples_that_kept_an_output(monkeypatch):
         ),
         rollout_id=0,
         conversion=Conversion("pairs", "test", lambda *args: None),
-        _post_process_rewards=lambda samples: ([1.0] * len(samples), [0.0] * len(samples)),
+        _post_process_rewards=lambda samples: (
+            {"visual": [1.0] * len(samples)},
+            {"visual": [0.0] * len(samples)},
+        ),
         _log_images_async=lambda media, **kwargs: logged.append(media["rollout_media/sample_images"]),
     )
     monkeypatch.setattr(rollout_module.tracking_utils, "log", lambda *args, **kwargs: None)

@@ -13,9 +13,9 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), or `none` for a constant 0 when the loss reads no reward (DMD2), which also skips decoding training rollouts; ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
-| Per-sample override | `metadata.rm_type` in JSONL | Overrides global `--rm-type` |
+| Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
 
 ## 2. Built-in reward models
@@ -434,23 +434,14 @@ function that reads `args.rm_url`.
 ```
 generate_and_rm_microgroup()
   → batched_async_rm(args, microgroup)          # rm_hub/__init__.py
-    → custom_rm_path?  user batched function
-    → all pickscore?   pickscore_rm (batched)
-    → all hps?         hps_rm (batched)
-    → all hpsv3?       hpsv3_rm (batched)
-    → all geneval?     geneval_rm (batched, expected objects from metadata)
-    → all clap?        clap_rm (batched, scores the waveform)
-    → all dover?       dover_rm (batched video clips)
-    → all audiobox?    audiobox_rm (batched, scores the waveform on the selected aesthetic axis)
-    → all ocr?         ocr_rm (batched, one image per actor call)
-    → all custom_api?  custom_api_rm (batched, one request per actor call)
-    → all openai_api?  openai_api_rm (batched, one request per actor call)
-    → else             per-sample async_rm → ocr / pickscore / hps / hpsv3 / geneval / clap / dover / audiobox / custom_api / openai_api / NotImplementedError
+    → custom_rm_path?   user batched function -> float or dict[str, float]
+    → built-in union    score unique RMs needed across samples once via asyncio.gather,
+                        record raw RM entries + per-view weighted sums -> dict[str, float]
   → sample.reward = score
 
 # after the rollout, in the RolloutManager Ray actor:
 RolloutManager._convert_samples_to_train_data()
-  → _post_process_rewards()                     # GRPO advantage normalization
+  → _post_process_rewards()                     # GRPO advantage normalization per stream view
 ```
 
 Every built-in reward hands its pool one `GeneratedMedia` per sample (`miles/utils/types.py`): `visual` is
@@ -494,12 +485,14 @@ Dataset repo: [`rockdu/miles-diffusion-datasets`](https://huggingface.co/dataset
 
 ### Per-sample rm_type override
 
-JSONL `metadata.rm_type` overrides the global `--rm-type` for that sample:
+JSONL `metadata.rm_type` overrides a plain scalar `--rm-type` for that sample:
 
 ```python
 # rm_hub/__init__.py
 metadata.get("rm_type") or args.rm_type
 ```
 
-Mixed rm_types within one microgroup fall back to per-sample dispatch (no
-batched fast path).
+Samples within a microgroup are grouped by resolved `rm_type` so each unique
+scorer runs batched once. Combining `metadata.rm_type` with a linear-combination
+or per-view `--rm-type` expression raises `ValueError` instead of silently
+ignoring either side.
