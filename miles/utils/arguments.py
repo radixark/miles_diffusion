@@ -24,7 +24,7 @@ from miles.backends.fsdp_utils.configs import train_pipeline_config
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_supports_stream_views
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub import COLOCATED_RM_NAMES, resolve_reward_weights_by_stream_view
+from miles.rollout.rm_hub import COLOCATED_RM_NAMES, requires_decoded_media, resolve_reward_weights_by_stream_view
 from miles.streams.view import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_views
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -2658,7 +2658,12 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
             f"--rollout-denoise-backend trainer requires --rollout-function-path in {list(allowed_rollout_fns)}, "
             f"got {args.rollout_function_path!r}"
         )
-    if args.rm_type != "none" or args.custom_rm_path is not None or args.eval_interval is not None:
+    needs_rm_decode = (
+        requires_decoded_media(args)
+        if getattr(args, "reward_weights_by_stream_view", None) is not None
+        else (args.custom_rm_path is not None or args.rm_type != "none")
+    )
+    if needs_rm_decode or args.eval_interval is not None:
         raise ValueError(
             "--rollout-denoise-backend trainer does not yet support trainer-side VAE decoding for reward models "
             "or online evaluation; use --rm-type none without --custom-rm-path or --eval-interval"
@@ -3502,7 +3507,6 @@ def miles_validate_args(args):
 
     validate_dmd2_args(args)
     validate_art_args(args)
-    validate_trainer_rollout_args(args, cfg_cls)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights
     validate_frozen_params_in_forward_dtype_args(args)
@@ -3580,3 +3584,4 @@ def miles_validate_args(args):
     else:
         args.stream_filter_policy = "any"
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, stream_view_names)
+    validate_trainer_rollout_args(args, cfg_cls)

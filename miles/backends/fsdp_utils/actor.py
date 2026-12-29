@@ -9,7 +9,6 @@ import torch.distributed as dist
 
 from miles.ray.train_actor import TrainRayActor
 from miles.utils import tracking_utils, train_metric_utils
-from miles.utils.arguments import rollout_skips_dit
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.memory_utils import clear_memory, print_memory
@@ -246,6 +245,8 @@ class FSDPTrainRayActor(TrainRayActor):
         checkpoint_payload = checkpoint.load(self)
 
         # sglang-d now supports /update_weights_from_tensor (PR #20464).
+        from miles.utils.arguments import rollout_skips_dit
+
         if self.args.train_only or rollout_skips_dit(self.args):
             self.weight_updater = None
         elif self.args.use_lora:
