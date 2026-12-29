@@ -2658,6 +2658,13 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
             f"--rollout-denoise-backend trainer requires --rollout-function-path in {list(allowed_rollout_fns)}, "
             f"got {args.rollout_function_path!r}"
         )
+    if args.eval_interval is not None:
+        eval_fn_path = args.eval_function_path or args.rollout_function_path
+        if eval_fn_path not in allowed_rollout_fns:
+            raise ValueError(
+                f"--rollout-denoise-backend trainer with --eval-interval requires --eval-function-path in "
+                f"{list(allowed_rollout_fns)}, got {eval_fn_path!r}"
+            )
     args.rollout_skips_dit = True
     args.rollout_vae_load_mode = "encoder_only" if cfg_cls.rollout_encode_uses_vae(args) else "none"
     needs_rm_decode = (

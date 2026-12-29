@@ -449,15 +449,17 @@ class FSDPTrainRayActor(TrainRayActor):
 
         # Decode on sp_rank == 0 only (every SP rank holds the same full final latents, avoiding redundant work).
         any_decode = any(task.decode_media for task in local_tasks)
-        if any_decode and sp_rank == 0:
-            self._decode_trainer_rollout_batch(
-                local_tasks,
-                results,
-                final_latents_by_sample,
-                device=device,
-            )
-        # Ensure every rank has returned its VAE to CPU before colocated RM or next trainer group wakes.
-        dist.barrier(group=get_gloo_group())
+        try:
+            if any_decode and sp_rank == 0:
+                self._decode_trainer_rollout_batch(
+                    local_tasks,
+                    results,
+                    final_latents_by_sample,
+                    device=device,
+                )
+        finally:
+            # Ensure every rank clears the barrier even if a decoding rank raises, so sibling ranks never deadlock.
+            dist.barrier(group=get_gloo_group())
 
         return results if sp_rank == 0 else None
 

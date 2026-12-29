@@ -33,6 +33,7 @@ from miles.rollout.rm_hub import (
     parse_reward_weights,
     parse_rm_type_by_stream_view,
     requires_decoded_media,
+    rm_may_require_audio,
 )
 from miles.rollout.sglang_diffusion_rollout import (
     EVAL_PROMPT_DATASET,
@@ -89,9 +90,6 @@ def _require_runtime() -> TrainerRolloutRuntime:
     return _RUNTIME
 
 
-_AUDIO_RM_TYPES = frozenset({"clap", "audiobox", "custom_api"})
-
-
 def _sample_rm_names(args: Namespace, sample: Sample | None) -> set[str]:
     metadata = sample.metadata if sample is not None and isinstance(sample.metadata, dict) else {}
     override = (metadata.get("rm_type") or "").strip()
@@ -129,7 +127,7 @@ def _needs_decoded_audio(
         return False
     if evaluation or args.custom_rm_path is not None or log_media:
         return True
-    return bool(_sample_rm_names(args, sample) & _AUDIO_RM_TYPES)
+    return any(rm_may_require_audio(rm) for rm in _sample_rm_names(args, sample))
 
 
 def _has_colocated_rm(args: Namespace) -> bool:
