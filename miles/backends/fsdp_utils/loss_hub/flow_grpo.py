@@ -68,12 +68,10 @@ def flow_grpo_batch(
     log_prob_rollout = (
         stack_train_pair_field(batch, "log_prob_rollout", device) if "log_prob_rollout" in batch[0] else None
     )
-    advantage = torch.tensor(
-        [float(pair["advantage"]) for pair in batch],
-        device=device,
-        dtype=torch.float32,
-    )
-    advantage = torch.clamp(advantage, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+    advantage = {
+        stream_view_name: torch.clamp(view_advantages, -args.diffusion_adv_clip_max, args.diffusion_adv_clip_max)
+        for stream_view_name, view_advantages in stack_train_pair_field(batch, "advantage", device).items()
+    }
 
     guidance_scale = args.diffusion_guidance_scale
     true_cfg_scale = args.diffusion_true_cfg_scale
@@ -234,9 +232,10 @@ def flow_grpo_loss_formula(
         else prepared.extras["log_prob_old"]
     )
     log_prob_old = _combine_streams(log_prob_old_by_stream, stream_weights)
+    (advantage,) = prepared.advantage.values()
     ratio = torch.exp(log_prob_new - log_prob_old)
-    unclipped = -prepared.advantage * ratio
-    clipped = -prepared.advantage * torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
+    unclipped = -advantage * ratio
+    clipped = -advantage * torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
     per_pair_loss = torch.maximum(unclipped, clipped)
 
     rollout_prev_means = {}
@@ -256,7 +255,7 @@ def flow_grpo_loss_formula(
             stream_name=stream_name,
             next_latents=next_latents[stream_name],
             log_ratio=log_prob_new - log_prob_old,
-            advantage=prepared.advantage,
+            advantage=advantage,
             clip_range=clip_range,
             loss_dtype=per_pair_loss.dtype,
             metrics=metrics,
@@ -297,7 +296,7 @@ def flow_grpo_loss_formula(
             for stream_name, stream_kl_sum in kl_sum_by_stream.items():
                 metrics.emit_mean(f"kl_loss_{stream_name}", total=stream_kl_sum, count=bsz)
         metrics.emit_mean("loss_abs_mean", total=per_pair_loss.abs().sum(), count=bsz)
-        metrics.emit_mean("adv_abs_mean", total=prepared.advantage.abs().sum(), count=bsz)
+        metrics.emit_mean("adv_abs_mean", total=advantage.abs().sum(), count=bsz)
         metrics.emit_mean("ratio_abs_minus_1", total=(ratio - 1.0).abs().sum(), count=bsz)
         metrics.emit_mean("approx_kl", total=0.5 * ((log_prob_new - log_prob_old) ** 2).sum(), count=bsz)
         metrics.emit_mean("clipfrac", total=(torch.abs(ratio - 1.0) > clip_range).float().sum(), count=bsz)

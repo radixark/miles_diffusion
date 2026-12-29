@@ -33,8 +33,9 @@ from miles.backends.fsdp_utils.loss_hub.art import (
 )
 from miles.backends.fsdp_utils.metrics import new_metric_buffer
 from miles.backends.fsdp_utils.sde_step_backend import FlowSdeStepBackend
-from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs
+from miles.ray.data_conversion_hub.art import expand_samples_to_train_pairs
 from miles.rollout.step_strategy_hub import sde_window
+from miles.streams.view import build_stream_views
 from miles.utils.types import DenoisingEnv, DiTTrajectory, Sample
 
 # A name no model gives a stream: the hooks must take it from args.primary_stream.
@@ -170,7 +171,13 @@ def _loss(step, velocity, *, batch=None, metrics=None, mask_threshold=math.inf, 
     nan = torch.full((4,), math.nan)
     return art_loss_formula(
         SimpleNamespace(
-            args=Namespace(primary_stream=STREAM, diffusion_art_mask_threshold=mask_threshold),
+            args=Namespace(
+                primary_stream=STREAM,
+                forward_extra_streams=[],
+                stream_views=build_stream_views((STREAM,)),
+                fsdp_supervised_streams=[STREAM],
+                diffusion_art_mask_threshold=mask_threshold,
+            ),
             device=torch.device("cpu"),
         ),
         _batch(step) if batch is None else batch,
@@ -305,7 +312,13 @@ def test_debug_mode_compares_v_old_with_the_engines_velocity(step):
 
 def _hook_ctx(num_steps_per_rollout=1):
     return SimpleNamespace(
-        args=Namespace(primary_stream=STREAM, n_samples_per_prompt=4, num_steps_per_rollout=num_steps_per_rollout)
+        args=Namespace(
+            primary_stream=STREAM,
+            stream_views=build_stream_views((STREAM,)),
+            fsdp_supervised_streams=[STREAM],
+            n_samples_per_prompt=4,
+            num_steps_per_rollout=num_steps_per_rollout,
+        )
     )
 
 
@@ -315,14 +328,17 @@ def _rank_pairs():
     pairs = []
     for position in range(8):
         reward = torch.rand((), generator=generator).item()
+        step_next_latents = [torch.randn(*LATENT, generator=generator) for _ in range(3)]
+        final_x0 = step_next_latents[-1]
         pairs += [
             {
                 "sample_index": 10 + position,
                 "prompt": f"prompt {position // 4}",
-                "raw_reward": reward,
+                "raw_reward": {STREAM: reward},
                 # The opposite sign: a direction taken from the advantages would point down the reward.
-                "advantage": -reward,
-                "next_latent": {STREAM: torch.randn(*LATENT, generator=generator), OTHER: torch.tensor(math.nan)},
+                "advantage": {STREAM: -reward},
+                "final_x0": {STREAM: final_x0},
+                "next_latent": {STREAM: step_next_latents[step_index], OTHER: torch.tensor(math.nan)},
                 "next_sigma": {STREAM: torch.tensor(next_sigma), OTHER: torch.tensor(math.nan)},
                 "step": step_index,
             }
@@ -335,7 +351,7 @@ def test_every_pair_gets_the_guidance_of_its_prompts_final_x0s():
     # A sample's final x0 is its last pair's next latent; samples 10..13 are prompt 0, 14..17 prompt 1.
     pairs = _rank_pairs()
     x0 = torch.stack([pair["next_latent"][STREAM] for pair in pairs[2::3]])
-    rewards = torch.tensor([pair["raw_reward"] for pair in pairs[2::3]])
+    rewards = torch.tensor([pair["raw_reward"][STREAM] for pair in pairs[2::3]])
     guidance = reward_guidance(x0, rewards, 4)
 
     out = attach_reward_guidance(_hook_ctx(), pairs)
@@ -365,13 +381,20 @@ def test_each_optimizer_step_gets_samples_of_every_prompt():
         pytest.param(lambda pair: pair["sample_index"] < 17, id="part of a prompt's samples"),
         # a0 a2 b0 b2: four samples, as many as a prompt has, of two prompts.
         pytest.param(lambda pair: pair["sample_index"] % 2 == 0, id="a stride shard"),
-        # The last pair's next latent, at sigma 1 / 3, would be aggregated as the final x0.
-        pytest.param(lambda pair: pair["step"] < 2, id="no pair of the final step"),
     ],
 )
 def test_a_rank_without_all_final_x0s_of_each_prompt_is_rejected(held):
+    pairs = [pair for pair in _rank_pairs() if held(pair)]
     with pytest.raises(ValueError, match="aggregates the final x0s of all of a prompt's samples on one DP rank"):
-        attach_reward_guidance(_hook_ctx(), [pair for pair in _rank_pairs() if held(pair)])
+        attach_reward_guidance(_hook_ctx(), pairs)
+
+
+def test_pairs_without_final_x0_are_rejected():
+    pairs = _rank_pairs()
+    for pair in pairs:
+        pair.pop("final_x0")
+    with pytest.raises(ValueError, match="aggregates the final x0s of all of a prompt's samples on one DP rank"):
+        attach_reward_guidance(_hook_ctx(), pairs)
 
 
 NUM_ROLLOUT_STEPS = 4
@@ -420,6 +443,8 @@ def test_converted_pairs_run_through_the_hooks_in_the_trunks_order():
         args=Namespace(
             primary_stream=STREAM,
             forward_extra_streams=[],
+            stream_views=build_stream_views((STREAM,)),
+            fsdp_supervised_streams=[STREAM],
             n_samples_per_prompt=2,
             num_steps_per_rollout=2,
             diffusion_art_mask_threshold=MASK_THRESHOLD,
@@ -437,7 +462,9 @@ def test_converted_pairs_run_through_the_hooks_in_the_trunks_order():
         models={"dit": object()},
     )
 
-    pairs = hooks.train_input(ctx, expand_samples_to_train_pairs(ctx.args, samples, rewards, rewards)["train_data"])
+    pairs = hooks.train_input(
+        ctx, expand_samples_to_train_pairs(ctx.args, samples, {STREAM: rewards}, {STREAM: rewards})["train_data"]
+    )
 
     assert [pair["sample_index"] for pair in pairs] == [10] * 4 + [12] * 4 + [11] * 4 + [13] * 4
     better_minus_worse = samples[1].dit_trajectory.latents[-1] - samples[0].dit_trajectory.latents[-1]

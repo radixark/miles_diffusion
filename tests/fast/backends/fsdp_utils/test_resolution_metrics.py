@@ -63,7 +63,7 @@ def _run_loss(metrics, resolution, log_prob_new, log_prob_old, log_prob_rollout=
     )
     prepared = SimpleNamespace(
         latents={STREAM: torch.zeros(bsz, 1)},
-        advantage=torch.ones(bsz),
+        advantage={STREAM: torch.ones(bsz)},
         component_name="transformer",
         extras={
             "next_latents": {STREAM: torch.zeros(bsz, 1)},

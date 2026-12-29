@@ -56,7 +56,7 @@ do not.
 | `--actor-num-nodes` | `1` | Nodes for the training actor. |
 | `--actor-num-gpus-per-node` | `8` | GPUs per actor node. Train world size is the product. |
 | `--rollout-num-gpus` | – | GPUs for rollout-side work. Forced to the train world size under `--colocate`. |
-| `--rollout-num-gpus-per-engine` | `1` | GPUs per sglang-d engine (its `num_gpus`). By default they all go to TP (`--sglang-tp-size`); SP is opt-in via `--sglang-sp-degree`, with `tp × sp` equal to this value (checked when both are set). CFG-parallel (`--sglang-enable-cfg-parallel`) is not supported for training — the trainer's CFG combine does not match it. |
+| `--rollout-num-gpus-per-engine` | `1` | GPUs per sglang-d engine (its `num_gpus`). By default they all go to TP (`--sglang-tp-size`); SP is opt-in via `--sglang-sp-degree`, with `tp × sp` equal to this value (checked when both are set). CFG-parallel (`--sglang-enable-cfg-parallel`) is not supported for training — the trainer's CFG combine does not match it. An engine larger than `--num-gpus-per-node` spans whole nodes, one sgl-d process per node. |
 | `--num-gpus-per-node` | `8` | Total GPUs the job may use per node. **Set this when using fewer than 8.** |
 | `--colocate` | off | Train and rollout share GPUs and sync weights over CUDA IPC. Without it, rollout runs on its own `--rollout-num-gpus` and weights sync over NCCL (required by `train_diffusion_async.py`). |
 
@@ -123,7 +123,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--actor-num-nodes` | int | `1` | |
 | `--actor-num-gpus-per-node` | int | `8` | |
 | `--rollout-num-gpus` | int | – | For train-only SFT, unset colocates encoders with training; set it to reserve dedicated encoder GPUs, which also lets encoding overlap training. |
-| `--rollout-num-gpus-per-engine` | int | `1` | sgl-d `num_gpus` per engine; defaults to all-TP. |
+| `--rollout-num-gpus-per-engine` | int | `1` | sgl-d `num_gpus` per engine; defaults to all-TP. Fits in one node or spans whole nodes. |
 | `--num-gpus-per-node` | int | `8` | |
 | `--colocate` | flag | off | Train and rollout share GPUs and sync weights over CUDA IPC; without it, rollout gets its own GPUs and weights sync over NCCL. Async training requires it off. |
 | `--offload` | flag | off | `--offload-train` + `--offload-rollout`. |
@@ -145,12 +145,17 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
 | `--dp-replicate-size` | int | `1` | Hybrid sharding: replica count. `dp_shard` takes the ranks left over from this and SP. |
+| `--expert-parallel-size` | int | `1` | Splits each MoE layer's experts over this many ranks; tokens travel to their experts. Needs a model whose experts are a `StackedExperts`. With `--expert-fsdp-size`, must divide the world size. |
+| `--expert-fsdp-size` | int | `1` | Shards each expert-parallel rank's experts over this many ranks, as FSDP does; the ranks left over by it and `--expert-parallel-size` hold whole copies of the experts. Independent of `--dp-replicate-size`. |
 | `--sequence-parallel-size` | int | `1` | USP = Ulysses × Ring. |
 | `--ulysses-degree` | int | `0` | `0` = auto (Ulysses fills SP). The ring degree is SP ÷ this. |
 | `--ring-algorithm` | str | `rotate` | How a ring stage (ring degree > 1) attends, in every call of the run. `rotate`: torch's ring attention; needs torch ≥ 2.11, a ring-capable attention backend and a sequence length the SP size divides. `gather`: each member gathers the others' keys and values and attends once, on `--fsdp-attention-backend`, whatever the length. MiniMax H3 runs a ring stage only with `gather`. |
 | `--fsdp-attention-backend` | str | – | diffusers `set_attention_backend` value. On diffusers models `_flash_3` / `_flash_4` run the flash-attn package installed in the image, with a backward; diffusers downloads nothing. MiniMax H3's native package takes `native`, `_flash_3` and `_flash_4`, on the same installed packages. |
 | `--fsdp-flow-shift` | str | – | SFT training sigma grid shift per latent stream, e.g. `visual=12,audio=3`; a bare number is the visual shift. `dmd2` noises its critic on this grid and takes one shift per stream; other RL pairs carry their rollout sigmas instead. Distinct from `--diffusion-flow-shift`. |
-| `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
+| `--fsdp-supervised-streams` | str | – | Latent streams the main objective trains: SFT supervises them, Flow-GRPO scores them, DMD2 distills them, and DiffusionNFT / DiffusionART optimize them via `--stream-mode`. A stream left out is still fed to the DiT, but the main objective skips it. SFT defaults to `visual,audio` and must include `visual`; a rollout loss on a model whose forward reads several streams must name them. |
+| `--stream-mode` | str | – | Required when `--fsdp-supervised-streams` names multiple streams on a stream-view loss (`nft`, `art`): `separate` builds one `StreamView` per stream with its own reward/advantage or guidance and sums $\sum_i w_i L_i$ (`--stream-loss-weight`, without dividing by $\sum_i w_i$); `flatten` concatenates all supervised streams into one `joint` `StreamView` with a shared advantage/guidance and per-element mean reduction (weighting each stream by latent element count). |
+| `--stream-loss-weight` | str | – | Per-stream loss weights under `--stream-mode separate` (e.g. `visual=1.0,audio=0.5`), scaling the total loss directly as $\sum_i w_i L_i$ without normalizing by $\sum_i w_i`; omitted streams default to `1.0`. |
+| `--stream-filter-policy` | str | `any` | Zero-std dynamic filter policy under `--stream-mode separate` with `--dynamic-sampling-filter-path`: `any` keeps a prompt group when at least one view has non-zero reward std; `all` requires every view to vary; `primary` checks only the primary stream view. Rejected when only one `StreamView` is active or when no dynamic filter is enabled. |
 | `--gradient-checkpointing` | flag | off | |
 | `--gradient-checkpointing-attention-output-cache-gib` | float | `0` | With `--gradient-checkpointing`: GiB per GPU of attention outputs a training forward keeps from its first pass until its backward, so that a checkpointed block is recomputed without its attention kernel, to the same gradients. A block whose output no longer fits recomputes it; the trainer logs how many blocks the first forward kept. MiniMax H3's native package only, on `_flash_3` / `_flash_4` and without sequence parallelism; it keeps all 50 blocks' in about 6.8 GiB per 10,000 rows of the packed sequence. |
 | `--deterministic-mode` | flag | off | See [Deterministic Training](../advanced/deterministic.md). |
@@ -315,11 +320,11 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | `pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api`, or `none` (constant 0, for a loss that reads no reward such as `dmd2`; training rollouts then skip the engine's VAE decode, which needs an engine with `rollout_return_generated_output`, while eval still decodes). Overridable per sample via `metadata.rm_type`. Ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api` / `none`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms), or per-view mappings under `--stream-mode separate` (`visual=pickscore,audio=0.7*clap+0.3*audiobox`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type`; ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
-| `--custom-rm-path` | str | – | `async def rm(args, samples) -> list[float]`. Batched only; replaces the `--rm-type` dispatch entirely. Shipped: `miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm` (weighted sum of built-in rewards). |
+| `--custom-rm-path` | str | – | `async def rm(args, samples) -> list[float \| dict[str, float]]`. Batched only; replaces the `--rm-type` dispatch entirely. Shipped: `miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm` (weighted sum of built-in rewards). |
 | `--custom-rm-args` | str | – | Opaque config string for the custom RM, read as `args.custom_rm_args`; e.g. `"hps=0.7,pickscore=0.3"` for `rm_hub.weighted_mixture_rm`. |
 | `--rm-url` | str | – | URL of a remote reward service, e.g. `http://localhost:8000`; mirrors miles core. No built-in `--rm-type` reads it yet, so read it from a `--custom-rm-path` function. |
 | `--reward-key` | str | – | For dict-valued rewards: the entry GRPO trains on. Every entry is also logged as `rollout/reward/<key>_mean` and `eval/<dataset>/<key>`. |
@@ -410,6 +415,7 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--save` | str | – | |
 | `--save-interval` | int | – | Requires `--save`. |
+| `--save-total-limit` | int | – | Keeps only the newest N checkpoints of `--save`, newest by modification time, deleting older ones after each save. Default: all. |
 | `--no-save-optim` | flag | off | Skips AdamW and LR-scheduler state; `--load` still resumes the model, EMA, and RNG with a fresh optimizer. |
 | `--load` | str | – | |
 | `--ckpt-step` | int | – | Defaults to `latest_checkpointed_iteration.txt`. |
@@ -422,7 +428,8 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--use-wandb` | flag | off | |
 | `--wandb-project` | str | – | |
-| `--wandb-group` / `--wandb-run-id` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-group` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-run-id` | str | – | Logs to the W&B run with this id, resuming it if it exists, so a job restarted from a checkpoint keeps one run. Default: a new run. |
 | `--wandb-mode` | enum | – | `online` / `offline` / `disabled`. Overrides `WANDB_MODE`. |
 | `--wandb-dir` | str | – | Defaults to `./wandb`. |
 | `--disable-wandb-random-suffix` | flag | off | Run names include a random suffix by default; pass this flag to disable it. |

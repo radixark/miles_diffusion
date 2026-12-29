@@ -100,10 +100,10 @@ async def test_hpsv3_rm_hands_the_raw_tensor_to_its_pool(monkeypatch):
 async def test_batched_async_rm_uses_hpsv3_batch_fast_path(monkeypatch):
     hpsv3_rm = AsyncMock(return_value=[3.0, 1.0])
     monkeypatch.setattr(hpsv3_module, "hpsv3_rm", hpsv3_rm)
-    args = Namespace(custom_rm_path=None, rm_type="hpsv3")
+    args = Namespace(custom_rm_path=None, rm_type="hpsv3", reward_weights_by_stream_view={"visual": {"hpsv3": 1.0}})
     samples = [Sample(index=3), Sample(index=1)]
 
-    assert await batched_async_rm(args, samples) == [3.0, 1.0]
+    assert await batched_async_rm(args, samples) == [{"hpsv3": 3.0, "visual": 3.0}, {"hpsv3": 1.0, "visual": 1.0}]
     hpsv3_rm.assert_awaited_once_with(args, samples)
 
 
