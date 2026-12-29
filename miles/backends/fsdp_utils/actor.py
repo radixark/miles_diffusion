@@ -575,13 +575,17 @@ class FSDPTrainRayActor(TrainRayActor):
                     true_cfg_scale=batch_in.true_cfg_scale,
                 )
 
+        def _lora_disabled(model):
+            native_lora = self.model_backend.native_lora
+            return model.disable_adapter() if native_lora is None else native_lora.lora_disabled(model)
+
         # The frozen teacher runs before the training forward, so its gather never overlaps the activations.
         teacher_pred = None
         teacher_batch = prepared_batches.teacher
         if teacher_batch is not None and self.teacher_is_lora_base:
             teacher = self.models[teacher_batch.component_name]
             # adapters off, eval mode: the forward of the teacher --teacher-load would load
-            with torch.no_grad(), teacher.disable_adapter(), eval_mode_context(teacher):
+            with torch.no_grad(), _lora_disabled(teacher), eval_mode_context(teacher):
                 teacher_pred = _compute_noise_pred(teacher, teacher_batch)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
                 reshard_model(teacher)
@@ -615,11 +619,7 @@ class FSDPTrainRayActor(TrainRayActor):
             with torch.no_grad():
                 ref_pred = _compute_noise_pred(self.reference_models[prepared.component_name], prepared)
         elif ref_mode == "lora_base":
-            native_lora = self.model_backend.native_lora
-            disabled = (
-                prepared.model.disable_adapter() if native_lora is None else native_lora.lora_disabled(prepared.model)
-            )
-            with torch.no_grad(), disabled:
+            with torch.no_grad(), _lora_disabled(prepared.model):
                 ref_pred = _compute_noise_pred(prepared.model, prepared)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
                 reshard_model(prepared.model)

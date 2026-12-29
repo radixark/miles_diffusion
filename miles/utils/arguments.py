@@ -2399,8 +2399,6 @@ def validate_native_lora_args(args, train_pipeline_config_cls) -> None:
     # A --debug-rollout-only run, which has turned --colocate off by now, syncs nothing.
     if rollout_merges_lora(args) and not args.debug_rollout_only:
         raise ValueError(f"{name} syncs its LoRA merged: drop --lora-ipc-weight-sync and pass --colocate")
-    if args.teacher_from_lora_base:
-        raise ValueError(f"--teacher-from-lora-base runs a PEFT base, which {name} has none of; drop the flag")
     if args.lora_init_weights not in ("gaussian", "kaiming-uniform"):
         raise ValueError(f"{name} takes --lora-init-weights gaussian or kaiming-uniform, got {args.lora_init_weights}")
 

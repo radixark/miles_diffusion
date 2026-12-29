@@ -876,3 +876,63 @@ def test_a_lora_base_teacher_predicts_what_the_loaded_teacher_predicts(tmp_path,
         ):
             assert actual.requires_grad == loaded.requires_grad
             assert actual.grad is None if loaded.grad is None else torch.equal(actual.grad, loaded.grad)
+
+
+def test_native_lora_teacher_from_lora_base_runs_base_forward_in_eval_mode():
+    """A native-LoRA teacher forward must disable adapters in eval mode and restore both before the actor trains."""
+    from contextlib import contextmanager
+
+    class _NativeLoraComponent(TinyComponent):
+        def __init__(self):
+            super().__init__()
+            self.lora_enabled = True
+            self.modes = []
+
+        def forward(self, inputs):
+            self.modes.append((self.training, self.lora_enabled))
+            base = super().forward(inputs)
+            return base + 0.5 if self.lora_enabled else base
+
+    class _FakeNativeLora:
+        @staticmethod
+        @contextmanager
+        def lora_disabled(model):
+            model.lora_enabled = False
+            try:
+                yield
+            finally:
+                model.lora_enabled = True
+
+    actor_model = _NativeLoraComponent()
+    inputs = torch.ones(2, 3)
+    with torch.no_grad():
+        actor_model.lora_enabled = False
+        expected_base = actor_model(inputs)
+        actor_model.lora_enabled = True
+        actor_model.modes.clear()
+
+    harness, observed = make_actor_forward_harness(
+        {"transformer": actor_model},
+        {},
+        "transformer",
+        inputs,
+        "none",
+        loss_type="dmd2",
+        teacher_is_lora_base=True,
+        teacher_guidance_scale=1.0,
+    )
+    harness.model_backend = SimpleNamespace(native_lora=_FakeNativeLora())
+    load_actor_forward_method(reshard_model=lambda model: None)(
+        harness,
+        None,
+        [],
+        microbatch_id=0,
+        optim_step_idx=0,
+        train_output_inputs=[],
+        metrics=None,
+    )
+
+    assert actor_model.modes == [(False, False), (True, True)]
+    assert torch.equal(observed["teacher_pred"], expected_base)
+    assert not torch.equal(observed["teacher_pred"], observed["new_pred"])
+    assert actor_model.training and actor_model.lora_enabled

@@ -63,7 +63,6 @@ class TestLoRATargetModulesServerArgs:
     [
         ({"lora_ipc_weight_sync": True}, "drop --lora-ipc-weight-sync"),
         ({"colocate": False}, "pass --colocate"),
-        ({"teacher_from_lora_base": True}, "drop the flag"),
         ({"lora_init_weights": "pissa"}, "gaussian or kaiming-uniform, got pissa"),
     ],
 )
@@ -72,6 +71,7 @@ def test_a_model_that_merges_its_lora_itself_refuses_what_needs_peft(overrides, 
     values["debug_rollout_only"] = False
     native, peft = (SimpleNamespace(merges_lora_in_forward=merges, __name__="Config") for merges in (True, False))
     validate_native_lora_args(_server_args(**values), native)
+    validate_native_lora_args(_server_args(**values | dict(teacher_from_lora_base=True)), native)
     validate_native_lora_args(_server_args(**values | dict(debug_rollout_only=True, colocate=False)), native)
     args = _server_args(**values | overrides)
     validate_native_lora_args(args, peft)
