@@ -178,6 +178,8 @@ ACCEPTED = dict(
     micro_batch_size=1,
     use_lora=False,
     fsdp_flow_shift=None,
+    diffusion_flow_shift=None,
+    debug_rollout_only=False,
     diffusion_forward_dtype="bf16",
     fsdp_master_dtype="fp32",
     fsdp_attention_backend="_flash_3",
@@ -190,7 +192,7 @@ ACCEPTED = dict(
 @pytest.mark.parametrize(
     "refused, message",
     [
-        (dict(loss_type="dmd2"), "--loss-type"),
+        (dict(loss_type="nft"), "--loss-type"),
         (dict(micro_batch_size=2), "--micro-batch-size 1"),
         (dict(diffusion_forward_dtype="fp16"), "--diffusion-forward-dtype bf16"),
         (dict(loss_type="sft_loss", fsdp_flow_shift={"visual": 7.0}), "--fsdp-flow-shift"),
@@ -202,6 +204,34 @@ def test_refused_arguments(refused, message):
     Magi2TrainPipelineConfig.validate_args(Namespace(**ACCEPTED))
     with pytest.raises(ValueError, match=message):
         Magi2TrainPipelineConfig.validate_args(Namespace(**ACCEPTED | refused))
+
+
+@pytest.mark.parametrize(
+    ("critic_shifts", "rollout_shift", "message"),
+    [
+        ({"visual": 5.0, "audio": 2.142857}, None, None),
+        ({"visual": 5.0, "audio": 1.25}, 12.0, None),
+        ({"visual": 5.0, "audio": 3.0}, None, "equal the rollout shifts"),
+        ({"visual": 5.0, "audio": 2.142857}, 12.0, "equal the rollout shifts"),
+    ],
+)
+def test_dmd2_flow_shifts_match_rollout_ratio(critic_shifts, rollout_shift, message):
+    """Critic scoring shifts must keep the rollout schedule's visual-to-audio clock ratio."""
+    args = Namespace(
+        **ACCEPTED | dict(loss_type="dmd2", fsdp_flow_shift=critic_shifts, diffusion_flow_shift=rollout_shift)
+    )
+    if message is None:
+        Magi2TrainPipelineConfig.validate_args(args)
+    else:
+        with pytest.raises(ValueError, match=message):
+            Magi2TrainPipelineConfig.validate_args(args)
+
+
+def test_debug_rollout_only_skips_trainer_checks():
+    """A --debug-rollout-only render builds no trainer and must not require trainer-only flags."""
+    Magi2TrainPipelineConfig.validate_args(
+        Namespace(**ACCEPTED | dict(debug_rollout_only=True, fsdp_attention_backend=None, micro_batch_size=2))
+    )
 
 
 if __name__ == "__main__":
