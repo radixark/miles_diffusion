@@ -2352,14 +2352,9 @@ def rollout_skips_dit(args) -> bool:
     return bool(getattr(args, "rollout_skips_dit", False)) or uses_trainer_rollout(args)
 
 
-def rollout_skips_vae(args) -> bool:
-    """Whether SGLang engines skip loading entire VAE modules (encoder and decoder)."""
-    return bool(getattr(args, "rollout_skips_vae", False))
-
-
-def rollout_skips_vae_decoder(args) -> bool:
-    """Whether SGLang engines skip loading VAE decoder weights while keeping VAE encoders."""
-    return bool(getattr(args, "rollout_skips_vae_decoder", False))
+def rollout_vae_load_mode(args) -> str:
+    """Startup VAE weight-loading mode forwarded to SGLang engines ('full', 'encoder_only', or 'none')."""
+    return getattr(args, "rollout_vae_load_mode", "full")
 
 
 def rollout_merges_lora(args) -> bool:
@@ -2607,8 +2602,7 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
         )
     if not uses_trainer_rollout(args):
         args.rollout_skips_dit = False
-        args.rollout_skips_vae = False
-        args.rollout_skips_vae_decoder = False
+        args.rollout_vae_load_mode = "full"
         return
     if args.train_only:
         raise ValueError(
@@ -2640,9 +2634,7 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
             "or online evaluation; use --rm-type none without --custom-rm-path or --eval-interval"
         )
     args.rollout_skips_dit = True
-    encode_uses_vae = cfg_cls.rollout_encode_uses_vae(args)
-    args.rollout_skips_vae = not encode_uses_vae
-    args.rollout_skips_vae_decoder = encode_uses_vae and cfg_cls.supports_skip_vae_decoder_load
+    args.rollout_vae_load_mode = "encoder_only" if cfg_cls.rollout_encode_uses_vae(args) else "none"
 
 
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
