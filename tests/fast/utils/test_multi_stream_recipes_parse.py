@@ -10,6 +10,7 @@ and validated as train_diffusion.py does.
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     MiniMax H3 Ref2VA Flow-GRPO       video trained, scored by a colocated DOVER++; audio rolled out as ode
     MAGI-2 Ref2VA DiffusionART-Flash  video trained, scored by a colocated DOVER++; audio rolled out as ode
+    MAGI-2 T2VA DMD2 LoRA (pDMD)      both streams distilled at 720p, 5 s, shifts 5.0 / 2.142857, TTUR 5
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -118,3 +119,34 @@ def test_ltx_trains_every_stream_it_rolls_out(monkeypatch, audio, streams, super
     assert args.fsdp_supervised_streams == supervised
     assert set(args.diffusion_sde_type.values()) == {"cps"}
     assert args.video_fps == 24
+
+
+@pytest.mark.parametrize("reference", ["", "teacher", "base4"])
+def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch, reference):
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("/prompts",),
+        reference=reference,
+    )
+    assert args.forward_extra_streams == ["audio"]
+    assert (args.diffusion_width, args.diffusion_height, args.diffusion_output_num_frames, args.video_fps) == (
+        1280,
+        720,
+        126,
+        25,
+    )
+    if reference:
+        assert args.debug_rollout_only
+        assert args.diffusion_eval_num_steps == (16 if reference == "teacher" else 4)
+        return
+    assert args.loss_type == "dmd2"
+    assert args.fsdp_supervised_streams == ["visual", "audio"]
+    assert args.diffusion_num_steps == 4
+    assert args.dmd2_critic_steps_per_rollout == 5
+    assert args.dmd2_pdmd is True
+    assert args.fsdp_flow_shift == {"visual": 5.0, "audio": 2.142857}
+    assert args.use_lora and args.teacher_from_lora_base and args.fsdp_frozen_params_in_forward_dtype
+    assert args.lora_forward == "merged"
+    assert args.rm_type == "none"
+    assert args.offload_train and args.offload_rollout_drop_weights
