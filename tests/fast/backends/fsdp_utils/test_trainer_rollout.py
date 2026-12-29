@@ -31,8 +31,7 @@ from miles.rollout.trainer_diffusion_rollout import _apply_trainer_result_to_sam
 from miles.utils.arguments import (
     rollout_merges_lora,
     rollout_skips_dit,
-    rollout_skips_vae,
-    rollout_skips_vae_decoder,
+    rollout_vae_load_mode,
     validate_frozen_params_in_forward_dtype_args,
     validate_trainer_rollout_args,
 )
@@ -415,11 +414,9 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     t2va = _base(diffusion_task="t2va")
     validate_trainer_rollout_args(t2va, H3TrainPipelineConfig)
     assert t2va.rollout_skips_dit is True
-    assert t2va.rollout_skips_vae is True
-    assert t2va.rollout_skips_vae_decoder is False
+    assert t2va.rollout_vae_load_mode == "none"
     assert rollout_skips_dit(t2va) is True
-    assert rollout_skips_vae(t2va) is True
-    assert rollout_skips_vae_decoder(t2va) is False
+    assert rollout_vae_load_mode(t2va) == "none"
     assert rollout_merges_lora(t2va) is False
     validate_frozen_params_in_forward_dtype_args(t2va)
 
@@ -427,38 +424,32 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     ref2va = _base(diffusion_task="ref2va")
     validate_trainer_rollout_args(ref2va, H3TrainPipelineConfig)
     assert ref2va.rollout_skips_dit is True
-    assert ref2va.rollout_skips_vae is False
-    assert ref2va.rollout_skips_vae_decoder is True
-    assert rollout_skips_vae(ref2va) is False
-    assert rollout_skips_vae_decoder(ref2va) is True
+    assert ref2va.rollout_vae_load_mode == "encoder_only"
+    assert rollout_vae_load_mode(ref2va) == "encoder_only"
 
-    # A family without supports_skip_vae_decoder_load keeps the full VAE on reference-media tasks.
-    unsupported_ref = _base(diffusion_task="i2i")
-    validate_trainer_rollout_args(unsupported_ref, TrainPipelineConfig)
-    assert unsupported_ref.rollout_skips_dit is True
-    assert unsupported_ref.rollout_skips_vae is False
-    assert unsupported_ref.rollout_skips_vae_decoder is False
+    # Reference-media tasks on any family request encoder_only; SGLang rejects unsupported VAEs at startup.
+    generic_ref = _base(diffusion_task="i2i")
+    validate_trainer_rollout_args(generic_ref, TrainPipelineConfig)
+    assert generic_ref.rollout_skips_dit is True
+    assert generic_ref.rollout_vae_load_mode == "encoder_only"
 
     # Qwen-Image T2I and Wan2.2 T2V skip both DiT and entire VAE, and support reward / eval decode.
     qwen = _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore", eval_interval=1)
     validate_trainer_rollout_args(qwen, QwenImageTrainPipelineConfig)
-    assert qwen.rollout_skips_vae is True
-    assert qwen.rollout_skips_vae_decoder is False
+    assert qwen.rollout_vae_load_mode == "none"
     wan = _base(diffusion_task="t2v", diffusion_model_family="wan2_2", rm_type="pickscore")
     validate_trainer_rollout_args(wan, Wan2_2TrainPipelineConfig)
-    assert wan.rollout_skips_vae is True
-    assert wan.rollout_skips_vae_decoder is False
+    assert wan.rollout_vae_load_mode == "none"
     h3_grpo = _base(diffusion_task="t2va", diffusion_model_family="h3", rm_type="dover", eval_interval=1)
     validate_trainer_rollout_args(h3_grpo, H3TrainPipelineConfig)
     assert h3_grpo.rollout_skips_dit is True
-    assert h3_grpo.rollout_skips_vae is True
+    assert h3_grpo.rollout_vae_load_mode == "none"
     engine = _base(rollout_denoise_backend="engine")
     validate_trainer_rollout_args(engine, H3TrainPipelineConfig)
     assert engine.rollout_skips_dit is False
-    assert engine.rollout_skips_vae is False
-    assert engine.rollout_skips_vae_decoder is False
+    assert engine.rollout_vae_load_mode == "full"
 
-    # SGLang engine arg builder forwards mutually exclusive skip_vae_load vs skip_vae_decoder_load.
+    # SGLang engine arg builder forwards --vae-load-mode when non-full.
     from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import _compute_server_args
 
     def _engine_args(validated):
@@ -475,13 +466,15 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
 
     t2va_srv = _compute_server_args(_engine_args(t2va), "127.0.0.1", 30000, 30001)
     assert t2va_srv["skip_dit_load"] is True
-    assert t2va_srv["skip_vae_load"] is True
-    assert "skip_vae_decoder_load" not in t2va_srv
+    assert t2va_srv["vae_load_mode"] == "none"
 
     ref2va_srv = _compute_server_args(_engine_args(ref2va), "127.0.0.1", 30000, 30001)
     assert ref2va_srv["skip_dit_load"] is True
-    assert "skip_vae_load" not in ref2va_srv
-    assert ref2va_srv["skip_vae_decoder_load"] is True
+    assert ref2va_srv["vae_load_mode"] == "encoder_only"
+
+    engine_srv = _compute_server_args(_engine_args(engine), "127.0.0.1", 30000, 30001)
+    assert "skip_dit_load" not in engine_srv
+    assert "vae_load_mode" not in engine_srv
 
     # Unsupported decoder family fails fast when RM or online eval needs trainer-side decode,
     # but is still accepted when no decode is needed (e.g. DMD2 --rm-type none --eval-interval None).

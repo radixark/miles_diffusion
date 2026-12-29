@@ -102,8 +102,6 @@ class TrainPipelineConfig(abc.ABC):
     resolution_granularity: int | None = None
     # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
     supports_mixed_num_frames: bool = False
-    # Opt-in: SGLang's VAE for this family supports --skip-vae-decoder-load (load_decoder=False + checkpoint_key_filter).
-    supports_skip_vae_decoder_load: bool = False
     # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
     attention_output_cache_backends: tuple[str, ...] = ()
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
