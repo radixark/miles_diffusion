@@ -2406,6 +2406,9 @@ def validate_offload_rollout_drop_weights_args(args) -> None:
         raise ValueError(
             "--offload-rollout-drop-weights needs a weight sync that rewrites every weight; this one sends the LoRA "
             "adapters alone: drop --lora-ipc-weight-sync, or the flag"
+        )
+
+
 NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
 
 
