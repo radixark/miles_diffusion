@@ -150,3 +150,30 @@ def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch,
     assert args.lora_implementation == "native" and args.lora_forward == "merged"
     assert args.rm_type == "none"
     assert args.offload_train and args.offload_rollout_drop_weights
+
+
+def test_magi2_t2va_dmd2_non_expert_lora_and_multinode_parse(monkeypatch):
+    """Non-expert LoRA, custom prompt JSONL, and 4x8 H200 multi-node expert FSDP parse cleanly."""
+    from miles.backends.fsdp_utils.configs.magi2 import EXPERT_LORA_TARGETS, NON_EXPERT_LORA_TARGETS
+
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("",),
+        num_nodes=4,
+        num_gpus=8,
+        attention_backend="_flash_3",
+        non_expert_lora_only=True,
+        prompt_data="/data/ref2va_t2va_train.jsonl",
+        input_key="prompt",
+        eval_interval=0,
+    )
+    assert args.actor_num_nodes == 4
+    assert args.actor_num_gpus_per_node == 8
+    assert args.rollout_num_gpus == 32
+    assert args.expert_parallel_size == 8
+    assert args.expert_fsdp_size == 4
+    assert args.lora_target_modules == list(NON_EXPERT_LORA_TARGETS)
+    assert set(args.lora_target_modules).isdisjoint(EXPERT_LORA_TARGETS)
+    assert args.prompt_data == "/data/ref2va_t2va_train.jsonl"
+    assert args.input_key == "prompt"

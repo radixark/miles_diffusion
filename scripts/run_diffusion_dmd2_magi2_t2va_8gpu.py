@@ -22,6 +22,7 @@ from pathlib import Path
 import typer
 
 import miles.utils.external_utils.command_utils as U
+from miles.backends.fsdp_utils.configs.magi2 import NON_EXPERT_LORA_TARGETS
 
 WANDB_PROJECT = "miles-diffusion-magi2-dmd2"
 NUM_GPUS = 8
@@ -33,11 +34,16 @@ NUM_EVAL_MEDIA_PROMPTS = 26
 class ScriptArgs(U.ExecuteTrainConfig):
     hf_checkpoint: str = "/root/models/MAGI-2/ckpt"
     data_dir: str = "/root/datasets"
+    # Optional prebuilt T2VA prompt JSONL; skips VidProM download when eval is off.
+    prompt_data: str = ""
+    input_key: str = "input"
+    num_gpus: int = NUM_GPUS
     num_rollout: int = 200
     # Must be divisible by critic_steps_per_rollout: 20 = 5 critic steps x 4 samples + 1 actor step of 4.
     rollout_batch_size: int = 20
     critic_steps_per_rollout: int = 5
     lora_rank: int = 32
+    non_expert_lora_only: bool = False
     lr: float = 1e-4
     critic_lr: float = 1e-4
     # In rollouts; 0 disables eval / checkpoints.
@@ -61,7 +67,11 @@ def _validate_eval_size(eval_size: int) -> None:
 
 
 def prepare(args: ScriptArgs) -> str:
-    """Download and split the pinned VidProM prompt list; returns the directory of the jsonl files."""
+    """Prepare the training/eval prompt directory; returns empty string when --prompt-data needs no eval splits."""
+    if args.prompt_data and not args.reference and args.eval_interval <= 0:
+        if not Path(args.prompt_data).is_file():
+            raise FileNotFoundError(f"--prompt-data file not found: {args.prompt_data}")
+        return ""
     _validate_eval_size(args.eval_size)
     U.exec_command(f"{shlex.quote(sys.executable)} {shlex.quote(str(PREPARE_VIDPROM))} {shlex.quote(args.data_dir)}")
     prompt_dir = Path(args.data_dir) / "vidprom-extended/prompts"
@@ -87,9 +97,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-model-family magi2 --update-weight-target-module transformer "
     )
 
+    prompt_data = args.prompt_data or f"{prompt_dir}/train.jsonl"
     rollout_args = (
         "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
-        f"--prompt-data {prompt_dir}/train.jsonl --input-key input --rollout-shuffle "
+        f"--prompt-data {prompt_data} --input-key {args.input_key} --rollout-shuffle "
         f"--rollout-batch-size {args.rollout_batch_size} --n-samples-per-prompt 1 "
         "--num-steps-per-rollout 1 --rollout-microgroup-size 1 "
         "--rm-type none --rollout-video-dtype uint8 "
@@ -126,11 +137,14 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     # Ray inherits WANDB_API_KEY; keep it off argv so it stays out of logs and run configs.
     wandb_args = wandb_args.replace(f"--wandb-key '{os.environ.get('WANDB_API_KEY')}' ", "")
 
+    # Across multiple nodes, shard each intra-node EP rank's experts via FSDP rather than replicating them.
+    expert_fsdp_args = f"--expert-fsdp-size {args.num_nodes} " if args.num_nodes > 1 else ""
     layout_args = (
-        f"--num-gpus-per-node {NUM_GPUS} --actor-num-gpus-per-node {NUM_GPUS} "
+        f"--actor-num-nodes {args.num_nodes} "
+        f"--num-gpus-per-node {args.num_gpus} --actor-num-gpus-per-node {args.num_gpus} "
         "--colocate --offload-rollout-drop-weights "
-        f"--sequence-parallel-size {NUM_GPUS} --expert-parallel-size {NUM_GPUS} "
-        f"--rollout-num-gpus-per-engine {NUM_GPUS} --sglang-tp-size 1 --sglang-sp-degree {NUM_GPUS} "
+        f"--sequence-parallel-size {args.num_gpus} --expert-parallel-size {args.num_gpus} {expert_fsdp_args}"
+        f"--rollout-num-gpus-per-engine {args.num_gpus} --sglang-tp-size 1 --sglang-sp-degree {args.num_gpus} "
         "--use-miles-router --sglang-server-concurrency 1 "
         "--rollout-health-check-interval 60 --miles-router-health-check-failure-threshold 30 "
     )
@@ -180,6 +194,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             "--lora-forward merged "
             "--fsdp-frozen-params-in-forward-dtype "
         )
+        if args.non_expert_lora_only:
+            lora_args += f"--lora-target-modules {' '.join(NON_EXPERT_LORA_TARGETS)} "
         optimizer_args = (
             f"--lr {args.lr} --critic-lr {args.critic_lr} --weight-decay 0.01 --clip-grad 1.0 "
             "--seed 42 --rollout-seed 42 "
@@ -192,7 +208,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
 
     U.execute_train(
         train_args=f"{mode_args} {rollout_args} {diffusion_args} {eval_args} {wandb_args} {layout_args} {args.extra_args}",
-        num_gpus_per_node=NUM_GPUS,
+        num_gpus_per_node=args.num_gpus,
         config=args,
         extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"},
     )

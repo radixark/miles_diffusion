@@ -14,6 +14,20 @@ from miles.utils.types import CondKwargs
 
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
 
+NON_EXPERT_LORA_TARGETS = (
+    "linear_qkv",
+    "linear_proj",
+    "gate_up_proj",
+    "down_proj",
+    "split_linear",
+    "merge_linear",
+    "shared_gate_up_proj",
+    "shared_down_proj",
+    "modality_gate_up_proj",
+    "modality_down_proj",
+)
+EXPERT_LORA_TARGETS = ("W_gate_up", "W_down")
+
 
 @register_train_pipeline_config("magi2")
 class Magi2TrainPipelineConfig(TrainPipelineConfig):
@@ -26,20 +40,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     default_video_fps = 25
     lora_implementation = "native"
     # every projection that runs in bf16, the experts' included
-    lora_target_modules = [
-        "linear_qkv",
-        "linear_proj",
-        "gate_up_proj",
-        "down_proj",
-        "split_linear",
-        "merge_linear",
-        "shared_gate_up_proj",
-        "shared_down_proj",
-        "modality_gate_up_proj",
-        "modality_down_proj",
-        "W_gate_up",
-        "W_down",
-    ]
+    lora_target_modules = [*NON_EXPERT_LORA_TARGETS, *EXPERT_LORA_TARGETS]
     enable_autocast = False
     rollout_video_flow_shift = 7.0
     rollout_audio_flow_shift = 3.0
