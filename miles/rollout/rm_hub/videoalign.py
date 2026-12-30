@@ -347,7 +347,11 @@ class VideoAlignRewardActor:
             frame_indices = frame_indices_at_2fps(output.visual.shape[1], output.video_fps)
             frames = image_or_video_to_uint8(output.visual[:, frame_indices], round_normalized=True)
             videos.append([Image.fromarray(frame.numpy()) for frame in cfhw_to_fhwc(frames)])
-        return self.scorer(prompts, videos)
+        try:
+            return self.scorer(prompts, videos)
+        finally:
+            if self.scorer.device.type == "cuda":
+                torch.cuda.empty_cache()
 
 
 class AsyncVideoAlignPool(AsyncRewardActorPool, metaclass=SingletonMeta):
