@@ -27,6 +27,12 @@ NON_EXPERT_LORA_TARGETS = (
     "modality_down_proj",
 )
 EXPERT_LORA_TARGETS = ("W_gate_up", "W_down")
+_CONDITION_STREAMS = {
+    "image": ("image",),
+    "audio": ("audio",),
+    "video": ("video", "audio"),
+    "video_audio": ("video", "audio"),
+}
 
 
 @register_train_pipeline_config("magi2")
@@ -47,12 +53,14 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def rollout_encode_uses_vae(cls, args: Namespace) -> bool:
-        if args.diffusion_task != "t2va":
-            raise ValueError(
-                "MAGI-2 trainer rollout currently supports --diffusion-task t2va only "
-                f"(MAGI-2 VAEs do not support --vae-load-mode encoder_only), got {args.diffusion_task!r}"
-            )
-        return False
+        if args.diffusion_task == "t2va":
+            return False
+        if args.diffusion_task == "ref2va":
+            return True
+        raise ValueError(
+            "MAGI-2 trainer rollout supports --diffusion-task t2va or ref2va only, "
+            f"got {args.diffusion_task!r}"
+        )
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
@@ -94,7 +102,18 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def rollout_sample_params(cls, args: Namespace, sample) -> dict:
+        task = getattr(args, "diffusion_task", None)
+        if task == "t2va" and sample.conditions:
+            raise ValueError(
+                f"MAGI-2 --diffusion-task t2va takes no reference media, and the dataset row "
+                f"{sample.prompt[:60]!r} carries conditions"
+            )
         if not sample.conditions:
+            if task == "ref2va":
+                raise ValueError(
+                    f"MAGI-2 --diffusion-task ref2va requires reference conditions, and the dataset row "
+                    f"{sample.prompt[:60]!r} has none"
+                )
             return {}
         # A first frame pins target rows; its replay through a rollout is not validated.
         if any(condition.get("role") != "reference" for condition in sample.conditions):
@@ -105,7 +124,13 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
         # audio_path of one that has none.
         groups = []
         for condition in sample.conditions:
-            streams = ("video", "audio") if condition["type"] == "video" else (condition["type"],)
+            condition_type = condition.get("type")
+            streams = _CONDITION_STREAMS.get(condition_type)
+            if streams is None:
+                raise ValueError(
+                    f"MAGI-2 reference condition type must be one of {sorted(_CONDITION_STREAMS)}, "
+                    f"got {condition_type!r} on row {sample.prompt[:60]!r}"
+                )
             groups.append({f"{stream}_path": condition["uri"] for stream in streams})
         return {"reference_groups": groups}
 
