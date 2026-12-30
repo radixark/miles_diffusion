@@ -118,10 +118,17 @@ def execute_train(
     runtime_env_vars = {
         # exported for the submitting client too, but only the runtime env reaches the ray workers
         "PYTHONUNBUFFERED": "1",
-        "NCCL_NVLS_ENABLE": os.environ.get("NCCL_NVLS_ENABLE", str(int(check_has_nvlink()))),
+        # NCCL_NVLS_ENABLE is only passed through: unset, NCCL uses NVLS where it can and falls back where it
+        # cannot, while "1" makes a failed NVLS allocation fatal. All jobs on a host share the NVSwitch's slots.
         **{
             k: os.environ[k]
-            for k in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "NCCL_DEBUG", "NCCL_DEBUG_FILE")
+            for k in (
+                "NCCL_NVLS_ENABLE",
+                "NCCL_SOCKET_IFNAME",
+                "GLOO_SOCKET_IFNAME",
+                "NCCL_DEBUG",
+                "NCCL_DEBUG_FILE",
+            )
             if k in os.environ
         },
         "no_proxy": f"127.0.0.1,{master_addr}",
@@ -202,11 +209,6 @@ def _parse_extra_env_vars(text: str):
         return json.loads(text)
     except ValueError:
         return {kv[0]: kv[1] for item in text.split(" ") if item.strip() != "" if (kv := item.split("=")) or True}
-
-
-def check_has_nvlink():
-    output = exec_command("nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l", capture_output=True)
-    return int(output) > 0
 
 
 def get_default_wandb_args(

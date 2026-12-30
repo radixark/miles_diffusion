@@ -209,6 +209,7 @@ def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_r
         fsdp_frozen_params_in_forward_dtype=True,
         fsdp_master_dtype="fp32",
         use_lora=False,
+        lora_implementation="peft",
         lora_ipc_weight_sync=False,
         colocate=True,
         train_only=False,
@@ -217,9 +218,9 @@ def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_r
     )
     vars(args).update(run)
     if message is None:
-        validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
+        validate_frozen_params_in_forward_dtype_args(args)
     else:
         with pytest.raises(ValueError, match=message):
-            validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
+            validate_frozen_params_in_forward_dtype_args(args)
     args.fsdp_frozen_params_in_forward_dtype = False
-    validate_frozen_params_in_forward_dtype_args(args, SimpleNamespace(merges_lora_in_forward=False))
+    validate_frozen_params_in_forward_dtype_args(args)

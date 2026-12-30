@@ -1607,6 +1607,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--lora-forward",
+                choices=["unmerged", "merged"],
+                default="unmerged",
+                help=(
+                    "Native LoRA's forward: unmerged adds each adapter's low-rank update to its module's output; merged "
+                    "runs on the weight with the adapter merged in, as the weight sync sends it to the rollout, at the "
+                    "cost of a merge per weight per forward and the merged weight kept for the backward (needs "
+                    "--gradient-checkpointing)."
+                ),
+            )
+            parser.add_argument(
                 "--lora-ipc-weight-sync",
                 action="store_true",
                 default=False,
@@ -2391,18 +2402,45 @@ def rollout_merges_lora(args) -> bool:
     return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
 
 
-def validate_native_lora_args(args, train_pipeline_config_cls) -> None:
-    """A model that merges its adapters itself is no PEFT model, and its engine gets merged weights only."""
-    if not (args.use_lora and train_pipeline_config_cls.merges_lora_in_forward):
+NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
+
+
+def validate_native_lora_args(args) -> None:
+    """Native LoRA syncs the weights with its adapters merged in, and reads no PEFT adapter."""
+    if not args.use_lora:
         return
-    name = train_pipeline_config_cls.__name__
-    # A --debug-rollout-only run, which has turned --colocate off by now, syncs nothing.
-    if rollout_merges_lora(args) and not args.debug_rollout_only:
-        raise ValueError(f"{name} syncs its LoRA merged: drop --lora-ipc-weight-sync and pass --colocate")
-    if args.teacher_from_lora_base:
-        raise ValueError(f"--teacher-from-lora-base runs a PEFT base, which {name} has none of; drop the flag")
-    if args.lora_init_weights not in ("gaussian", "kaiming-uniform"):
-        raise ValueError(f"{name} takes --lora-init-weights gaussian or kaiming-uniform, got {args.lora_init_weights}")
+    if args.lora_implementation != "native":
+        if args.lora_forward == "merged":
+            raise ValueError("--lora-forward merged is native LoRA's; PEFT runs its own forward: drop the flag")
+        return
+    if args.lora_forward == "merged" and not args.gradient_checkpointing:
+        raise ValueError(
+            "--lora-forward merged keeps each merged weight, whole, for the backward: add --gradient-checkpointing, "
+            "which keeps one checkpointed block's at a time"
+        )
+    if rollout_merges_lora(args):
+        raise ValueError(
+            "native LoRA (the family's TrainPipelineConfig) syncs the weights with its adapters merged in, which a "
+            "rollout engine cannot do itself: use --colocate without --lora-ipc-weight-sync"
+        )
+    for flag, adapter_paths in (
+        ("--lora-adapter-path", args.lora_adapter_paths),
+        ("--ref-lora-adapter-path", args.ref_lora_adapter_paths),
+        ("--teacher-lora-adapter-path", args.teacher_lora_adapter_paths),
+    ):
+        if adapter_paths is not None:
+            raise ValueError(f"native LoRA (the family's TrainPipelineConfig) reads no PEFT adapter: drop {flag}")
+    # split experts shard dim 1 over expert_fsdp, which is the rank in an expert's lora_A [r, in]; which targets
+    # land on experts is known only once the model is built
+    if args.expert_parallel_size > 1 and args.lora_rank % args.expert_fsdp_size:
+        raise ValueError(
+            f"native LoRA with --expert-parallel-size {args.expert_parallel_size} needs --lora-rank "
+            f"{args.lora_rank} to be a multiple of --expert-fsdp-size {args.expert_fsdp_size}"
+        )
+    if args.lora_init_weights not in NATIVE_LORA_INIT_WEIGHTS:
+        raise ValueError(
+            f"native LoRA initializes with {NATIVE_LORA_INIT_WEIGHTS}, got --lora-init-weights {args.lora_init_weights}"
+        )
 
 
 def validate_offload_rollout_drop_weights_args(args) -> None:
@@ -2607,7 +2645,7 @@ def validate_loss_hook_paths(args) -> None:
             )
 
 
-def validate_frozen_params_in_forward_dtype_args(args, train_pipeline_config_cls) -> None:
+def validate_frozen_params_in_forward_dtype_args(args) -> None:
     if not args.fsdp_frozen_params_in_forward_dtype:
         return
     if not args.use_lora and args.ref_load is None and args.teacher_load is None:
@@ -2622,8 +2660,13 @@ def validate_frozen_params_in_forward_dtype_args(args, train_pipeline_config_cls
             "--fsdp-frozen-params-in-forward-dtype casts frozen parameters down from an fp32 master, got "
             f"--fsdp-master-dtype {args.fsdp_master_dtype}"
         )
-    merges_as_stored = args.use_lora and not args.train_only and not rollout_merges_lora(args)
-    if merges_as_stored and not train_pipeline_config_cls.merges_lora_in_forward:
+    # Native LoRA merges in float32 and rounds once, from the base weights its forward reads.
+    if (
+        args.use_lora
+        and not args.train_only
+        and not rollout_merges_lora(args)
+        and args.lora_implementation != "native"
+    ):
         raise ValueError(
             "--fsdp-frozen-params-in-forward-dtype: this weight sync merges the adapters into the base weights in "
             "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
@@ -3173,8 +3216,10 @@ def miles_validate_args(args):
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
     validate_train_balance_args(args, cfg_cls)
-    if args.use_lora and args.lora_target_modules is None:
-        args.lora_target_modules = list(cfg_cls.lora_target_modules)
+    if args.use_lora:
+        if args.lora_target_modules is None:
+            args.lora_target_modules = list(cfg_cls.lora_target_modules)
+        args.lora_implementation = cfg_cls.lora_implementation
 
     if args.rollout_patch_groups:
         from miles.backends.sglang_diffusion_utils.monkey_patches import validate_rollout_patch_groups
@@ -3477,8 +3522,8 @@ def miles_validate_args(args):
     validate_art_args(args)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights
-    validate_native_lora_args(args, cfg_cls)
-    validate_frozen_params_in_forward_dtype_args(args, cfg_cls)
+    validate_native_lora_args(args)
+    validate_frozen_params_in_forward_dtype_args(args)
     validate_shape_strategy(args, cfg_cls)
 
     if args.n_samples_per_prompt == 1:

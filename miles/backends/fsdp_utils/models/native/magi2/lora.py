@@ -20,7 +20,7 @@ import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from miles.backends.fsdp_utils.models.native_lora import Adapted
+from miles.backends.fsdp_utils.models.native.magi2.adapted import Adapted
 
 # the weights a LoRA can change, all of them unless --lora-target-modules names some: every projection that runs in bf16
 TARGETS = (

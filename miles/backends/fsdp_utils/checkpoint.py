@@ -79,6 +79,7 @@ def holds_on_every_rank(condition: bool, *, what: str) -> bool:
 
 
 def _base_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """The state dict without LoRA adapters, which no checkpoint file holds."""
     return {name: tensor for name, tensor in model.state_dict().items() if not _is_lora_param_name(name)}
 
 
@@ -111,8 +112,8 @@ def load_safetensors_to_fsdp(
     """Materialize FSDP2 shards by reading each rank's own slice of every parameter from the files.
 
     ``checkpoint_name`` turns a state dict name into the files' name of that tensor. A buffer outside the state dict is
-    in no file: it keeps the value the constructor computed on this rank. LoRA adapters are in no file either: they come
-    out without values.
+    in no file: it keeps the value the constructor computed on this rank. Nor is a LoRA adapter: it comes out without
+    values.
     """
     # Every rank raises or none does: a rank raising alone would leave the others in the collective read.
     mismatches = [None] * dist.get_world_size()

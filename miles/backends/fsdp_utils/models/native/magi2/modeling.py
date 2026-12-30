@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from miles.backends.fsdp_utils.expert_parallel import StackedExperts, run_experts
 from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
-from miles.backends.fsdp_utils.models.native_lora import Adapted, merge
+from miles.backends.fsdp_utils.models.native.magi2.adapted import Adapted, merge
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 
 

@@ -14,6 +14,8 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 
+from .dtensor import to_local
+
 
 class StackedExperts(nn.Module):
     """Base of a layer's experts, each parameter stacked over all of them: ``[num_experts, D, ...]``.
@@ -32,7 +34,7 @@ class StackedExperts(nn.Module):
     @staticmethod
     def held(parameter: torch.Tensor) -> torch.Tensor:
         """This rank's share of a stacked parameter."""
-        return parameter.to_local() if isinstance(parameter, DTensor) else parameter
+        return to_local(parameter)
 
 
 def split_experts(experts: StackedExperts, ep_mesh: DeviceMesh) -> None:
