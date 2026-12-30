@@ -122,7 +122,8 @@ Scoring formula:
 
 μ is unbounded, roughly −10 to +16 on SD3.5-medium rollouts. Images are resized to ~256 visual
 tokens. `tests/fast-gpu/test_hpsv3_alignment.py` checks the scores against the official package.
-For video outputs, frames are uniformly sampled (`--hpsv3-num-frames`) and scores are averaged.
+For video outputs, frames are uniformly sampled (`--hpsv3-num-frames`) and aggregated per clip by
+`--hpsv3-score-type` (`mean` by default, or `art-paper-style` to cap at 15.0 and average the top 30% frames).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -131,6 +132,7 @@ For video outputs, frames are uniformly sampled (`--hpsv3-num-frames`) and score
 | `--hpsv3-batch-size` | 8 | Batch size per actor call |
 | `--hpsv3-checkpoint-path` | None | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3` |
 | `--hpsv3-num-frames` | None | Evenly spaced video frames scored per sample (None = every frame) |
+| `--hpsv3-score-type` | mean | `mean` (average all scored frames) or `art-paper-style` (cap at 15.0, then average top 30% frames) |
 | `--hpsv3-reward-colocate` | False | Seat the `--hpsv3-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 Example from `scripts/run_diffusion_grpo_sd3_hpsv3_sglang.py`:
@@ -225,6 +227,7 @@ cannot be used with a model that returns no audio. `tests/fast-gpu/test_clap_sco
 | `--clap-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
 | `--clap-batch-size` | 8 | Batch size per actor call |
 | `--clap-model-path` | `laion/larger_clap_general` | Hugging Face repo or local path of the CLAP checkpoint |
+| `--clap-prompt-metadata-key` | None | Optional key in each sample's metadata dict holding the audio prompt for CLAP; unset uses `sample.prompt` |
 | `--clap-reward-colocate` | False | Seat the `--clap-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 Example, PickScore on the frames plus CLAP on the soundtrack:
@@ -254,8 +257,9 @@ Scoring: the predictor resamples the `[C, L]` waveform to 16 kHz mono, windows i
 (a short clip is one chunk), averages the per-chunk scores, and de-normalises each head with the mean/std
 shipped in the checkpoint. The raw scores land near the 1–10 human scale.
 
-It returns one float per sample: `--audiobox-score-type` selects the axis (`pq` by default) that GRPO
-trains on, and the same score is logged as `rollout/reward/raw_mean` and, on eval, `eval/<dataset>`.
+It returns one float per sample: `--audiobox-score-type` selects a single axis (`pq` by default) or
+`art-paper-style` (`(CE + CU + PQ - PC) / 40`) that GRPO trains on, and the same score is logged as
+`rollout/reward/raw_mean` and, on eval, `eval/<dataset>`.
 
 AudioBox is **no-reference**: it scores the audio itself, not its alignment to the prompt. Its actor pool
 requires `audio`, so it only works for recipes whose rollout returns the soundtrack (LTX-2.3 `ltx_av`,
@@ -268,7 +272,7 @@ H3 `t2va`); a silent rollout is an error.
 | `--audiobox-batch-size` | 8 | Samples scored per actor call |
 | `--audiobox-checkpoint-path` | None | `facebook/audiobox-aesthetics` repo id or local dir |
 | `--audiobox-reward-colocate` | False | Seat the `--audiobox-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
-| `--audiobox-score-type` | pq | `pq` / `pc` / `ce` / `cu`: the axis returned as the reward |
+| `--audiobox-score-type` | pq | `pq` / `pc` / `ce` / `cu` / `art-paper-style` (`(CE + CU + PQ - PC) / 40`) |
 
 Example from `scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py` (LTX-2.3 AV, trained on PQ):
 
@@ -408,8 +412,8 @@ Qwen2-VL-2B-Instruct fine-tuned as a preference model, on three heads:
 Scoring follows the official inference: frames at 2 fps of the video (at least 4), each resized to at most 200704
 pixels, a fixed rubric containing the prompt, and each head normalized with the checkpoint's mean and std. The 2 fps
 are counted on the fps the model renders at: the family's (LTX 24, Wan2.2 16, H3 24) unless `--video-fps` overrides it. It returns
-one float per sample: `--videoalign-score-type` selects a head or `overall`, their sum (the default), which GRPO
-trains on.
+one float per sample: `--videoalign-score-type` selects a head, `overall` (their sum, the default), or
+`art-paper-style` (`0.5 * VQ + 0.5 * TA`), which GRPO trains on.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -419,7 +423,7 @@ trains on.
 | `--videoalign-checkpoint-path` | None | Local VideoReward `model.pth` |
 | `--videoalign-model-path` | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor, repo id or local dir |
 | `--videoalign-reward-colocate` | False | Seat the `--videoalign-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
-| `--videoalign-score-type` | overall | `overall` / `vq` / `mq` / `ta`: the score returned as the reward |
+| `--videoalign-score-type` | overall | `overall` / `vq` / `mq` / `ta` / `art-paper-style` (`0.5 * VQ + 0.5 * TA`) |
 
 Example (MiniMax H3 t2va, trained on text alignment):
 
@@ -571,7 +575,7 @@ file order; `--rollout-shuffle` permutes them once per epoch (seeded by `--rollo
 | Field | CLI mapping | Notes |
 |---|---|---|
 | Prompt text | `--input-key input` | Non-empty string; rows without one are skipped |
-| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override; `--rm-type geneval` requires `tag` and `include` |
+| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override; `--rm-type geneval` requires `tag` and `include`; `--clap-prompt-metadata-key` reads CLAP's audio prompt from the named key |
 
 ### Dataset subsets
 

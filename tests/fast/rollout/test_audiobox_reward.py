@@ -6,19 +6,23 @@ Mental model (one audio track scored by AudioBox):
         -> audiobox_rm : one GeneratedMedia + prompt per sample to the pool
         -> AsyncRewardActorPool : requires audio, sends no video
         -> AudioboxRewardActor.score_batch -> AudioboxScorer : mono 16 kHz -> 10 s windows -> 4 heads
-        -> reward is one float per sample (--audiobox-score-type picks the axis)
+        -> reward is one float per sample (--audiobox-score-type picks a single axis or art-paper-style)
 
 Covered: the actor returns one float per sample (1); audiobox_rm ships media and prompts and records its
 backlog (2); the pool refuses a sample without audio (3); batched_async_rm takes the audiobox fast path
 (4) and preserves order for mixed rm_types (5); the pool defaults to the HF repo and passes the score
-type to its actors (6); the scorer returns only the selected axis (7).
+type to its actors (6); the scorer returns only the selected axis (7) and combines denormalized axes for
+art-paper-style (8); unknown score types fail before loading weights (9); CLI parses --audiobox-score-type (10).
 """
 
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
+import shlex
+import sys
 from argparse import Namespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -119,8 +123,6 @@ def test_audiobox_pool_defaults_to_hf_repo_when_checkpoint_path_is_none(monkeypa
 
 
 def test_audiobox_scorer_returns_only_the_selected_axis():
-    from types import SimpleNamespace
-
     scorer = audiobox_module.AudioboxScorer.__new__(audiobox_module.AudioboxScorer)
     torch.nn.Module.__init__(scorer)
     scorer.device = torch.device("cpu")
@@ -135,3 +137,53 @@ def test_audiobox_scorer_returns_only_the_selected_axis():
     media = [GeneratedMedia(audio=torch.ones(1, 16000), audio_sample_rate=16000) for _ in range(2)]
 
     assert scorer(media) == [5.0, 6.0]
+
+
+def test_audiobox_scorer_art_paper_style_combines_denormalized_axes():
+    """Each axis must be inverted with its own transform before forming (CE + CU + PQ - PC) / 40."""
+    scorer = audiobox_module.AudioboxScorer.__new__(audiobox_module.AudioboxScorer)
+    torch.nn.Module.__init__(scorer)
+    scorer.device = torch.device("cpu")
+    scorer.score_type = "art-paper-style"
+    scales_by_axis = {"CE": (1.0, 2.0), "CU": (2.0, 3.0), "PC": (3.0, 4.0), "PQ": (4.0, 5.0)}
+    scorer.target_transform = {
+        axis: SimpleNamespace(inverse=lambda preds, m=mean, s=std: preds * s + m)
+        for axis, (mean, std) in scales_by_axis.items()
+    }
+    scorer.model = lambda batch: {
+        "CE": torch.tensor([1.0, 2.0]),  # -> [3.0, 5.0]
+        "CU": torch.tensor([2.0, 1.0]),  # -> [8.0, 5.0]
+        "PC": torch.tensor([1.0, 0.5]),  # -> [7.0, 5.0]
+        "PQ": torch.tensor([2.0, 3.0]),  # -> [14.0, 19.0]
+    }
+    media = [GeneratedMedia(audio=torch.ones(1, 16000), audio_sample_rate=16000) for _ in range(2)]
+
+    # (3 + 8 + 14 - 7) / 40 = 18 / 40 = 0.45; (5 + 5 + 19 - 5) / 40 = 24 / 40 = 0.60
+    assert scorer(media) == pytest.approx([0.45, 0.60])
+
+
+@pytest.mark.parametrize("score_type", ["unknown", "PQ", "ART-PAPER-STYLE"])
+def test_audiobox_scorer_rejects_unknown_score_type_before_loading(score_type):
+    """Invalid score types must fail immediately rather than after downloading and loading WavLM."""
+    with pytest.raises(ValueError, match="Unknown --audiobox-score-type"):
+        audiobox_module.AudioboxScorer(device="cpu", score_type=score_type)
+
+
+def test_audiobox_score_type_parses_from_cli(monkeypatch):
+    from miles.backends.fsdp_utils.arguments import load_fsdp_args
+    from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
+
+    base_argv = (
+        "test --hf-checkpoint Lightricks/LTX-2.3 --diffusion-task t2v --prompt-data prompts.jsonl "
+        "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --num-rollout 1 "
+        "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 "
+        "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        "--diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
+        "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --rm-type audiobox"
+    )
+    for extra, expected in [("", "pq"), ("--audiobox-score-type art-paper-style", "art-paper-style")]:
+        monkeypatch.setattr(sys, "argv", shlex.split(f"{base_argv} {extra}"))
+        args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+        set_default_diffusion_args(args)
+        miles_validate_args(args)
+        assert args.audiobox_score_type == expected

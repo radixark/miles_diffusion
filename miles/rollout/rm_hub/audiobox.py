@@ -12,9 +12,10 @@ The predictor is a WavLM encoder plus one 5-layer MLP head per axis, released at
 ``facebook/audiobox-aesthetics``. The vendored model in ``_audiobox/`` is a faithful copy of the
 official ``audiobox_aesthetics`` package, so scores match it bit-exact without a pip install.
 
-``audiobox_rm`` returns one float per sample: the axis selected by ``--audiobox-score-type``
-(``pq`` / ``pc`` / ``ce`` / ``cu``), which is what GRPO trains on. The model is no-reference:
-it scores the audio itself, not its alignment to the prompt.
+``audiobox_rm`` returns one float per sample: the axis or composite score selected by
+``--audiobox-score-type`` (``pq`` / ``pc`` / ``ce`` / ``cu`` / ``art-paper-style``, where
+``art-paper-style`` is ``(CE + CU + PQ - PC) / 40``), which is what GRPO trains on. The model is
+no-reference: it scores the audio itself, not its alignment to the prompt.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ _SAMPLE_RATE = 16000
 
 # The four aesthetic axes, in the checkpoint's order.
 _AXES = ("CE", "CU", "PC", "PQ")
+_SCORE_TYPES = ("pq", "pc", "ce", "cu", "art-paper-style")
+_ART_PAPER_STYLE_DIVISOR = 40.0
 
 # The predictor windows the utterance into 10 s segments and averages them; a short clip is one window.
 _WINDOW_SECONDS = 10.0
@@ -78,6 +81,8 @@ class AudioboxScorer(torch.nn.Module):
         score_type: str = "pq",
     ) -> None:
         super().__init__()
+        if score_type not in _SCORE_TYPES:
+            raise ValueError(f"Unknown --audiobox-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
         from ._audiobox import AesMultiOutput, Normalize
 
         self.device = torch.device(device)
@@ -114,8 +119,16 @@ class AudioboxScorer(torch.nn.Module):
         bids = torch.tensor(bids, device=self.device)
 
         preds_all = self.model({"wav": windows, "mask": masks})
-        axis = self.score_type.upper()
-        preds = self.target_transform[axis].inverse(preds_all[axis])
+        if self.score_type == "art-paper-style":
+            preds_by_axis = {axis: self.target_transform[axis].inverse(preds_all[axis]) for axis in _AXES}
+            preds = (
+                preds_by_axis["CE"] + preds_by_axis["CU"] + preds_by_axis["PQ"] - preds_by_axis["PC"]
+            ) / _ART_PAPER_STYLE_DIVISOR
+        elif self.score_type in _SCORE_TYPES:
+            axis = self.score_type.upper()
+            preds = self.target_transform[axis].inverse(preds_all[axis])
+        else:
+            raise ValueError(f"Unknown --audiobox-score-type {self.score_type!r}; expected one of {_SCORE_TYPES}")
         scores = []
         for i in range(len(outputs)):
             weights_ii = weights[bids == i]

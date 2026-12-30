@@ -3,7 +3,7 @@
 A fixed rubric containing the prompt follows the video frames, with three sections ending in the reward tokens
 <|VQ_reward|>, <|MQ_reward|> and <|TA_reward|>; a linear head on those tokens' last hidden states gives visual
 quality, motion quality and text alignment, each normalized with the checkpoint's mean and std. ``overall`` is
-their sum, as in the official ``VideoVLMRewardInference.reward``.
+their sum, as in the official ``VideoVLMRewardInference.reward``; ``art-paper-style`` is ``0.5 * VQ + 0.5 * TA``.
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ _BASE_MODEL_REPO = "Qwen/Qwen2-VL-2B-Instruct"
 _BASE_MODEL_REVISION = "1860c46f12b7449d0f5b426a7474ab715342bc65"
 
 _SPECIAL_TOKENS = ["<|VQ_reward|>", "<|MQ_reward|>", "<|TA_reward|>"]
-_SCORE_TYPES = ("vq", "mq", "ta")
+_HEAD_NAMES = ("vq", "mq", "ta")
+_SCORE_TYPES = ("overall", *_HEAD_NAMES, "art-paper-style")
 # model_config.json inference_config
 _MEAN_STD_BY_SCORE_TYPE = {"vq": (3.6757, 2.2476), "mq": (1.1646, 1.3811), "ta": (2.8105, 2.5121)}
 # model_config.json data_config: frames at fps 2 (vision_process.smart_nframes), at most this many pixels each
@@ -238,6 +239,8 @@ class VideoAlignScorer(torch.nn.Module):
 
     def __init__(self, *, device: str = "cuda", model_path: str, checkpoint_path: str | None, score_type: str) -> None:
         super().__init__()
+        if score_type not in _SCORE_TYPES:
+            raise ValueError(f"Unknown --videoalign-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
         import huggingface_hub
         from peft import LoraConfig, get_peft_model
         from transformers import AutoConfig, AutoProcessor
@@ -323,11 +326,15 @@ class VideoAlignScorer(torch.nn.Module):
         inputs = {name: tensor.to(self.device) for name, tensor in self.build_inputs(prompts, videos).items()}
         # the LoRA layers are injected in place; the PeftModel wrapper itself would pass inputs_embeds, labels, ...
         raw_scores = self.model.get_base_model()(**inputs)
-        means, stds = zip(*(_MEAN_STD_BY_SCORE_TYPE[name] for name in _SCORE_TYPES), strict=True)
+        means, stds = zip(*(_MEAN_STD_BY_SCORE_TYPE[name] for name in _HEAD_NAMES), strict=True)
         scores = (raw_scores.float().cpu() - torch.tensor(means)) / torch.tensor(stds)
         if self.score_type == "overall":
             return scores.sum(dim=-1).tolist()
-        return scores[:, _SCORE_TYPES.index(self.score_type)].tolist()
+        if self.score_type == "art-paper-style":
+            return (0.5 * scores[:, _HEAD_NAMES.index("vq")] + 0.5 * scores[:, _HEAD_NAMES.index("ta")]).tolist()
+        if self.score_type in _HEAD_NAMES:
+            return scores[:, _HEAD_NAMES.index(self.score_type)].tolist()
+        raise ValueError(f"Unknown --videoalign-score-type {self.score_type!r}; expected one of {_SCORE_TYPES}")
 
 
 class VideoAlignRewardActor:

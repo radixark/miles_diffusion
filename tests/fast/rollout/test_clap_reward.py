@@ -11,10 +11,12 @@ Mental model (one audio-video sample, 48 kHz model, 10 s window):
 Covered: channels are averaged and the clip resampled to the model's rate (1); a clip that fits the window is
 scored whole, a longer one on evenly spaced full windows from its start to its end (2); the actor scores each
 window with its clip's prompt at the clip's own sample rate and averages them per clip (3); the scorer marks no
-window as longer and cuts the prompt at 77 tokens (4); clap_rm hands each sample's media and prompt to its pool
+window as longer and cuts the prompt at 77 tokens (4); clap_rm hands each sample's media and prompt (or
+metadata prompt when --clap-prompt-metadata-key is set, validating before creating the pool) to its pool
 and records its backlog (5); the CLAP pool refuses a sample without a waveform and sends the actor no video (6);
 batched_async_rm takes the clap fast path (7); weighted_mixture_rm accepts clap (8); an audio-video command line
-parses with the CLAP defaults (9), and colocated CLAP workers are checked like the other pools' (10).
+parses with the CLAP defaults (9), colocated CLAP workers are checked like the other pools' (10), and
+--clap-prompt-metadata-key parses and rejects blank values (11).
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -33,7 +35,13 @@ import torch
 import miles.rollout.rm_hub.clap as clap_module
 import miles.rollout.rm_hub.core as core_module
 from miles.rollout.rm_hub import batched_async_rm
-from miles.rollout.rm_hub.clap import ClapRewardActor, ClapScorer, split_windows, waveform_to_mono
+from miles.rollout.rm_hub.clap import (
+    ClapRewardActor,
+    ClapScorer,
+    resolve_clap_prompts,
+    split_windows,
+    waveform_to_mono,
+)
 from miles.rollout.rm_hub.core import AsyncRewardActorPool
 from miles.rollout.rm_hub.weighted_mixture_rm import parse_weights
 from miles.utils.types import GeneratedMedia, Sample
@@ -130,11 +138,64 @@ async def test_clap_rm_hands_each_samples_media_and_prompt_to_its_pool(monkeypat
     monkeypatch.setattr(clap_module, "AsyncClapPool", lambda args: pool)
     sample = Sample(prompt="rain on a tin roof", generated_audio=_STEREO, audio_sample_rate=24_000)
 
-    assert await clap_module.clap_rm(Namespace(), [sample]) == [0.4]
+    assert await clap_module.clap_rm(Namespace(clap_prompt_metadata_key=None), [sample]) == [0.4]
     ((output,), prompts), _ = pool.score.await_args
     assert output.audio is _STEREO and output.audio_sample_rate == 24_000
     assert prompts == ["rain on a tin roof"]
     assert sample.reward_max_queue_depth == {"clap": 3.0}
+
+
+@pytest.mark.asyncio
+async def test_clap_rm_reads_prompt_from_metadata_key(monkeypatch):
+    pool = AsyncMock()
+    pool.score.return_value = ([0.5, 0.2], 1)
+    monkeypatch.setattr(clap_module, "AsyncClapPool", lambda args: pool)
+    samples = [
+        Sample(
+            prompt="a golden retriever running in a park",
+            metadata={"audio_prompt": "three sharp dog barks"},
+            generated_audio=_STEREO,
+            audio_sample_rate=24_000,
+        ),
+        Sample(
+            prompt="a street musician on a corner",
+            metadata={"audio_prompt": "solo acoustic guitar strumming"},
+            generated_audio=_STEREO,
+            audio_sample_rate=24_000,
+        ),
+    ]
+
+    assert await clap_module.clap_rm(Namespace(clap_prompt_metadata_key="audio_prompt"), samples) == [0.5, 0.2]
+    (_, prompts), _ = pool.score.await_args
+    assert prompts == ["three sharp dog barks", "solo acoustic guitar strumming"]
+
+
+@pytest.mark.asyncio
+async def test_clap_rm_validates_metadata_prompt_before_creating_pool(monkeypatch):
+    """Bad metadata should fail immediately without spawning Ray actors or loading CLAP on GPU."""
+    pool_ctor = Mock(side_effect=AssertionError("AsyncClapPool must not be constructed on invalid metadata"))
+    monkeypatch.setattr(clap_module, "AsyncClapPool", pool_ctor)
+    sample = Sample(prompt="visual scene", metadata={}, generated_audio=_STEREO, audio_sample_rate=24_000)
+
+    with pytest.raises(ValueError, match="requires a dict metadata containing that key"):
+        await clap_module.clap_rm(Namespace(clap_prompt_metadata_key="audio_prompt"), [sample])
+    pool_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "metadata, match",
+    [
+        (None, "requires a dict metadata containing that key"),
+        ({}, "requires a dict metadata containing that key"),
+        ({"other": "rain"}, "requires a dict metadata containing that key"),
+        ({"audio_prompt": 123}, "requires a non-empty string value"),
+        ({"audio_prompt": "   "}, "requires a non-empty string value"),
+    ],
+)
+def test_resolve_clap_prompts_rejects_missing_or_invalid_metadata_prompt(metadata, match):
+    sample = Sample(prompt="visual scene", metadata=metadata)
+    with pytest.raises(ValueError, match=match):
+        resolve_clap_prompts([sample], "audio_prompt")
 
 
 @pytest.mark.asyncio
@@ -206,7 +267,16 @@ def test_an_audio_video_command_line_parses_with_the_clap_defaults(monkeypatch):
     args = _parse(monkeypatch, "")
 
     assert args.clap_model_path == "laion/larger_clap_general"
+    assert args.clap_prompt_metadata_key is None
     assert (args.clap_num_workers, args.clap_batch_size, args.clap_reward_colocate) == (1, 8, False)
+
+
+def test_clap_prompt_metadata_key_parses_and_rejects_blank(monkeypatch):
+    args = _parse(monkeypatch, "--clap-prompt-metadata-key audio_prompt")
+    assert args.clap_prompt_metadata_key == "audio_prompt"
+
+    with pytest.raises(ValueError, match="--clap-prompt-metadata-key must be non-empty when set"):
+        _parse(monkeypatch, '--clap-prompt-metadata-key "   "')
 
 
 @pytest.mark.parametrize(

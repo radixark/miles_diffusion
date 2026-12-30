@@ -31,6 +31,9 @@ _REWARD_TOKEN = "<|Reward|>"
 _PIXELS = 256 * 28 * 28
 _FACTOR = 28
 _UNUSED_CHECKPOINT_KEYS = frozenset({"lm_head.weight"})
+_SCORE_TYPES = ("mean", "art-paper-style")
+_ART_PAPER_STYLE_TOP_FRACTION = 0.3
+_ART_PAPER_STYLE_SCORE_CAP = 15.0
 
 # Verbatim from hpsv3/dataset/data_collator_qwen.py (INSTRUCTION, prompt_with_special_token), trailing spaces included.
 _INSTRUCTION = """
@@ -212,6 +215,18 @@ class HPSv3Scorer(torch.nn.Module):
         return [float(mu) for mu in logits[:, 0].cpu()]
 
 
+def _aggregate_clip_scores(frame_scores: Sequence[float], score_type: str) -> float:
+    if not frame_scores or any(not math.isfinite(score) for score in frame_scores):
+        raise ValueError("HPSv3 frame scores must be nonempty and finite")
+    if score_type == "mean":
+        return float(sum(frame_scores) / len(frame_scores))
+    if score_type == "art-paper-style":
+        capped = sorted((min(score, _ART_PAPER_STYLE_SCORE_CAP) for score in frame_scores), reverse=True)
+        top_count = max(1, math.ceil(len(capped) * _ART_PAPER_STYLE_TOP_FRACTION))
+        return float(sum(capped[:top_count]) / top_count)
+    raise ValueError(f"Unknown --hpsv3-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
+
+
 class HPSv3RewardActor:
     required_media = frozenset({"visual"})
 
@@ -220,17 +235,21 @@ class HPSv3RewardActor:
         *,
         frames_per_forward: int,
         num_frames: int | None,
+        score_type: str = "mean",
         **scorer_kwargs,
     ) -> None:
+        if score_type not in _SCORE_TYPES:
+            raise ValueError(f"Unknown --hpsv3-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
         self.frames_per_forward = frames_per_forward
         self.num_frames = num_frames
+        self.score_type = score_type
         use_cuda = bool(ray.get_gpu_ids()) and torch.cuda.is_available()
         if use_cuda:
             torch.cuda.set_device(0)
         self.scorer = HPSv3Scorer(device="cuda" if use_cuda else "cpu", **scorer_kwargs)
 
     def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[float]:
-        # a video is scored on --hpsv3-num-frames of its frames, averaged; already picked frames pass unchanged
+        # already picked frames pass unchanged
         images, frame_counts = [], []
         for output in outputs:
             frames = generated_output_to_rgb_hwc_uint8_frames(output.visual, self.num_frames, round_normalized=True)
@@ -244,7 +263,7 @@ class HPSv3RewardActor:
             flat_scores.extend(self.scorer(flat_prompts[start:end], images[start:end]))
         scores, offset = [], 0
         for count in frame_counts:
-            scores.append(float(sum(flat_scores[offset : offset + count]) / count))
+            scores.append(_aggregate_clip_scores(flat_scores[offset : offset + count], self.score_type))
             offset += count
         return scores
 
@@ -260,6 +279,7 @@ class AsyncHPSv3Pool(AsyncRewardActorPool, metaclass=SingletonMeta):
                 "checkpoint_path": args.hpsv3_checkpoint_path,
                 "frames_per_forward": args.hpsv3_batch_size,
                 "num_frames": args.hpsv3_num_frames,
+                "score_type": args.hpsv3_score_type,
             },
             num_workers=args.hpsv3_num_workers,
             batch_size=args.hpsv3_batch_size,

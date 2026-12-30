@@ -8,7 +8,7 @@ advantage comes from the picture.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import ray
@@ -131,9 +131,32 @@ class AsyncClapPool(AsyncRewardActorPool, metaclass=SingletonMeta):
         )
 
 
+def resolve_clap_prompts(samples: Sequence[Sample], metadata_key: str | None) -> list[str]:
+    """Return each sample's CLAP text prompt: ``sample.metadata[metadata_key]`` when set, else ``sample.prompt``."""
+    if metadata_key is None:
+        return [sample.prompt for sample in samples]
+    prompts: list[str] = []
+    for sample in samples:
+        metadata = sample.metadata
+        if not isinstance(metadata, Mapping) or metadata_key not in metadata:
+            raise ValueError(
+                f"--clap-prompt-metadata-key={metadata_key!r} requires a dict metadata containing that key, "
+                f"got {metadata!r} for prompt {sample.prompt!r}"
+            )
+        prompt = metadata[metadata_key]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(
+                f"--clap-prompt-metadata-key={metadata_key!r} requires a non-empty string value, "
+                f"got {prompt!r} for prompt {sample.prompt!r}"
+            )
+        prompts.append(prompt)
+    return prompts
+
+
 async def clap_rm(args, samples: Sequence[Sample]) -> list[float]:
+    prompts = resolve_clap_prompts(samples, args.clap_prompt_metadata_key)
     pool = AsyncClapPool(args)
     # the pool refuses a sample without a waveform, so a model that returns no audio fails here
-    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], [s.prompt for s in samples])
+    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], prompts)
     record_reward_queue_depth(samples, "clap", max_queue_depth)
     return scores

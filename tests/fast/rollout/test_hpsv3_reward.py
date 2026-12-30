@@ -5,21 +5,24 @@ Mental model (image or video sample):
 
     sample.generated_media.visual (float or uint8 CFHW, F >= 1)
         -> hpsv3_rm                     : pre-sample inline tensors to --hpsv3-num-frames; pass StoredTensor / None
-        -> HPSv3RewardActor.score_batch : sample frames -> round -> uint8 -> PIL -> chunk by --hpsv3-batch-size -> mean
+        -> HPSv3RewardActor.score_batch : sample frames -> round -> uint8 -> PIL -> chunk by --hpsv3-batch-size -> aggregate
         -> HPSv3Scorer                  : smart_resize to ~256 visual tokens -> Qwen2-VL -> rm_head at <|Reward|> -> mu
 
 Covered: the actor rounds when quantising (1), samples/chunks/averages multi-frame videos with prompt alignment (2),
-and scores whole stored videos identically to inline pre-sampled frames (3); the official checkpoint keys
-split onto Qwen2VLModel and rm_head, dropping only lm_head (4); smart_resize keeps the official
-token budget (5); hpsv3_rm hands inline tensors (pre-sampled), StoredTensor (unsliced), and None (for pool
-validation) to its pool and records its backlog (6); AsyncHPSv3Pool forwards frame-sampling kwargs (7);
-batched_async_rm takes the hpsv3 fast path (8); weighted_mixture_rm accepts hpsv3 (9).
+scores whole stored videos identically to inline pre-sampled frames (3), aggregates art-paper-style per clip and
+rejects non-finite scores or invalid score types before loading weights (4); the official checkpoint keys
+split onto Qwen2VLModel and rm_head, dropping only lm_head (5); smart_resize keeps the official
+token budget (6); hpsv3_rm hands inline tensors (pre-sampled), StoredTensor (unsliced), and None (for pool
+validation) to its pool and records its backlog (7); AsyncHPSv3Pool forwards frame-sampling and score-type kwargs (8);
+batched_async_rm takes the hpsv3 fast path (9); weighted_mixture_rm accepts hpsv3 (10); CLI parses --hpsv3-score-type (11).
 """
 
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
+import shlex
+import sys
 from argparse import Namespace
 from unittest.mock import AsyncMock
 
@@ -39,11 +42,18 @@ from miles.utils.types import GeneratedMedia, Sample
 _ROW = torch.tensor([0.0, 0.5, 1.0]).reshape(1, 1, 1, 3).repeat(3, 1, 1, 1)
 
 
-def _actor_with(scorer, *, frames_per_forward: int = 8, num_frames: int | None = None) -> HPSv3RewardActor:
+def _actor_with(
+    scorer,
+    *,
+    frames_per_forward: int = 8,
+    num_frames: int | None = None,
+    score_type: str = "mean",
+) -> HPSv3RewardActor:
     actor = HPSv3RewardActor.__new__(HPSv3RewardActor)
     actor.scorer = scorer
     actor.frames_per_forward = frames_per_forward
     actor.num_frames = num_frames
+    actor.score_type = score_type
     return actor
 
 
@@ -97,6 +107,49 @@ def test_actor_picks_the_same_frames_from_a_whole_stored_video(total_frames, num
     picked = actor.score_batch([GeneratedMedia(visual=video[:, picked_frames])], ["p"])
 
     assert whole == picked
+
+
+def test_actor_art_paper_style_caps_and_averages_top_30_percent_frames():
+    """art-paper-style caps each frame at 15.0 before averaging the top ceil(0.3 * N) frames per clip."""
+    # p0 (N=5, top ceil(1.5)=2): capped [15, 11, 10, 6, 2] -> mean(15, 11) = 13.0 (post-mean cap would give 15.0)
+    # p1 (N=4, top ceil(1.2)=2): capped [12, 8, 4, 1] -> mean(12, 8) = 10.0 (round(1.2)=1 would give 12.0)
+    # p2 (N=1, single image): capped [15] -> 15.0
+    raw_by_prompt = {
+        "p0": [2.0, 20.0, 10.0, 11.0, 6.0],
+        "p1": [1.0, 12.0, 4.0, 8.0],
+        "p2": [20.0],
+    }
+    offsets = {"p0": 0, "p1": 0, "p2": 0}
+
+    def scorer(prompts, images):
+        out = []
+        for p in prompts:
+            out.append(raw_by_prompt[p][offsets[p]])
+            offsets[p] += 1
+        return out
+
+    actor = _actor_with(scorer, frames_per_forward=4, num_frames=5, score_type="art-paper-style")
+    assert actor.score_batch(
+        [
+            GeneratedMedia(visual=torch.zeros(3, 5, 1, 1)),
+            GeneratedMedia(visual=torch.zeros(3, 4, 1, 1)),
+            GeneratedMedia(visual=torch.zeros(3, 1, 1, 1)),
+        ],
+        ["p0", "p1", "p2"],
+    ) == pytest.approx([13.0, 10.0, 15.0])
+
+    for bad_score in (float("nan"), float("inf")):
+        bad_actor = _actor_with(
+            lambda prompts, images, s=bad_score: [s] * len(images), num_frames=2, score_type="art-paper-style"
+        )
+        with pytest.raises(ValueError, match="nonempty and finite"):
+            bad_actor.score_batch([GeneratedMedia(visual=torch.zeros(3, 2, 1, 1))], ["p0"])
+
+
+def test_hpsv3_actor_rejects_unknown_score_type_before_loading():
+    """Invalid score types must fail immediately rather than after loading the 7B HPSv3 model."""
+    with pytest.raises(ValueError, match="Unknown --hpsv3-score-type"):
+        HPSv3RewardActor(frames_per_forward=4, num_frames=None, score_type="unknown")
 
 
 def test_official_keys_split_onto_model_and_head():
@@ -179,6 +232,7 @@ def test_async_hpsv3_pool_forwards_frame_sampling_kwargs(monkeypatch):
             hpsv3_num_gpus_per_worker=1.0,
             hpsv3_reward_colocate=True,
             hpsv3_num_frames=8,
+            hpsv3_score_type="art-paper-style",
         )
         AsyncHPSv3Pool(args)
     finally:
@@ -188,6 +242,7 @@ def test_async_hpsv3_pool_forwards_frame_sampling_kwargs(monkeypatch):
         "checkpoint_path": "/tmp/hpsv3.safetensors",
         "frames_per_forward": 4,
         "num_frames": 8,
+        "score_type": "art-paper-style",
     }
     assert captured["batch_size"] == 4
 
@@ -205,3 +260,23 @@ async def test_batched_async_rm_uses_hpsv3_batch_fast_path(monkeypatch):
 
 def test_weighted_mixture_accepts_hpsv3():
     assert parse_weights("hpsv3=0.5,hps=0.5") == [("hpsv3", 0.5), ("hps", 0.5)]
+
+
+def test_hpsv3_score_type_parses_from_cli(monkeypatch):
+    from miles.backends.fsdp_utils.arguments import load_fsdp_args
+    from miles.utils.arguments import get_miles_extra_args_provider, miles_validate_args, set_default_diffusion_args
+
+    base_argv = (
+        "test --hf-checkpoint Lightricks/LTX-2.3 --diffusion-task t2v --prompt-data prompts.jsonl "
+        "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --num-rollout 1 "
+        "--actor-num-gpus-per-node 2 --rollout-num-gpus 2 --rollout-num-gpus-per-engine 1 "
+        "--micro-batch-size 1 --rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        "--diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
+        "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --rm-type hpsv3"
+    )
+    for extra, expected in [("", "mean"), ("--hpsv3-score-type art-paper-style", "art-paper-style")]:
+        monkeypatch.setattr(sys, "argv", shlex.split(f"{base_argv} {extra}"))
+        args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+        set_default_diffusion_args(args)
+        miles_validate_args(args)
+        assert args.hpsv3_score_type == expected

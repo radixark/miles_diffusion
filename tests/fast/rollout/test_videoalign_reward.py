@@ -6,7 +6,8 @@ Mental model (one video scored by VideoAlign):
         -> AsyncRewardActorPool : requires visual, builds its actors from the flags (1); a command line parses (7)
         -> VideoAlignRewardActor : frames at 2 fps of the video's own fps as upstream's smart_nframes picks them (2),
                                    rounded to uint8 (3); an image is refused
-        -> VideoAlignScorer : raw (VQ, MQ, TA) -> normalized -> --videoalign-score-type, overall = their sum (4)
+        -> VideoAlignScorer : raw (VQ, MQ, TA) -> normalized -> --videoalign-score-type,
+                              overall = sum, art-paper-style = 0.5 * VQ + 0.5 * TA (4)
 
 The scorer runs through the real PEFT-wrapped model (6); batched_async_rm routes videoalign through the registry (5).
 """
@@ -111,6 +112,15 @@ def test_each_head_is_normalized_with_its_own_mean_and_std_and_overall_is_their_
     scorer.score_type = "overall"
     overall = (5.0 - 3.6757) / 2.2476 + (2.0 - 1.1646) / 1.3811 + (4.0 - 2.8105) / 2.5121
     assert scorer(["p"], [[]]) == [pytest.approx(overall)]
+    scorer.score_type = "art-paper-style"
+    art_paper_style = 0.5 * (5.0 - 3.6757) / 2.2476 + 0.5 * (4.0 - 2.8105) / 2.5121
+    assert scorer(["p"], [[]]) == [pytest.approx(art_paper_style)]
+
+
+def test_videoalign_scorer_rejects_unknown_score_type_before_loading():
+    """Invalid score types must fail immediately rather than after loading Qwen2-VL-2B and LoRA weights."""
+    with pytest.raises(ValueError, match="Unknown --videoalign-score-type"):
+        VideoAlignScorer(device="cpu", model_path="Qwen/Qwen2-VL-2B-Instruct", checkpoint_path=None, score_type="bad")
 
 
 def test_scorer_runs_through_the_peft_wrapped_reward_model():
@@ -189,3 +199,6 @@ def test_an_audio_video_command_line_with_videoalign_parses(monkeypatch):
     args = _parse(monkeypatch, "")
     assert args.reward_weights_by_stream_view == {"joint": {"videoalign": 1.0}}
     assert (args.videoalign_score_type, args.videoalign_num_workers) == ("overall", 1)
+
+    args_art = _parse(monkeypatch, "--videoalign-score-type art-paper-style")
+    assert args_art.videoalign_score_type == "art-paper-style"
