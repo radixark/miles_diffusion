@@ -12,8 +12,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from miles.backends.fsdp_utils.configs.cosmos3 import Cosmos3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.flux3_image import Flux3ImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
+from miles.backends.fsdp_utils.configs.magi2 import Magi2TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.qwen_image import QwenImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.wan2_2 import Wan2_2TrainPipelineConfig
@@ -565,8 +567,13 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     assert "skip_dit_load" not in engine_srv
     assert "vae_load_mode" not in engine_srv
 
-    # Single-sample families (H3, FLUX.3) reject rollout_trainer_micro_batch_size > 1 via supports_batched_forward.
-    for family_cfg, task_name in ((H3TrainPipelineConfig, "t2va"), (Flux3ImageTrainPipelineConfig, "t2i")):
+    # Single-sample families reject rollout_trainer_micro_batch_size > 1 via supports_batched_forward.
+    for family_cfg, task_name in (
+        (H3TrainPipelineConfig, "t2va"),
+        (Cosmos3TrainPipelineConfig, "t2i"),
+        (Flux3ImageTrainPipelineConfig, "t2i"),
+        (Magi2TrainPipelineConfig, "ref2va"),
+    ):
         with pytest.raises(ValueError, match="supports_batched_forward=False"):
             validate_trainer_rollout_args(
                 _base(diffusion_task=task_name, rollout_trainer_micro_batch_size=2), family_cfg

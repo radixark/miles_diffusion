@@ -41,8 +41,9 @@ class Cosmos3TrainPipelineConfig(TrainPipelineConfig):
     hf_ckpt_name_patterns = ("cosmos3", "cosmos-3")
     # Timesteps stay fp32 (bf16 rounds the karras grid); conds pass through, the packed forward casts its own inputs.
     input_dtype_policy = {"latents": "default", "cond": None, "timestep": "fp32"}
-    # The packed forward is single-sample; never batch the CFG branches.
+    # The packed forward is single-sample; never batch the CFG branches or rollout micro-batches.
     cfg_batching = False
+    supports_batched_forward = False
     lora_target_modules = ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]
 
     @classmethod
