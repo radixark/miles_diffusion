@@ -42,6 +42,9 @@ BUILTIN_RM_REQUIRED_MEDIA: dict[str, frozenset[str] | None] = {
     "openai_api": frozenset({"visual"}),
     "dover": frozenset({"visual"}),
     "audiobox": frozenset({"audio"}),
+    "videoalign": frozenset({"visual"}),
+    "desync": frozenset({"visual", "audio"}),
+    "imagebind": frozenset({"visual", "audio"}),
 }
 assert set(BUILTIN_RM_REQUIRED_MEDIA) == set(BUILTIN_RMS)
 

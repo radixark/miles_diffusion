@@ -42,6 +42,7 @@ from miles.rollout.sglang_diffusion_rollout import (
     build_rollout_generate_payload,
     build_rollout_sampling_params,
     check_generated_num_frames,
+    label_generated_video_fps,
     release_eval_sample_media,
     release_generated_outputs,
 )
@@ -483,6 +484,7 @@ async def _score_groups(
     """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release media."""
     for group in groups:
         check_generated_num_frames(group, state.train_pipeline_config_cls)
+        label_generated_video_fps(group, args.video_fps, state.train_pipeline_config_cls)
         if args.group_rm and not evaluation:
             rewards = await batched_async_rm(args, group)
             for sample, reward in zip(group, rewards, strict=True):

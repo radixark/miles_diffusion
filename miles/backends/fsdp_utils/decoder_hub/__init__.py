@@ -35,6 +35,7 @@ __all__ = [
 _REGISTRY: dict[str, type[TrainerMediaDecoder]] = {}
 _BUILTIN_MODULES = (
     "miles.backends.fsdp_utils.decoder_hub.h3",
+    "miles.backends.fsdp_utils.decoder_hub.magi2",
     "miles.backends.fsdp_utils.decoder_hub.qwen_image",
     "miles.backends.fsdp_utils.decoder_hub.wan2_2",
 )
@@ -111,7 +112,7 @@ class TrainerMediaDecoder(ABC):
                         decode_audio=bool(task.decode_audio),
                     )
                     visual = media.visual
-                    if video_dtype == "uint8":
+                    if video_dtype == "uint8" and visual.dtype != torch.uint8:
                         visual = image_or_video_to_uint8(visual, round_normalized=False)
                     media = DecodedMedia(
                         visual=visual.contiguous().cpu(),

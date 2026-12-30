@@ -20,6 +20,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.magi2"
     supports_cfg_training = False
+    default_video_fps = 25
     forward_extra_streams = ("audio",)
     lora_implementation = "native"
     # every projection that runs in bf16, the experts' included
@@ -47,6 +48,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             )
         if args.micro_batch_size != 1:
             raise ValueError("MAGI-2 packs one sample per forward: pass --micro-batch-size 1")
+        if getattr(args, "rollout_trainer_micro_batch_size", 1) != 1:
+            raise ValueError("MAGI-2 packs one sample per forward: pass --rollout-trainer-micro-batch-size 1")
         if (args.diffusion_forward_dtype, args.fsdp_master_dtype) != ("bf16", "fp32"):
             raise ValueError("MAGI-2 runs with --diffusion-forward-dtype bf16 and --fsdp-master-dtype fp32 only")
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
