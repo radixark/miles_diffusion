@@ -36,12 +36,7 @@ def test_released_sizes_are_sglangs():
 
     parameters = inspect.signature(modeling.Magi2Transformer).parameters
     sizes = {name: parameter.default for name, parameter in parameters.items()}
-    released = Magi2BaseArchConfig()
-    assert _dummy.sglang_config(sizes).arch_config == released
-    # not in sglang_config
-    assert (sizes["num_streams"], sizes["route_scale"]) == (released.num_stream, released.moe_route_scale)
-    channels = (released.num_channels_latents, released.audio_in_channels)
-    assert (sizes["video_channels"], sizes["audio_channels"]) == channels
+    assert _dummy.sglang_config(sizes).arch_config == Magi2BaseArchConfig()
 
 
 def test_velocity_is_sglangs_bit_for_bit(tmp_path, deterministic_algorithms):

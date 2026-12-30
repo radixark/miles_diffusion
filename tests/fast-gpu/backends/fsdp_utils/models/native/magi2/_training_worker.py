@@ -37,20 +37,20 @@ from miles.utils.distributed_utils import init_gloo_group
 CONFIG = dict(
     num_layers=3,
     hidden_size=64,
-    num_heads=8,
-    num_kv_heads=4,
+    num_attention_heads=8,
+    num_query_groups=4,
     head_dim=16,
-    intermediate_size=48,
-    modality_layers=(0, 2),
+    dense_intermediate_size=48,
+    mm_layers=(0, 2),
     moe_layers=(1, 2),
-    moe_dim=32,
-    num_moe_heads=4,
-    experts_per_head=4,
-    top_k=2,
-    expert_intermediate_size=12,
-    shared_expert_intermediate_size=16,
-    modality_expert_intermediate_size=16,
-    text_channels=24,
+    split_merge_intermediate_size=32,
+    moe_num_heads=4,
+    moe_num_experts=4,
+    moe_top_k=2,
+    moe_expert_intermediate_size=12,
+    moe_shared_expert_intermediate_size=16,
+    moe_modality_expert_intermediate_size=16,
+    text_in_channels=24,
 )
 STEPS = 2
 # of the first sample, from the code that gives sglang's velocity bit for bit on the real kernels
@@ -124,7 +124,7 @@ def sample_inputs(sample, step):
         num_text=10,
         num_reference=references,
         num_padding=padding,
-        text_channels=CONFIG["text_channels"],
+        text_channels=CONFIG["text_in_channels"],
         seed=100 * step + sample,
     )
 

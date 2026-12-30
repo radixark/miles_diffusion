@@ -41,7 +41,7 @@ def sequence_parallel_plan(model: Magi2Transformer) -> SequenceParallelPlan:
         "post_adapter": ContextParallelOutput(gather_dim=0, expected_dims=2),
     }
     # The key and value heads split over the Ulysses ranks too, and there are fewer of them.
-    return SequenceParallelPlan(boundaries=boundaries, num_attention_heads=model.num_kv_heads)
+    return SequenceParallelPlan(boundaries=boundaries, num_attention_heads=model.num_query_groups)
 
 
 def install_sequence_parallel_attention(model: torch.nn.Module, parallel_state) -> None:
