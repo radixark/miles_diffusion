@@ -200,8 +200,10 @@ class LTXTrainPipelineConfig(_LTXForwardConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        from miles.utils.arguments import rollout_skips_dit
+
         # Patch group ltx turns the engine's audio-video cross-attention off, which the video-only forward needs.
-        if "ltx" not in args.rollout_patch_groups:
+        if not rollout_skips_dit(args) and "ltx" not in args.rollout_patch_groups:
             raise ValueError(
                 "LTX video-only training needs --rollout-patch-group ltx: the engine's audio-video cross-attention "
                 f"must match the training forward; got {args.rollout_patch_groups}. The joint audio-video model is the "

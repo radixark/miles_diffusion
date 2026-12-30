@@ -153,6 +153,7 @@ def test_lora_ipc_weight_sync_needs_colocate(use_lora, lora_ipc_weight_sync, col
         lora_target_modules=["to_q"],
         train_only=False,
         debug_rollout_only=False,
+        rollout_denoise_backend="engine",
     )
     assert rollout_merges_lora(args) == rollout_merges
     if accepted:
@@ -170,6 +171,7 @@ def test_rollout_merged_lora_needs_target_modules():
         lora_target_modules=None,
         train_only=False,
         debug_rollout_only=False,
+        rollout_denoise_backend="engine",
     )
     with pytest.raises(ValueError, match="requires LoRA target modules"):
         validate_lora_weight_sync_args(args)
@@ -184,6 +186,7 @@ def test_lora_runs_without_weight_sync_skip_the_colocate_check(mode):
         lora_target_modules=["to_q"],
         train_only=False,
         debug_rollout_only=False,
+        rollout_denoise_backend="engine",
     )
     setattr(args, mode, True)
     validate_lora_weight_sync_args(args)
@@ -215,6 +218,7 @@ def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_r
         train_only=False,
         teacher_load=None,
         ref_load=None,
+        rollout_denoise_backend="engine",
     )
     vars(args).update(run)
     if message is None:

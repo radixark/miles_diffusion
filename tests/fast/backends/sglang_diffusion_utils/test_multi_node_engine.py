@@ -40,6 +40,8 @@ def _args(**overrides):
         colocate=True,
         train_only=False,
         use_output_store=False,
+        rollout_denoise_backend="engine",
+        rollout_vae_load_mode="full",
     )
     base.update(overrides)
     return Namespace(**base)
