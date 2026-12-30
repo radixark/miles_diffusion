@@ -176,6 +176,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         )
         lora_args = (
             f"--use-lora --lora-rank {args.lora_rank} --lora-alpha {2 * args.lora_rank} "
+            # The student runs on the merged weights the rollout gets, so both compute alike.
+            "--lora-forward merged "
             "--fsdp-frozen-params-in-forward-dtype "
         )
         optimizer_args = (

@@ -144,5 +144,6 @@ def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch,
     assert args.dmd2_pdmd is True
     assert args.fsdp_flow_shift == {"visual": 5.0, "audio": 2.142857}
     assert args.use_lora and args.teacher_from_lora_base and args.fsdp_frozen_params_in_forward_dtype
+    assert args.lora_implementation == "native" and args.lora_forward == "merged"
     assert args.rm_type == "none"
     assert args.offload_train and args.offload_rollout_drop_weights
