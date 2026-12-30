@@ -278,8 +278,8 @@ def test_non_expert_lora_targets_exclude_moe_experts():
     assert adapted_targets == set(NON_EXPERT_LORA_TARGETS)
 
 
-def test_magi2_trainer_rollout_requires_t2va_and_single_sample_batch():
-    """Trainer rollout on MAGI-2 enforces single-sample forwards and --diffusion-task t2va."""
+def test_magi2_trainer_rollout_task_and_batch_validation():
+    """Trainer rollout on MAGI-2 accepts t2va (none) and ref2va (encoder_only) and rejects other tasks or batching."""
     from miles.utils.arguments import resolve_trainer_rollout_args
 
     def _args(**overrides) -> Namespace:
@@ -296,25 +296,70 @@ def test_magi2_trainer_rollout_requires_t2va_and_single_sample_batch():
         )
         return Namespace(**(base | overrides))
 
-    ok = _args()
-    resolve_trainer_rollout_args(ok, Magi2TrainPipelineConfig)
-    assert ok.rollout_vae_load_mode == "none"
+    t2va = _args(diffusion_task="t2va")
+    resolve_trainer_rollout_args(t2va, Magi2TrainPipelineConfig)
+    assert t2va.rollout_vae_load_mode == "none"
+
+    ref2va = _args(diffusion_task="ref2va")
+    resolve_trainer_rollout_args(ref2va, Magi2TrainPipelineConfig)
+    assert ref2va.rollout_vae_load_mode == "encoder_only"
 
     with pytest.raises(ValueError, match="supports_batched_forward=False"):
         resolve_trainer_rollout_args(_args(rollout_trainer_micro_batch_size=2), Magi2TrainPipelineConfig)
-    for bad_task in (None, "ref2va"):
-        with pytest.raises(ValueError, match="--diffusion-task t2va"):
+    for bad_task in (None, "i2v"):
+        with pytest.raises(ValueError, match="t2va or ref2va"):
             resolve_trainer_rollout_args(_args(diffusion_task=bad_task), Magi2TrainPipelineConfig)
 
 
+def test_rollout_sample_params_ref2va_types_and_task_guards():
+    """rollout_sample_params maps video_audio/audio/image, rejects unknown types, and enforces task/condition match."""
+    from miles.utils.types import Sample
+
+    conditions = [
+        {"type": "image", "uri": "/img.png", "role": "reference"},
+        {"type": "audio", "uri": "/voice.wav", "role": "reference"},
+        {"type": "video_audio", "uri": "/clip.mp4", "role": "reference"},
+    ]
+    params = Magi2TrainPipelineConfig.rollout_sample_params(
+        Namespace(diffusion_task="ref2va"), Sample(prompt="ref_1 ref_2 ref_3", conditions=conditions)
+    )
+    assert params == {
+        "reference_groups": [
+            {"image_path": "/img.png"},
+            {"audio_path": "/voice.wav"},
+            {"video_path": "/clip.mp4", "audio_path": "/clip.mp4"},
+        ]
+    }
+    with pytest.raises(ValueError, match="takes no reference media"):
+        Magi2TrainPipelineConfig.rollout_sample_params(
+            Namespace(diffusion_task="t2va"), Sample(prompt="ref_1", conditions=conditions[:1])
+        )
+    with pytest.raises(ValueError, match="requires reference conditions"):
+        Magi2TrainPipelineConfig.rollout_sample_params(
+            Namespace(diffusion_task="ref2va"), Sample(prompt="plain prompt")
+        )
+    with pytest.raises(ValueError, match="reference condition type"):
+        Magi2TrainPipelineConfig.rollout_sample_params(
+            Namespace(diffusion_task="ref2va"),
+            Sample(prompt="ref_1", conditions=[{"type": "mesh", "uri": "/a.obj", "role": "reference"}]),
+        )
+
+
 def test_magi2_trainer_rollout_denoise_dual_stream_dmd2():
-    """run_trainer_rollout_denoise steps MAGI-2's dual-stream packed sequence with exact x0 output."""
+    """run_trainer_rollout_denoise steps MAGI-2's dual-stream packed sequence (including Ref2VA rows) with exact x0."""
     from miles.backends.fsdp_utils.trainer_rollout import TrainerRolloutTask, run_trainer_rollout_denoise
     from miles.utils.types import DenoisingEnv
 
     config = Magi2TrainPipelineConfig()
     config.configure(Namespace(sequence_parallel_size=1))
     latents, cond = _latents(), _cond()
+    # Populate non-zero clean reference rows in static_rows to cover Ref2VA conditioning.
+    ref_marker = torch.full((2, 64), 3.5)
+    cond["static_rows"] = torch.cat([cond["static_rows"], ref_marker], dim=0)
+    cond["modality"] = torch.cat([cond["modality"], torch.tensor([0, 1])])
+    cond["time_ids"] = torch.cat([cond["time_ids"], torch.tensor([2, 2])])
+    cond["coords"] = torch.cat([cond["coords"], torch.ones(2, 10)], dim=0)
+    cond["valid"] = int(cond["valid"]) + 2
 
     t = torch.linspace(1.0, 0.0, 5, dtype=torch.float32)
     video_sigmas = 7.0 * t / (1.0 + 6.0 * t)
@@ -342,8 +387,11 @@ def test_magi2_trainer_rollout_denoise_dual_stream_dmd2():
         rollout_trainer_micro_batch_size=1,
     )
 
+    seen_ref_rows = []
+
     class _HalfVelocity(torch.nn.Module):
         def forward(self, **inputs):
+            seen_ref_rows.append(inputs["latents"][-2:].clone())
             return inputs["latents"] * 0.5
 
     (result,) = run_trainer_rollout_denoise(
@@ -362,6 +410,9 @@ def test_magi2_trainer_rollout_denoise_dual_stream_dmd2():
         device=torch.device("cpu"),
         distributed=False,
     )
+    assert len(seen_ref_rows) == 3
+    for observed in seen_ref_rows:
+        torch.testing.assert_close(observed, ref_marker, rtol=0, atol=0)
     assert set(result.streams) == {"visual", "audio"}
     for stream_name, uncut in (("visual", video_sigmas), ("audio", audio_sigmas)):
         traj = result.streams[stream_name].dit_trajectory
