@@ -104,7 +104,8 @@ class QwenImageTrainerDecoder(TrainerMediaDecoder):
         mean = self._latents_mean.to(device=device, dtype=torch.float32)
         std = self._latents_std.to(device=device, dtype=torch.float32)
         latent = (latent * std + mean).to(dtype=self._vae.dtype)
-        decoded = self._vae.decode(latent, return_dict=False)[0]
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            decoded = self._vae.decode(latent, return_dict=False)[0]
         # [1, C, 1, H, W] -> [C, 1, H, W] float32 in [0, 1] on CPU.
         visual = (decoded[0].float() / 2.0 + 0.5).clamp(0.0, 1.0).contiguous().cpu()
         return DecodedMedia(visual=visual)

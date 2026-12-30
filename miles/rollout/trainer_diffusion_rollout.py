@@ -75,26 +75,22 @@ class TrainerRolloutRuntime:
 def _sample_rm_names(args: Namespace, sample: Sample | None) -> set[str]:
     metadata = sample.metadata if sample is not None and isinstance(sample.metadata, dict) else {}
     override = (metadata.get("rm_type") or "").strip()
-    weights_by_view = getattr(args, "reward_weights_by_stream_view", None)
+    weights_by_view = args.reward_weights_by_stream_view
     if override:
         if weights_by_view:
             weights_by_view = parse_rm_type_by_stream_view(override, tuple(weights_by_view))
             return {rm for weights in weights_by_view.values() for rm in weights}
         return set(parse_reward_weights(override))
-    if weights_by_view is not None:
-        return {rm for weights in weights_by_view.values() for rm in weights}
-    raw = (args.rm_type or "").strip()
-    return set(parse_reward_weights(raw)) if raw else set()
+    return {rm for weights in weights_by_view.values() for rm in weights}
 
 
-def _needs_decoded_media(args: Namespace, *, evaluation: bool, samples: list[Sample] | None = None) -> bool:
+def _sample_needs_decoded_media(args: Namespace, sample: Sample | None, *, evaluation: bool) -> bool:
     if evaluation or args.custom_rm_path is not None:
         return True
-    if samples:
-        return any(bool(_sample_rm_names(args, sample) - {"none"}) for sample in samples)
-    if getattr(args, "reward_weights_by_stream_view", None) is not None:
-        return requires_decoded_media(args)
-    return bool(_sample_rm_names(args, None) - {"none"}) or not (args.rm_type or "").strip()
+    metadata = sample.metadata if sample is not None and isinstance(sample.metadata, dict) else {}
+    if (metadata.get("rm_type") or "").strip():
+        return bool(_sample_rm_names(args, sample) - {"none"})
+    return requires_decoded_media(args)
 
 
 def _needs_decoded_audio(
@@ -109,7 +105,7 @@ def _needs_decoded_audio(
         return False
     if evaluation or args.custom_rm_path is not None or log_media:
         return True
-    return any(rm_may_require_audio(rm) for rm in _sample_rm_names(args, sample))
+    return any(rm_may_require_audio(rm, args=args) for rm in _sample_rm_names(args, sample))
 
 
 def _has_colocated_rm(args: Namespace) -> bool:
@@ -334,7 +330,6 @@ def _dispatch_trainer_denoise(
     controls: list[tuple[Sample, list[int] | None, list[int] | None, int | None]],
     *,
     evaluation: bool,
-    decode_media: bool,
     audio_log_budget: int,
     offload_after: bool,
     train_pipeline_config_cls: type | None,
@@ -350,14 +345,15 @@ def _dispatch_trainer_denoise(
         assert sample.denoising_env is not None, f"sample {sample.index} missing denoising_env"
         initial_latents, uncut_sigmas, uncut_timesteps = _extract_stream_initial_state(sample, args)
         sample_by_index[sample.index] = sample
+        sample_decode_media = _sample_needs_decoded_media(args, sample, evaluation=evaluation)
         sample_decode_audio = _needs_decoded_audio(
             args,
             evaluation=evaluation,
-            decode_media=decode_media,
+            decode_media=sample_decode_media,
             log_media=remaining_audio_log_budget > 0,
             sample=sample,
         )
-        if remaining_audio_log_budget > 0 and decode_media:
+        if remaining_audio_log_budget > 0 and sample_decode_media:
             remaining_audio_log_budget -= 1
         tasks.append(
             TrainerRolloutTask(
@@ -371,7 +367,7 @@ def _dispatch_trainer_denoise(
                 return_step_indices=return_indices,
                 stop_step_index=stop_index,
                 evaluation=evaluation,
-                decode_media=decode_media,
+                decode_media=sample_decode_media,
                 decode_audio=sample_decode_audio,
                 height=sample.height if sample.height is not None else args.diffusion_height,
                 width=sample.width if sample.width is not None else args.diffusion_width,
@@ -508,9 +504,9 @@ async def generate_rollout_async(
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
         round_samples = [ctrl[0] for ctrl in round_controls]
-        decode_media = _needs_decoded_media(args, evaluation=False, samples=round_samples)
+        any_decode_media = any(_sample_needs_decoded_media(args, sample, evaluation=False) for sample in round_samples)
         # Sleep DiT before waking VAE so peak GPU memory stays max(DiT, VAE) rather than DiT + VAE.
-        must_offload_trainer = base_offload_trainer or decode_media
+        must_offload_trainer = base_offload_trainer or any_decode_media
 
         # Stage 2: FSDP trainer lockstep denoise (+ optional VAE decode).
         await asyncio.to_thread(
@@ -518,7 +514,6 @@ async def generate_rollout_async(
             args,
             round_controls,
             evaluation=False,
-            decode_media=decode_media,
             audio_log_budget=state.media_outputs_left,
             offload_after=must_offload_trainer,
             train_pipeline_config_cls=state.train_pipeline_config_cls,
@@ -594,14 +589,15 @@ async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalO
 
         if args.offload_rollout:
             runtime.onload_engines()
-        encoded_pairs = await asyncio.gather(
-            *[_encode_group_via_sglang(args, group, encode_params, evaluation=True) for group in eval_groups]
-        )
+        try:
+            encoded_pairs = await asyncio.gather(
+                *[_encode_group_via_sglang(args, group, encode_params, evaluation=True) for group in eval_groups]
+            )
+        finally:
+            if args.offload_rollout:
+                runtime.offload_engines()
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
-
-        if args.offload_rollout:
-            runtime.offload_engines()
 
         try:
             await asyncio.to_thread(
@@ -609,7 +605,6 @@ async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalO
                 args,
                 round_controls,
                 evaluation=True,
-                decode_media=True,
                 audio_log_budget=len(round_controls),
                 offload_after=True,
                 train_pipeline_config_cls=state.train_pipeline_config_cls,
