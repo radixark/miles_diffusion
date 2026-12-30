@@ -68,6 +68,7 @@ def _art_args(
         n_samples_per_prompt=2,
         num_steps_per_rollout=2,
         diffusion_art_mask_threshold=mask_threshold,
+        diffusion_art_reference_mse_beta=0.0,
         diffusion_adv_clip_max=5.0,
         diffusion_guidance_scale=1.0,
         diffusion_true_cfg_scale=None,

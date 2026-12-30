@@ -131,7 +131,9 @@ def load_fsdp_models(
             args=args,
         )
         if safetensors_files is not None:
-            checkpoint.load_safetensors_to_fsdp(model, safetensors_files, cpu_offload=cpu_offload)
+            checkpoint.load_safetensors_to_fsdp(
+                model, safetensors_files, cpu_offload=cpu_offload, checkpoint_name=model_backend.checkpoint_name
+            )
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
