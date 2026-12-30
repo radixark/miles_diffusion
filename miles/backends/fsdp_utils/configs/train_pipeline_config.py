@@ -123,6 +123,11 @@ class TrainPipelineConfig(abc.ABC):
     def validate_args(cls, args) -> None:
         """Family-specific arg validation/defaults; runs once at arg validation."""
 
+    @classmethod
+    def rollout_encode_uses_vae(cls, args) -> bool:
+        """Whether SGLang's encode-only stage needs a VAE loaded (reference-media / image-conditioned tasks)."""
+        return args.diffusion_task not in ("t2i", "t2v", "t2va")
+
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def apply_rollout_sampling_params(
         cls,

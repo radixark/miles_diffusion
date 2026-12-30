@@ -136,6 +136,8 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        if getattr(args, "rollout_trainer_micro_batch_size", 1) != 1:
+            raise ValueError("H3 packed forward requires --rollout-trainer-micro-batch-size 1")
         if args.loss_type == "sft_loss" and args.micro_batch_size != 1:
             raise ValueError("H3 packed SFT requires --micro-batch-size 1")
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.

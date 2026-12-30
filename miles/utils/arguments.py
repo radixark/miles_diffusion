@@ -24,7 +24,7 @@ from miles.backends.fsdp_utils.configs import train_pipeline_config
 from miles.backends.fsdp_utils.loss_hub import LOSS_HOOKS, get_loss_hooks, loss_supports_stream_views
 from miles.backends.sglang_diffusion_utils.arguments import add_sglang_diffusion_arguments
 from miles.backends.sglang_diffusion_utils.arguments import validate_args as sglang_validate_args
-from miles.rollout.rm_hub import COLOCATED_RM_NAMES, resolve_reward_weights_by_stream_view
+from miles.rollout.rm_hub import COLOCATED_RM_NAMES, requires_decoded_media, resolve_reward_weights_by_stream_view
 from miles.streams.view import STREAM_FILTER_POLICIES, STREAM_MODES, build_stream_views
 from miles.utils.api_rm_config import resolve_api_rm_configs
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -1119,6 +1119,27 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
                 help="Number of diffusion inference steps for eval rollout. Defaults to diffusion-num-steps.",
+            )
+            parser.add_argument(
+                "--rollout-denoise-backend",
+                type=str,
+                choices=["engine", "trainer"],
+                default="engine",
+                help=(
+                    "Where rollout denoising executes: 'engine' runs SGLang DiT denoising (default); "
+                    "'trainer' runs 0-step SGLang encode (skipping DiT, and skipping VAE when the task "
+                    "has no reference-media VAE encoding) and denoises on the FSDP trainer for bitwise "
+                    "train-rollout parity."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-trainer-micro-batch-size",
+                type=int,
+                default=1,
+                help=(
+                    "Maximum same-shape samples batched together per FSDP forward during "
+                    "--rollout-denoise-backend trainer. Defaults to 1 (required for packed-sequence families like H3)."
+                ),
             )
             return parser
 
@@ -2397,9 +2418,29 @@ def validate_teacher_from_lora_base_args(args) -> None:
             )
 
 
+def uses_trainer_rollout(args) -> bool:
+    """Whether rollout denoising runs on the FSDP trainer instead of SGLang."""
+    return getattr(args, "rollout_denoise_backend", "engine") == "trainer"
+
+
+def rollout_skips_dit(args) -> bool:
+    """Whether SGLang engines skip loading DiT weights (no engine denoising or weight sync)."""
+    return bool(getattr(args, "rollout_skips_dit", False)) or uses_trainer_rollout(args)
+
+
+def rollout_vae_load_mode(args) -> str:
+    """Startup VAE weight-loading mode forwarded to SGLang engines ('full', 'encoder_only', or 'none')."""
+    return getattr(args, "rollout_vae_load_mode", "full")
+
+
 def rollout_merges_lora(args) -> bool:
     """The rollout gets only lora_A/lora_B and merges them: with --lora-ipc-weight-sync, or LoRA without --colocate."""
-    return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
+    return (
+        args.use_lora
+        and not args.train_only
+        and not rollout_skips_dit(args)
+        and (args.lora_ipc_weight_sync or not args.colocate)
+    )
 
 
 NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
@@ -2526,7 +2567,7 @@ def validate_actor_lora_adapter(args) -> None:
 
 
 def validate_lora_weight_sync_args(args) -> None:
-    syncs_weights_to_rollout = not args.train_only and not args.debug_rollout_only
+    syncs_weights_to_rollout = not args.train_only and not args.debug_rollout_only and not rollout_skips_dit(args)
     if args.lora_ipc_weight_sync:
         if not args.use_lora:
             raise ValueError("--lora-ipc-weight-sync requires --use-lora")
@@ -2664,6 +2705,7 @@ def validate_frozen_params_in_forward_dtype_args(args) -> None:
     if (
         args.use_lora
         and not args.train_only
+        and not rollout_skips_dit(args)
         and not rollout_merges_lora(args)
         and args.lora_implementation != "native"
     ):
@@ -2672,6 +2714,65 @@ def validate_frozen_params_in_forward_dtype_args(args) -> None:
             "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
             "--lora-ipc-weight-sync, or drop the flag"
         )
+
+
+def validate_trainer_rollout_args(args, cfg_cls) -> None:
+    """Resolve and validate --rollout-denoise-backend trainer at the single validation point."""
+    if args.rollout_trainer_micro_batch_size < 1:
+        raise ValueError(
+            f"--rollout-trainer-micro-batch-size must be >= 1, got {args.rollout_trainer_micro_batch_size}"
+        )
+    if not uses_trainer_rollout(args):
+        args.rollout_skips_dit = False
+        args.rollout_vae_load_mode = "full"
+        return
+    if args.train_only:
+        raise ValueError(
+            "--rollout-denoise-backend trainer uses SGLang for 0-step prompt/reference encoding and "
+            "cannot be combined with --train-only"
+        )
+    if args.debug_rollout_only:
+        raise ValueError(
+            "--rollout-denoise-backend trainer requires the FSDP actor model and cannot be combined "
+            "with --debug-rollout-only"
+        )
+    if args.custom_generate_function_path is not None:
+        raise ValueError(
+            "--rollout-denoise-backend trainer owns the encode-then-denoise rollout loop and cannot be "
+            "combined with --custom-generate-function-path"
+        )
+    allowed_rollout_fns = (
+        "miles.rollout.sglang_diffusion_rollout.generate_rollout",
+        "miles.rollout.trainer_diffusion_rollout.generate_rollout",
+    )
+    if args.rollout_function_path not in allowed_rollout_fns:
+        raise ValueError(
+            f"--rollout-denoise-backend trainer requires --rollout-function-path in {list(allowed_rollout_fns)}, "
+            f"got {args.rollout_function_path!r}"
+        )
+    if args.eval_interval is not None:
+        eval_fn_path = args.eval_function_path or args.rollout_function_path
+        if eval_fn_path not in allowed_rollout_fns:
+            raise ValueError(
+                f"--rollout-denoise-backend trainer with --eval-interval requires --eval-function-path in "
+                f"{list(allowed_rollout_fns)}, got {eval_fn_path!r}"
+            )
+    args.rollout_skips_dit = True
+    args.rollout_vae_load_mode = "encoder_only" if cfg_cls.rollout_encode_uses_vae(args) else "none"
+    needs_rm_decode = (
+        requires_decoded_media(args)
+        if getattr(args, "reward_weights_by_stream_view", None) is not None
+        else (args.custom_rm_path is not None or args.rm_type != "none")
+    )
+    if needs_rm_decode or args.eval_interval is not None:
+        from miles.backends.fsdp_utils.decoder_hub import has_trainer_decoder, registered_trainer_decoders
+
+        if not has_trainer_decoder(args.diffusion_model_family):
+            raise ValueError(
+                f"--rollout-denoise-backend trainer needs a trainer-side VAE decoder for model family "
+                f"{args.diffusion_model_family!r} (required by reward model or online eval); "
+                f"supported decoders: {list(registered_trainer_decoders())}"
+            )
 
 
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
@@ -3598,3 +3699,4 @@ def miles_validate_args(args):
     else:
         args.stream_filter_policy = "any"
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, stream_view_names)
+    validate_trainer_rollout_args(args, cfg_cls)

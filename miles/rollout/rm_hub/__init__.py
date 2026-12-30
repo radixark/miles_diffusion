@@ -25,6 +25,31 @@ BUILTIN_RMS: dict[str, tuple[str, str, str | None]] = {
 
 BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
 COLOCATED_RM_NAMES: tuple[str, ...] = tuple(name for name, (_, _, pool) in BUILTIN_RMS.items() if pool is not None)
+# Declared media inputs per built-in RM (None = dynamic user actor class, e.g. custom_api).
+BUILTIN_RM_REQUIRED_MEDIA: dict[str, frozenset[str] | None] = {
+    "ocr": frozenset({"visual"}),
+    "pickscore": frozenset({"visual"}),
+    "hps": frozenset({"visual"}),
+    "hpsv3": frozenset({"visual"}),
+    "geneval": frozenset({"visual"}),
+    "clap": frozenset({"audio"}),
+    "custom_api": None,
+    "openai_api": frozenset({"visual"}),
+    "dover": frozenset({"visual"}),
+    "audiobox": frozenset({"audio"}),
+}
+assert set(BUILTIN_RM_REQUIRED_MEDIA) == set(BUILTIN_RMS)
+
+
+def rm_may_require_audio(rm_name: str) -> bool:
+    """Return True if built-in ``rm_name`` consumes (or may dynamically consume) decoded audio."""
+    if rm_name == "none":
+        return False
+    if rm_name not in BUILTIN_RM_REQUIRED_MEDIA:
+        raise ValueError(f"Unknown built-in reward {rm_name!r}; valid: {sorted(BUILTIN_RM_TYPES)}")
+    required = BUILTIN_RM_REQUIRED_MEDIA[rm_name]
+    return required is None or "audio" in required
+
 
 _TERM_RE = re.compile(
     r"\s*([+-]?)\s*(?:((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[iI][nN][fF]|[nN][aA][nN])\s*\*\s*)?"

@@ -63,10 +63,16 @@ def train_loop(args, actor_model, rollout_manager, num_rollout_per_epoch):
 
 def train(args):
     from miles.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
+    from miles.utils.arguments import uses_trainer_rollout
     from miles.utils.logging_utils import configure_logger
     from miles.utils.tracking_utils import init_tracking
 
     configure_logger()
+    if uses_trainer_rollout(args):
+        raise ValueError(
+            "async training requires --rollout-denoise-backend engine "
+            "(trainer rollout shares the actor model with training)"
+        )
     if args.colocate or args.offload_train or args.offload_rollout:
         raise ValueError("async training requires separate resident train/rollout GPU pools")
     if args.loss_type not in ("nft", "policy_loss"):
