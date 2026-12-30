@@ -68,7 +68,8 @@ def run_experts(
         experts: the layer's experts, split by ``split_experts`` or whole.
 
     Returns:
-        ``[N, D]`` in the dtype of ``rows``, summed in at least float32.
+        ``[N, D]`` in the dtype of ``rows``, summed in at least float32: a rank adds up a row's experts in the order of
+        their ids, then the ranks' sums add up in rank order.
     """
     group = experts.ep_group
     ep_size = 1 if group is None else dist.get_world_size(group)
@@ -93,11 +94,14 @@ def run_experts(
         experts_per_rank,
     )
     results = _exchange(merged, receive_counts, send_counts, group)
-    return results.new_zeros(rows.shape).index_add(0, source_row, results).to(rows.dtype)
+    return _SumByTurn.apply(results, source_row, destination, rows.shape[0]).to(rows.dtype)
 
 
 def _run_held_experts(rows, held_ids, weights, experts, experts_per_rank):
     """``run_experts`` on one rank: ``held_ids`` [R, k] index its own experts, -1 for a choice held elsewhere."""
+    # A row's experts add up in the order of their ids, not in the router's.
+    held_ids, order = held_ids.sort(dim=1)
+    weights = weights.gather(1, order)
     row, choice = (held_ids >= 0).nonzero(as_tuple=True)
     expert = held_ids[row, choice]
     by_expert = expert.argsort(stable=True)
@@ -105,7 +109,27 @@ def _run_held_experts(rows, held_ids, weights, experts, experts_per_rank):
     outputs = experts(rows.index_select(0, row), torch.bincount(expert, minlength=experts_per_rank))
     sum_dtype = torch.promote_types(outputs.dtype, torch.float32)
     weighted = outputs.to(sum_dtype) * weights[row, choice, None]
-    return weighted.new_zeros(rows.shape).index_add(0, row, weighted)
+    return _SumByTurn.apply(weighted, row, choice, rows.shape[0])
+
+
+class _SumByTurn(torch.autograd.Function):
+    """``values.new_zeros(num_rows, D).index_add(0, row, values)`` with one order: a row's values add up by ``turn``.
+
+    ``index_add`` adds the values of one row in any order on CUDA, so its rounding differs from run to run.
+    """
+
+    @staticmethod
+    def forward(ctx, values, row, turn, num_rows):
+        ctx.save_for_backward(row)
+        total = values.new_zeros(num_rows, *values.shape[1:])
+        for same_turn in turn.argsort(stable=True).split(torch.bincount(turn).tolist()):
+            total.index_add_(0, row[same_turn], values[same_turn])  # no row twice
+        return total
+
+    @staticmethod
+    def backward(ctx, grad):
+        (row,) = ctx.saved_tensors
+        return grad.index_select(0, row), None, None, None
 
 
 class _AllToAllByCounts(torch.autograd.Function):

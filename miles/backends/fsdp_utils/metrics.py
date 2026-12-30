@@ -45,6 +45,7 @@ SCHEMA = {
     "art_guided_frac": MetricReduce.MEAN,
     "art_masked_frac": MetricReduce.MEAN,
     "art_step_kl": MetricReduce.MEAN,
+    "art_reference_mse": MetricReduce.MEAN,
     "dmd2_grad_abs_mean": MetricReduce.MEAN,
     "dmd2_score_gap_abs_mean": MetricReduce.MEAN,
     "dmd2_teacher_dist_abs_mean": MetricReduce.MEAN,

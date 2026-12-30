@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -82,7 +83,7 @@ def _base_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return {name: tensor for name, tensor in model.state_dict().items() if not _is_lora_param_name(name)}
 
 
-def _state_mismatch(model: torch.nn.Module, files: list[Path]) -> str | None:
+def _state_mismatch(model: torch.nn.Module, files: list[Path], checkpoint_name: Callable[[str], str]) -> str | None:
     """Why the files cannot hold the model's state dict: a tensor of it missing from the files or saved with another
     shape, or a buffer outside the state dict that the constructor left on meta (no file holds it). The files may
     hold tensors the model does not have."""
@@ -96,22 +97,27 @@ def _state_mismatch(model: torch.nn.Module, files: list[Path]) -> str | None:
     for file in files:
         with safe_open(file, framework="pt") as tensors:
             saved.update({name: tuple(tensors.get_slice(name).get_shape()) for name in tensors.keys()})
-    differing = sorted(name for name, tensor in state.items() if saved.get(name) != tuple(tensor.shape))
+    differing = sorted(
+        name for name, tensor in state.items() if saved.get(checkpoint_name(name)) != tuple(tensor.shape)
+    )
     if differing:
         return f"{len(differing)} tensors of the model are missing from the files or saved with another shape, e.g. {differing[:5]}"
     return None
 
 
 @torch.no_grad()
-def load_safetensors_to_fsdp(model: torch.nn.Module, files: list[Path], *, cpu_offload: bool) -> None:
+def load_safetensors_to_fsdp(
+    model: torch.nn.Module, files: list[Path], *, cpu_offload: bool, checkpoint_name: Callable[[str], str]
+) -> None:
     """Materialize FSDP2 shards by reading each rank's own slice of every parameter from the files.
 
-    A buffer outside the state dict is in no file: it keeps the value the constructor computed on this rank. Nor is a
-    LoRA adapter: it comes out without values.
+    ``checkpoint_name`` turns a state dict name into the files' name of that tensor. A buffer outside the state dict is
+    in no file: it keeps the value the constructor computed on this rank. Nor is a LoRA adapter: it comes out without
+    values.
     """
     # Every rank raises or none does: a rank raising alone would leave the others in the collective read.
     mismatches = [None] * dist.get_world_size()
-    dist.all_gather_object(mismatches, _state_mismatch(model, files))
+    dist.all_gather_object(mismatches, _state_mismatch(model, files, checkpoint_name))
     if any(mismatches):
         found = "; ".join(f"rank {rank}: {why}" for rank, why in enumerate(mismatches) if why)
         raise ValueError(f"{[str(file) for file in files]} do not hold the model's state dict ({found})")
@@ -127,7 +133,8 @@ def load_safetensors_to_fsdp(model: torch.nn.Module, files: list[Path], *, cpu_o
     with tempfile.TemporaryDirectory() as folder:
         for file in files:
             os.symlink(file.resolve(), Path(folder) / file.name)
-        dcp.load(_base_state(model), storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4))
+        state = {checkpoint_name(name): tensor for name, tensor in _base_state(model).items()}
+        dcp.load(state, storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4))
     if cpu_offload:
         # CPUOffloadPolicy manages params only; buffers must live on GPU for forward.
         for buffer in model.buffers():

@@ -729,12 +729,13 @@ class FSDPTrainRayActor(TrainRayActor):
             with torch.no_grad(), self.ema_optimizer.use_weights(prepared.model):
                 old_pred = _forward(prepared.model, prepared)
 
-        # KL reference.
+        # KL or MSE reference; ART's recompute pass stores the actor's prediction alone.
         ref_pred = None
-        if self.args.ref_mode == "ref":
+        ref_mode = "none" if write_old_log_prob and self.args.loss_type == "art" else self.args.ref_mode
+        if ref_mode == "ref":
             with torch.no_grad():
                 ref_pred = _forward(self.reference_models[prepared.component_name], prepared)
-        elif self.args.ref_mode == "lora_base":
+        elif ref_mode == "lora_base":
             with torch.no_grad(), prepared.model.disable_adapter():
                 ref_pred = _forward(prepared.model, prepared)
                 # PEFT re-enables adapter gradients on exit; reshard first so that lands on the shards, not gathered copies.
