@@ -40,6 +40,7 @@ def make_args(**overrides):
         gradient_checkpointing=False,
         expert_parallel_size=1,
         expert_fsdp_size=1,
+        rollout_denoise_backend="engine",
     )
     return Namespace(**(args | overrides))
 

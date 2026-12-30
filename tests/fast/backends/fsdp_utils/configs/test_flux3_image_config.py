@@ -33,6 +33,7 @@ def _args(
     micro_batch_size=1,
     rollout_microgroup_size=1,
     loss_type="policy_loss",
+    rollout_denoise_backend="engine",
 ):
     return SimpleNamespace(
         rollout_microgroup_size=rollout_microgroup_size,
@@ -41,6 +42,7 @@ def _args(
         diffusion_guidance_scale=guidance_scale,
         diffusion_true_cfg_scale=true_cfg_scale,
         rollout_patch_groups=list(patch_groups),
+        rollout_denoise_backend=rollout_denoise_backend,
     )
 
 

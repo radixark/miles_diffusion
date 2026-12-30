@@ -316,6 +316,7 @@ class TestValidateArgs:
             sglang_tp_size=tp_size,
             sglang_sp_degree=sp_degree,
             sglang_enable_cfg_parallel=cfg_parallel,
+            rollout_denoise_backend="engine",
         )
 
     @pytest.mark.parametrize(

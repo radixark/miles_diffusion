@@ -2512,17 +2512,17 @@ def validate_teacher_from_lora_base_args(args) -> None:
 
 def uses_trainer_rollout(args) -> bool:
     """Whether rollout denoising runs on the FSDP trainer instead of SGLang."""
-    return getattr(args, "rollout_denoise_backend", "engine") == "trainer"
+    return args.rollout_denoise_backend == "trainer"
 
 
 def rollout_skips_dit(args) -> bool:
     """Whether SGLang engines skip loading DiT weights (no engine denoising or weight sync)."""
-    return bool(getattr(args, "rollout_skips_dit", False)) or uses_trainer_rollout(args)
+    return uses_trainer_rollout(args)
 
 
 def rollout_vae_load_mode(args) -> str:
     """Startup VAE weight-loading mode forwarded to SGLang engines ('full', 'encoder_only', or 'none')."""
-    return getattr(args, "rollout_vae_load_mode", "full")
+    return args.rollout_vae_load_mode
 
 
 def rollout_merges_lora(args) -> bool:
@@ -2793,16 +2793,26 @@ def validate_frozen_params_in_forward_dtype_args(args) -> None:
         )
 
 
-def validate_trainer_rollout_args(args, cfg_cls) -> None:
-    """Resolve and validate --rollout-denoise-backend trainer at the single validation point."""
+_ALLOWED_TRAINER_ROLLOUT_FNS = (
+    "miles.rollout.sglang_diffusion_rollout.generate_rollout",
+    "miles.rollout.trainer_diffusion_rollout.generate_rollout",
+)
+
+
+def resolve_trainer_rollout_args(args, cfg_cls) -> None:
+    """Resolve ``args.rollout_vae_load_mode`` and validate static trainer-rollout constraints."""
     if args.rollout_trainer_micro_batch_size < 1:
         raise ValueError(
             f"--rollout-trainer-micro-batch-size must be >= 1, got {args.rollout_trainer_micro_batch_size}"
         )
     if not uses_trainer_rollout(args):
-        args.rollout_skips_dit = False
         args.rollout_vae_load_mode = "full"
         return
+    if args.rollout_trainer_micro_batch_size != 1 and not cfg_cls.supports_batched_forward:
+        raise ValueError(
+            f"{cfg_cls.__name__} requires single-sample forwards (supports_batched_forward=False); "
+            f"use --rollout-trainer-micro-batch-size 1, got {args.rollout_trainer_micro_batch_size}"
+        )
     if args.train_only:
         raise ValueError(
             "--rollout-denoise-backend trainer uses SGLang for 0-step prompt/reference encoding and "
@@ -2818,27 +2828,44 @@ def validate_trainer_rollout_args(args, cfg_cls) -> None:
             "--rollout-denoise-backend trainer owns the encode-then-denoise rollout loop and cannot be "
             "combined with --custom-generate-function-path"
         )
-    allowed_rollout_fns = (
-        "miles.rollout.sglang_diffusion_rollout.generate_rollout",
-        "miles.rollout.trainer_diffusion_rollout.generate_rollout",
-    )
-    if args.rollout_function_path not in allowed_rollout_fns:
+    if args.rollout_function_path not in _ALLOWED_TRAINER_ROLLOUT_FNS:
         raise ValueError(
-            f"--rollout-denoise-backend trainer requires --rollout-function-path in {list(allowed_rollout_fns)}, "
-            f"got {args.rollout_function_path!r}"
+            f"--rollout-denoise-backend trainer requires --rollout-function-path in "
+            f"{list(_ALLOWED_TRAINER_ROLLOUT_FNS)}, got {args.rollout_function_path!r}"
         )
-    needs_rm_decode = (
-        requires_decoded_media(args)
-        if getattr(args, "reward_weights_by_stream_view", None) is not None
-        else (args.custom_rm_path is not None or args.rm_type != "none")
-    )
-    if needs_rm_decode or args.eval_interval is not None:
+    if args.rollout_patch_groups:
+        raise ValueError(
+            f"--rollout-denoise-backend trainer skips loading the SGLang DiT, so --rollout-patch-group "
+            f"{args.rollout_patch_groups} has no effect; drop --rollout-patch-group"
+        )
+    if args.sglang_enable_cfg_parallel:
+        raise ValueError(
+            "--rollout-denoise-backend trainer skips SGLang DiT denoising and cannot be combined with "
+            "--sglang-enable-cfg-parallel"
+        )
+    args.rollout_vae_load_mode = "encoder_only" if cfg_cls.rollout_encode_uses_vae(args) else "none"
+
+
+def validate_trainer_rollout_decode_args(args) -> None:
+    """Validate trainer-rollout constraints that depend on resolved reward views and ``args.train_only``."""
+    if not uses_trainer_rollout(args):
+        return
+    if args.train_only:
+        raise ValueError(
+            "--rollout-denoise-backend trainer uses SGLang for 0-step prompt/reference encoding and "
+            "cannot be combined with --train-only"
+        )
+    if requires_decoded_media(args) or args.eval_interval is not None:
         raise ValueError(
             "--rollout-denoise-backend trainer does not yet support trainer-side VAE decoding for reward models "
             "or online evaluation; use --rm-type none without --custom-rm-path or --eval-interval"
         )
-    args.rollout_skips_dit = True
-    args.rollout_vae_load_mode = "encoder_only" if cfg_cls.rollout_encode_uses_vae(args) else "none"
+
+
+def validate_trainer_rollout_args(args, cfg_cls) -> None:
+    """Resolve and validate --rollout-denoise-backend trainer at the single validation point."""
+    resolve_trainer_rollout_args(args, cfg_cls)
+    validate_trainer_rollout_decode_args(args)
 
 
 def validate_flow_shifts(args, streams: tuple[str, ...]) -> None:
@@ -3353,6 +3380,7 @@ def miles_validate_args(args):
         raise ValueError(
             f"{cfg_cls.__name__} trains --diffusion-task {list(cfg_cls.tasks)}, got {args.diffusion_task!r}"
         )
+    resolve_trainer_rollout_args(args, cfg_cls)
     # --config sets every key the parser does not define; a stream list typed there would be overwritten below.
     already_set = [name for name in _STREAM_LIST_KEYS if name in vars(args)]
     if already_set:
@@ -3780,4 +3808,4 @@ def miles_validate_args(args):
     else:
         args.stream_filter_policy = "any"
     args.reward_weights_by_stream_view = resolve_reward_weights_by_stream_view(args, stream_view_names)
-    validate_trainer_rollout_args(args, cfg_cls)
+    validate_trainer_rollout_decode_args(args)

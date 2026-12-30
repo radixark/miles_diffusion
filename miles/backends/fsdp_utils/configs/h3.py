@@ -111,6 +111,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.h3"
     supports_cfg_training = False
+    supports_batched_forward = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
     # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta
@@ -137,8 +138,6 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
-        if getattr(args, "rollout_trainer_micro_batch_size", 1) != 1:
-            raise ValueError("H3 packed forward requires --rollout-trainer-micro-batch-size 1")
         # sgl-d's MiniMaxH3SamplingParams pins fps to 24 (init=False, reset in _adjust and _validate), so the request
         # drops it (apply_rollout_sampling_params); lift this once the engine renders H3 at another fps
         if args.video_fps != H3_FPS:
