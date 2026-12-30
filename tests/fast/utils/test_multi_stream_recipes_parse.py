@@ -35,15 +35,24 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 
 
 def _trainer_args(
-    monkeypatch: pytest.MonkeyPatch, script_name: str, *, execute_args: tuple = ("/prompts",), **script_args
+    monkeypatch: pytest.MonkeyPatch,
+    script_name: str,
+    *,
+    execute_args: tuple = ("/prompts",),
+    captured_launch: dict | None = None,
+    **script_args,
 ) -> Namespace:
     script_path = SCRIPTS / f"{script_name}.py"
     spec = importlib.util.spec_from_file_location(script_path.stem, script_path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     launched = {}
-    monkeypatch.setattr(script.U, "execute_train", lambda train_args, **kwargs: launched.update(train_args=train_args))
+    monkeypatch.setattr(
+        script.U, "execute_train", lambda train_args, **kwargs: launched.update(train_args=train_args, **kwargs)
+    )
     script.execute(script.ScriptArgs(**script_args), *execute_args)
+    if captured_launch is not None:
+        captured_launch.update(launched)
     monkeypatch.setattr(sys, "argv", ["train_diffusion.py", *shlex.split(launched["train_args"])])
     args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
     set_default_diffusion_args(args)
@@ -153,17 +162,44 @@ def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch,
 
 
 def test_magi2_t2va_dmd2_non_expert_lora_and_multinode_parse(monkeypatch):
-    """Non-expert LoRA, custom prompt JSONL, and 4x8 H200 multi-node expert FSDP parse cleanly."""
+    """Non-expert LoRA, multi-node Ray/output-dir guards, save-total-limit, and Hopper alloc conf parse cleanly."""
     from miles.backends.fsdp_utils.configs.magi2 import EXPERT_LORA_TARGETS, NON_EXPERT_LORA_TARGETS
 
+    monkeypatch.delenv("MILES_SCRIPT_EXTERNAL_RAY", raising=False)
+    with pytest.raises(ValueError, match="MILES_SCRIPT_EXTERNAL_RAY=1"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("",),
+            num_nodes=4,
+            output_dir="/shared/runs",
+            prompt_data="/data/ref2va_t2va_train.jsonl",
+            eval_interval=0,
+        )
+
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    with pytest.raises(ValueError, match="explicit --output-dir on shared storage"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("",),
+            num_nodes=4,
+            prompt_data="/data/ref2va_t2va_train.jsonl",
+            eval_interval=0,
+        )
+
+    launched_hopper: dict = {}
     args = _trainer_args(
         monkeypatch,
         "run_diffusion_dmd2_magi2_t2va_8gpu",
         execute_args=("",),
+        captured_launch=launched_hopper,
         num_nodes=4,
         num_gpus=8,
+        output_dir="/shared/runs",
         attention_backend="_flash_3",
         non_expert_lora_only=True,
+        save_total_limit=20,
         prompt_data="/data/ref2va_t2va_train.jsonl",
         input_key="prompt",
         eval_interval=0,
@@ -173,20 +209,44 @@ def test_magi2_t2va_dmd2_non_expert_lora_and_multinode_parse(monkeypatch):
     assert args.rollout_num_gpus == 32
     assert args.expert_parallel_size == 8
     assert args.expert_fsdp_size == 4
+    assert args.save_total_limit == 20
+    assert launched_hopper["extra_env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert args.lora_target_modules == list(NON_EXPERT_LORA_TARGETS)
     assert set(args.lora_target_modules).isdisjoint(EXPERT_LORA_TARGETS)
     assert args.prompt_data == "/data/ref2va_t2va_train.jsonl"
     assert args.input_key == "prompt"
 
+    launched_blackwell: dict = {}
+    unlimited = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("/prompts",),
+        captured_launch=launched_blackwell,
+        attention_backend="_flash_4",
+        save_total_limit=0,
+    )
+    assert unlimited.save_total_limit is None
+    assert launched_blackwell["extra_env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
+
+    with pytest.raises(ValueError, match="--save-total-limit must be >= 0"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("/prompts",),
+            save_total_limit=-1,
+        )
+
 
 def test_magi2_t2va_dmd2_trainer_rollout_parses(monkeypatch):
     """Trainer rollout mode switches to --diffusion-task t2va, drops --offload-rollout-drop-weights, and skips VAEs."""
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
     args = _trainer_args(
         monkeypatch,
         "run_diffusion_dmd2_magi2_t2va_8gpu",
         execute_args=("",),
         num_nodes=4,
         num_gpus=8,
+        output_dir="/shared/runs",
         attention_backend="_flash_3",
         rollout_denoise_backend="trainer",
         non_expert_lora_only=True,
