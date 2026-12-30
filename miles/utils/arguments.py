@@ -1978,6 +1978,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="Optional local HPSv3.safetensors; otherwise download it from MizzenAI/HPSv3.",
             )
             parser.add_argument(
+                "--hpsv3-num-frames",
+                type=int,
+                default=None,
+                help="Evenly spaced frames to score per video (None = every frame).",
+            )
+            parser.add_argument(
                 "--geneval-num-workers",
                 type=int,
                 default=1,
@@ -3508,6 +3514,8 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-batch-size must be positive, got {args.hpsv3_batch_size}")
     if args.hpsv3_num_gpus_per_worker < 0:
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
+    if args.hpsv3_num_frames is not None and args.hpsv3_num_frames <= 0:
+        raise ValueError(f"--hpsv3-num-frames must be positive, got {args.hpsv3_num_frames}")
     if args.geneval_num_workers <= 0:
         raise ValueError(f"--geneval-num-workers must be positive, got {args.geneval_num_workers}")
     if args.geneval_batch_size <= 0:
