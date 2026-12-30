@@ -39,10 +39,9 @@ NUM_MODALITIES = 3
 HIDDEN_DTYPE = torch.bfloat16
 WIDE_DTYPE = torch.float32
 
-# A rank's experts run in this many calls, so that the fp32 SwiGLU features of one call are alive at a time. A rank gets
-# as many rows whatever its share of the experts, so the calls are counted, not their experts. torch._grouped_mm takes
-# fewer than 1024 experts.
-CALLS_PER_LAYER = 64
+# At most this many experts in one torch._grouped_mm, which takes fewer than 1024; it also bounds the float32
+# temporaries of merging their LoRA adapters into their weights.
+EXPERTS_PER_CALL = 512
 
 
 def flash_attention_entrypoints(backend: str) -> list[tuple[str, ModuleType, str]]:
@@ -131,6 +130,11 @@ class ModalityLinear(GroupedLinear):
 
 def _swiglu(gate_and_up: torch.Tensor) -> torch.Tensor:
     """SwiGLU of [gate | up] features, clamped at 7, in the hidden dtype."""
+    # the kernel takes these very steps, in these precisions
+    if gate_and_up.is_cuda and gate_and_up.dtype == HIDDEN_DTYPE == torch.bfloat16 and WIDE_DTYPE == torch.float32:
+        from .swiglu import swiglu7
+
+        return swiglu7(gate_and_up)
     gate, up = gate_and_up.to(WIDE_DTYPE).chunk(2, dim=-1)
     gate = gate.clamp(max=7.0)
     return (gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7.0, 7.0) + 1)).to(HIDDEN_DTYPE)
@@ -295,18 +299,19 @@ class Experts(StackedExperts):
         self.W_down = GroupedLinear(num_experts, intermediate_size, head_dim)
 
     def forward(self, rows: torch.Tensor, rows_per_expert: torch.Tensor) -> torch.Tensor:
-        per_call = [
-            [self.held(tensor).chunk(CALLS_PER_LAYER) for tensor in _with_adapter(linear)]
-            for linear in (self.W_gate_up, self.W_down)
-        ]
-        counts_per_call = rows_per_expert.chunk(CALLS_PER_LAYER)
+        gate_up, down = (
+            [self.held(tensor) for tensor in _with_adapter(linear)] for linear in (self.W_gate_up, self.W_down)
+        )
+        num_calls = -(-rows_per_expert.numel() // EXPERTS_PER_CALL)
+        if num_calls == 1:
+            return _swiglu_experts(self, rows, rows_per_expert, gate_up, down)
+        per_call = [[tensor.chunk(num_calls) for tensor in tensors] for tensors in (gate_up, down)]
+        counts_per_call = rows_per_expert.chunk(num_calls)
         rows_per_call = torch.stack([counts.sum() for counts in counts_per_call]).tolist()
         outputs = []
         for call, (call_rows, counts) in enumerate(zip(rows.split(rows_per_call), counts_per_call, strict=True)):
-            gate_up, down = ([chunks[call] for chunks in tensors] for tensors in per_call)
-            # Kept for the backward, the features of a layer's 128 row parts per row take over 100 GiB at real sizes.
-            call = (_swiglu_experts, self, call_rows, counts, gate_up, down)
-            outputs.append(checkpoint(*call, use_reentrant=False, preserve_rng_state=False))
+            call_gate_up, call_down = ([chunks[call] for chunks in tensors] for tensors in per_call)
+            outputs.append(_swiglu_experts(self, call_rows, counts, call_gate_up, call_down))
         return torch.cat(outputs)
 
 
