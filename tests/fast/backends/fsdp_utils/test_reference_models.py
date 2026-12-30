@@ -74,8 +74,6 @@ class TinyComponent(torch.nn.Module):
 
 
 class TinyBackend:
-    native_lora = None
-
     def __init__(self):
         self.component_load_requests = []
 
@@ -225,7 +223,6 @@ def make_actor_forward_harness(
 
     harness = SimpleNamespace(
         args=Namespace(ref_mode=ref_mode, loss_type=loss_type),
-        model_backend=SimpleNamespace(native_lora=None),
         models=models,
         ema_optimizer=ema_optimizer,
         model=torch.nn.ModuleDict(models),

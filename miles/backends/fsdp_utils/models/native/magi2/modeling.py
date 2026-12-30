@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from miles.backends.fsdp_utils.expert_parallel import StackedExperts, run_experts
 from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INSTALLED_FLASH_ATTN
-from miles.backends.fsdp_utils.models.native.magi2.adapted import Adapted, merge
+from miles.backends.fsdp_utils.models.grouped_linear import GroupedLinear, merge_lora
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 
 
@@ -97,27 +97,36 @@ class ModalityRMSNorm(nn.Module):
         return torch.cat([rows * weight for rows, weight in zip(x.split(rows_per_modality), weights, strict=True)])
 
 
-class ModalityLinear(Adapted):
-    """A linear without bias, with one weight per modality or one for all rows, on rows sorted by modality."""
+def _with_adapter(linear: GroupedLinear) -> list[torch.Tensor]:
+    """``linear``'s weight, then its adapter's lora_A and lora_B while native LoRA runs it with one."""
+    if linear.lora_scaling is None or not linear.lora_enabled:
+        return [linear.weight]
+    return [linear.weight, linear.lora_A.weight, linear.lora_B.weight]
+
+
+class ModalityLinear(GroupedLinear):
+    """A linear without bias, with one weight per modality or one for all rows, on rows sorted by modality.
+
+    Its groups are the modalities, few enough to run one ``F.linear`` each, as the inference code does.
+    """
 
     def __init__(self, in_features: int, out_features: int, num_modalities: int = 1):
-        super().__init__()
-        self.num_modalities = num_modalities
-        self.weight = nn.Parameter(torch.empty(num_modalities * out_features, in_features))
-
-    def adapter_shapes(self) -> dict[str, tuple[int, int, int]]:
-        return {"weight": (self.num_modalities, self.weight.shape[0] // self.num_modalities, self.weight.shape[1])}
+        super().__init__(num_modalities, in_features, out_features, layout="concatenated")
 
     def forward(self, x: torch.Tensor, rows_per_modality: list[int]) -> torch.Tensor:
-        weight = self.weight
-        if (adapter := self.adapter("weight")) is not None:
-            weight = merge(weight.unflatten(0, (self.num_modalities, -1)), *adapter, self.lora_scaling).flatten(0, 1)
-        if self.num_modalities == 1:
-            return F.linear(x, weight)
-        weights = weight.chunk(self.num_modalities)
-        return torch.cat(
-            [F.linear(rows, weight) for rows, weight in zip(x.split(rows_per_modality), weights, strict=True)]
-        )
+        weight, *adapter = _with_adapter(self)
+        weights = weight.view(self.num_groups, self.out_features, self.in_features)
+        if adapter and self.lora_merged_forward:
+            weights, adapter = merge_lora(weights, *adapter, self.lora_scaling), []
+        parts = [x] if self.num_groups == 1 else x.split(rows_per_modality)
+        outputs = []
+        for group, (rows, group_weight) in enumerate(zip(parts, weights, strict=True)):
+            out = F.linear(rows, group_weight)
+            if adapter:
+                lora_A, lora_B = (half[group] for half in adapter)
+                out = out + self.lora_scaling * F.linear(F.linear(rows, lora_A), lora_B)
+            outputs.append(out)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
 
 def _swiglu(gate_and_up: torch.Tensor) -> torch.Tensor:
@@ -255,37 +264,48 @@ def _grouped_linear(rows: torch.Tensor, weights: torch.Tensor, rows_per_expert: 
     return torch._grouped_mm(rows, weights.transpose(1, 2), offs=rows_per_expert.cumsum(0).int())
 
 
-def _swiglu_experts(
-    rows: torch.Tensor, rows_per_expert: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, scaling, *adapters
+def _expert_linear(
+    linear: GroupedLinear, rows: torch.Tensor, rows_per_expert: torch.Tensor, weight: torch.Tensor, *adapter
 ) -> torch.Tensor:
-    """``adapters``: lora_A and lora_B of ``gate_up``, then of ``down``, or none."""
-    if adapters:
-        gate_up, down = merge(gate_up, *adapters[:2], scaling), merge(down, *adapters[2:], scaling)
-    return _grouped_linear(_swiglu(_grouped_linear(rows, gate_up, rows_per_expert)), down, rows_per_expert)
+    """Each expert's rows through its ``weight`` of ``linear``, and its share of ``linear``'s adapter if it has one."""
+    if adapter and linear.lora_merged_forward:
+        weight, adapter = merge_lora(weight, *adapter, linear.lora_scaling), ()
+    out = _grouped_linear(rows, weight, rows_per_expert)
+    if not adapter:
+        return out
+    lora_A, lora_B = adapter
+    low_rank = _grouped_linear(_grouped_linear(rows, lora_A, rows_per_expert), lora_B, rows_per_expert)
+    return out + linear.lora_scaling * low_rank
 
 
-class Experts(StackedExperts, Adapted):
+def _swiglu_experts(
+    experts: Experts, rows: torch.Tensor, rows_per_expert: torch.Tensor, gate_up: list, down: list
+) -> torch.Tensor:
+    """``gate_up`` and ``down``: the weights of some experts, each followed by its adapter's halves if it has one."""
+    hidden = _swiglu(_expert_linear(experts.W_gate_up, rows, rows_per_expert, *gate_up))
+    return _expert_linear(experts.W_down, hidden, rows_per_expert, *down)
+
+
+class Experts(StackedExperts):
     """The SwiGLU experts of all heads of a layer, head by head."""
 
     def __init__(self, num_experts: int, head_dim: int, intermediate_size: int):
         super().__init__(num_experts)
-        self.W_gate_up = nn.Parameter(torch.empty(num_experts, 2 * intermediate_size, head_dim))
-        self.W_down = nn.Parameter(torch.empty(num_experts, head_dim, intermediate_size))
-
-    def adapter_shapes(self) -> dict[str, tuple[int, int, int]]:
-        return {"W_gate_up": tuple(self.W_gate_up.shape), "W_down": tuple(self.W_down.shape)}
+        self.W_gate_up = GroupedLinear(num_experts, head_dim, 2 * intermediate_size)
+        self.W_down = GroupedLinear(num_experts, intermediate_size, head_dim)
 
     def forward(self, rows: torch.Tensor, rows_per_expert: torch.Tensor) -> torch.Tensor:
-        adapters = [half for name in ("W_gate_up", "W_down") for half in self.adapter(name) or ()]
         per_call = [
-            x.chunk(CALLS_PER_LAYER)
-            for x in (rows_per_expert, *map(self.held, (self.W_gate_up, self.W_down, *adapters)))
+            [self.held(tensor).chunk(CALLS_PER_LAYER) for tensor in _with_adapter(linear)]
+            for linear in (self.W_gate_up, self.W_down)
         ]
-        rows_per_call = torch.stack([counts.sum() for counts in per_call[0]]).tolist()
+        counts_per_call = rows_per_expert.chunk(CALLS_PER_LAYER)
+        rows_per_call = torch.stack([counts.sum() for counts in counts_per_call]).tolist()
         outputs = []
-        for call_rows, counts, gate_up, down, *halves in zip(rows.split(rows_per_call), *per_call, strict=True):
+        for call, (call_rows, counts) in enumerate(zip(rows.split(rows_per_call), counts_per_call, strict=True)):
+            gate_up, down = ([chunks[call] for chunks in tensors] for tensors in per_call)
             # Kept for the backward, the features of a layer's 128 row parts per row take over 100 GiB at real sizes.
-            call = (_swiglu_experts, call_rows, counts, gate_up, down, self.lora_scaling, *halves)
+            call = (_swiglu_experts, self, call_rows, counts, gate_up, down)
             outputs.append(checkpoint(*call, use_reentrant=False, preserve_rng_state=False))
         return torch.cat(outputs)
 

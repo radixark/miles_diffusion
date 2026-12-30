@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 from diffusers.models.embeddings import get_timestep_embedding
 
-from miles.backends.fsdp_utils.models.native.magi2.lora import TARGETS
 from miles.backends.fsdp_utils.models.native.magi2.modeling import TEXT
 from miles.utils.types import CondKwargs
 
@@ -22,8 +21,22 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     model_package = "miles.backends.fsdp_utils.models.native.magi2"
     supports_cfg_training = False
     forward_extra_streams = ("audio",)
-    lora_target_modules = list(TARGETS)
-    merges_lora_in_forward = True
+    lora_implementation = "native"
+    # every projection that runs in bf16, the experts' included
+    lora_target_modules = [
+        "linear_qkv",
+        "linear_proj",
+        "gate_up_proj",
+        "down_proj",
+        "split_linear",
+        "merge_linear",
+        "shared_gate_up_proj",
+        "shared_down_proj",
+        "modality_gate_up_proj",
+        "modality_down_proj",
+        "W_gate_up",
+        "W_down",
+    ]
     enable_autocast = False
 
     @classmethod

@@ -13,8 +13,8 @@ def _rollout_name(name: str) -> str:
     return (
         name.replace("block.layers.", "blocks.", 1)
         .replace(".moe_mlp.router.weight", ".moe_mlp.router.gate")
-        .replace(".moe_mlp.experts.W_gate_up", ".moe_mlp.experts.w13_weight")
-        .replace(".moe_mlp.experts.W_down", ".moe_mlp.experts.w2")
+        .replace(".moe_mlp.experts.W_gate_up.weight", ".moe_mlp.experts.w13_weight")
+        .replace(".moe_mlp.experts.W_down.weight", ".moe_mlp.experts.w2")
     )
 
 
@@ -23,7 +23,7 @@ def _to_rollout(name: str, full: torch.Tensor, model: torch.nn.Module) -> list[t
     # A buffer the rollout's weight update does not write, and training leaves unchanged.
     if name.endswith(".router.expert_bias"):
         return []
-    if name.endswith(".moe_mlp.experts.W_gate_up"):
+    if name.endswith(".moe_mlp.experts.W_gate_up.weight"):
         # [every gate row | every up row] -> the rollout's alternating gate and up rows
         full = torch.stack(full.chunk(2, dim=1), dim=2).flatten(1, 2)
     return [(_rollout_name(name), full.to(tensor_dtype(name, torch.bfloat16)))]

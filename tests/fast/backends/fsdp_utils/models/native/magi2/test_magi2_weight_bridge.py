@@ -1,4 +1,4 @@
-"""MAGI-2's train->rollout weight transform.
+"""MAGI-2's train->rollout weight transform, and the checkpoint's names of the experts.
 
     the trainer's tensors, every expert ──► sglang-diffusion's names; its alternating gate and up rows; the router rows
                                             of every head; the checkpoint's dtypes; no expert_bias
@@ -53,18 +53,19 @@ def test_each_tensor_as_the_rollout_takes_it():
     rollout = rollout_tensors(model)
 
     moe, rollout_moe = "block.layers.1.mlp.moe_mlp.", "blocks.1.mlp.moe_mlp."
-    gate_up = trained[moe + "experts.W_gate_up"]
+    gate_up = trained[moe + "experts.W_gate_up.weight"]
     gate, up = gate_up.chunk(2, dim=1)
     w13 = rollout[rollout_moe + "experts.w13_weight"]
     assert w13.dtype == torch.bfloat16 and w13.shape == gate_up.shape
     assert torch.equal(w13[:, 0::2], gate.bfloat16()) and torch.equal(w13[:, 1::2], up.bfloat16())
-    assert torch.equal(rollout[rollout_moe + "experts.w2"], trained[moe + "experts.W_down"].bfloat16())
+    assert torch.equal(rollout[rollout_moe + "experts.w2"], trained[moe + "experts.W_down.weight"].bfloat16())
     router = rollout[rollout_moe + "router.gate"]
     assert router.dtype == torch.float32
     assert torch.equal(router, trained[moe + "router.weight"])
 
     assert not any(name.endswith("expert_bias") for name in rollout)
-    renamed = {moe + "experts.W_gate_up", moe + "experts.W_down", moe + "router.weight", moe + "router.expert_bias"}
+    renamed = {moe + "experts.W_gate_up.weight", moe + "experts.W_down.weight", moe + "router.weight"}
+    renamed.add(moe + "router.expert_bias")
     for name, tensor in trained.items():
         if name in renamed:
             continue
@@ -73,3 +74,11 @@ def test_each_tensor_as_the_rollout_takes_it():
         assert sent.dtype == loading.tensor_dtype(name, torch.bfloat16), name
         assert torch.equal(sent, tensor.to(sent.dtype)), name
     assert len(rollout) == len(trained) - 1
+
+
+def test_the_checkpoint_keeps_the_experts_next_to_their_router():
+    """As the released checkpoint names them: ``...moe_mlp.W_gate_up``, not the model's ``...experts.W_gate_up.weight``."""
+    names = {loading.checkpoint_name(name) for name in modeling.Magi2Transformer(**CONFIG).state_dict()}
+    moe = "block.layers.1.mlp.moe_mlp."
+    assert {moe + "W_gate_up", moe + "W_down", moe + "router.weight", moe + "router.expert_bias"} <= names
+    assert not any(".experts." in name for name in names)

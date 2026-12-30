@@ -128,6 +128,8 @@ def execute(args: ScriptArgs, rows_dir: Path, dover_checkpoint: str) -> None:
 
     lora_args = (
         f"--use-lora --lora-rank {args.lora_rank} --lora-alpha {2 * args.lora_rank} "
+        # The forward runs on the merged weights the rollout gets, so both compute alike.
+        "--lora-forward merged "
         # The frozen base in bf16: fp32 would take 225 GiB of each GPU.
         "--fsdp-frozen-params-in-forward-dtype "
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from pathlib import Path
 
 import torch
@@ -15,8 +16,9 @@ from .parallel_plan import FSDP_PARALLEL_PLAN
 
 
 def checkpoint_name(name: str) -> str:
-    """A model tensor's name in the checkpoint, which keeps the experts' weights next to their router."""
-    return name.replace(".moe_mlp.experts.", ".moe_mlp.")
+    """A model tensor's name in the checkpoint, which keeps the experts' weights next to their router, as tensors of
+    their own: ``...moe_mlp.experts.W_down.weight`` is ``...moe_mlp.W_down`` there."""
+    return re.sub(r"\.moe_mlp\.experts\.(W_gate_up|W_down)\.weight$", r".moe_mlp.\1", name)
 
 
 def safetensors_files(component: str, *, checkpoint_path: str) -> list[Path] | None:

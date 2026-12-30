@@ -25,7 +25,6 @@ import os
 from dataclasses import replace
 from itertools import chain
 from pathlib import Path
-from types import ModuleType
 
 import torch
 from diffusers import DiffusionPipeline
@@ -102,11 +101,6 @@ class BaseModelBackend(abc.ABC):
         """The name in ``safetensors_files`` of the model's state dict entry ``name``, one to one; by default the same."""
         return name
 
-    @property
-    def native_lora(self) -> ModuleType | None:
-        """The family's own LoRA module (``models/package.py``); None where PEFT wraps the model."""
-        return None
-
     @abc.abstractmethod
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         raise NotImplementedError
@@ -181,10 +175,6 @@ class MilesModelBackend(BaseModelBackend):
         checkpoint_name = getattr(self._pkg.loading, "checkpoint_name", None)
         return name if checkpoint_name is None else checkpoint_name(name)
 
-    @property
-    def native_lora(self) -> ModuleType | None:
-        return self._pkg.lora
-
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         self._pkg.modeling.enable_gradient_checkpointing(model)
 
@@ -192,11 +182,7 @@ class MilesModelBackend(BaseModelBackend):
         self._pkg.modeling.enable_attention_output_cache(model, max_nbytes=max_nbytes)
 
     def fsdp_parallel_plan(self, model: torch.nn.Module) -> FSDPParallelPlan:
-        plan = self._pkg.parallel_plan.FSDP_PARALLEL_PLAN
-        if self.native_lora is not None and any("lora_" in name for name, _ in model.named_parameters()):
-            # The adapters train and merge in float32.
-            plan = replace(plan, param_dtype_patterns={**plan.param_dtype_patterns, "*.lora_*": "fp32"})
-        return plan
+        return self._pkg.parallel_plan.FSDP_PARALLEL_PLAN
 
     def set_attention_backend(self, model: torch.nn.Module, backend: str) -> None:
         self._pkg.attention.set_attention_backend(model, backend)

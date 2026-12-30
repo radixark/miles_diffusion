@@ -4,7 +4,7 @@
     load_component in one process, all samples -----------------> outputs, gradients, norms, updated weights
                                                                        ==
     load_fsdp_models at (replicas, sp, ep, expert_fsdp), each dp rank its sample --> the same, for every layout
-    the same with LoRA, one adapter per expert -------------> outputs, norms, adapters; the base does not move
+    the same with native LoRA, merged or not, one adapter per expert --> outputs, norms, adapters; the base stays
 
 Everything runs in float64, with the attention and the expert GEMMs written out, whose kernels stop at float32. The
 kernels' own values and gradients have their tests: test_magi2_matches_sglang and test_sink_attention.
@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
+from peft import LoraConfig
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parents[3])]
 import _dummy
@@ -25,10 +26,12 @@ from _expert_parallel_training_worker import EXPERT_LAYOUTS, MAX_NORM, SP_LAYOUT
 
 from miles.backends.fsdp_utils import mixed_precision
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+from miles.backends.fsdp_utils.configs.magi2 import Magi2TrainPipelineConfig
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.fsdp_utils.model_backend import MilesModelBackend
 from miles.backends.fsdp_utils.model_loader import load_fsdp_models
-from miles.backends.fsdp_utils.models.native.magi2 import attention, loading, lora, modeling, parallel_plan
+from miles.backends.fsdp_utils.models import native_lora
+from miles.backends.fsdp_utils.models.native.magi2 import attention, loading, modeling, parallel_plan
 from miles.utils.distributed_utils import init_gloo_group
 
 CONFIG = dict(
@@ -81,15 +84,18 @@ def run_everything_in_float64():
     attention.select_sink_attention = lambda backend: attend_in_float64
     plan = dataclasses.replace(parallel_plan.FSDP_PARALLEL_PLAN, param_dtype_patterns={})
     parallel_plan.FSDP_PARALLEL_PLAN = loading.FSDP_PARALLEL_PLAN = plan
-    MilesModelBackend.fsdp_parallel_plan = lambda self, model: plan  # the adapters too
+    MilesModelBackend.fsdp_parallel_plan = lambda self, model: plan
+    native_lora.adapter_param_dtype_patterns = lambda model: {}  # the adapters too
 
 
-def make_trainer(checkpoint_path, *layout, use_lora=False):
-    """What ``FSDPTrainRayActor._apply_step`` reads of the actor, and the parallel state."""
+def make_trainer(checkpoint_path, *layout, lora_forward=None):
+    """What ``FSDPTrainRayActor._apply_step`` reads of the actor, and the parallel state; LoRA unless
+    ``lora_forward`` is None."""
     args, parallel_state = make_args(*layout), make_parallel_state(*layout)
     args.fsdp_attention_backend = _dummy.ATTENTION_BACKEND
-    args.use_lora, args.lora_rank, args.lora_alpha = use_lora, LORA["rank"], LORA["alpha"]
-    args.lora_target_modules, args.seed, args.lora_init_weights = LORA["targets"], 0, "gaussian"
+    args.use_lora, args.lora_implementation = lora_forward is not None, "native"
+    args.lora_forward, args.lora_rank, args.lora_alpha = lora_forward, LORA.r, LORA.lora_alpha
+    args.lora_target_modules, args.seed, args.lora_init_weights = sorted(LORA.target_modules), 0, "gaussian"
     config = SimpleNamespace(
         model_package="miles.backends.fsdp_utils.models.native.magi2",
         postprocess_model_after_build=lambda model: None,
@@ -177,28 +183,31 @@ def check_training_matches_one_process(checkpoint_path, *layout):
         assert_same(gather_full_param(parameter.detach()), expected, f"{layout} {name}")
 
 
-LORA = dict(rank=2, alpha=6, targets=lora.TARGETS)
+# a GroupedLinear's rank is a multiple of 8
+LORA = LoraConfig(
+    r=8, lora_alpha=24, target_modules=Magi2TrainPipelineConfig.lora_target_modules, init_lora_weights="gaussian"
+)
+# (--lora-forward, replicas, SP layout, ep, expert_fsdp)
 LORA_LAYOUTS = [
-    (1, (1, 1, "gather"), 4, 1),
-    (1, (4, 2, "gather"), 2, 2),
-    (2, (2, 2, "gather"), 4, 1),
-    (1, (2, 1, "gather"), 1, 1),
+    ("merged", 1, (1, 1, "gather"), 4, 1),
+    ("merged", 1, (4, 2, "gather"), 2, 2),
+    ("merged", 2, (2, 2, "gather"), 4, 1),
+    ("merged", 1, (2, 1, "gather"), 1, 1),
+    ("unmerged", 1, (4, 2, "gather"), 2, 2),
+    ("unmerged", 1, (2, 1, "gather"), 1, 1),
 ]
 
 
-def check_lora_training_matches_one_process(checkpoint_path, *layout):
+def check_lora_training_matches_one_process(checkpoint_path, lora_forward, *layout):
     """The adapters alone train, one per expert; ``lora_A`` moves from the second step on, once ``lora_B`` is not zero."""
-    whole = load_whole(checkpoint_path)
-    lora.add_lora(whole, **LORA, dtype=torch.float64)
-    for module in whole.modules():
-        for name, parameter in list(module.named_parameters(recurse=False)):
-            if parameter.is_meta:
-                setattr(module, name, torch.nn.Parameter(torch.empty_like(parameter, device="cuda")))
-    lora.init_lora(whole, seed=0, init_weights="gaussian")
+    whole = native_lora.get_native_lora_model(
+        load_whole(checkpoint_path), LORA, dtype=torch.float64, merged_forward=lora_forward == "merged"
+    )
+    native_lora.init_adapters(whole, seed=0)
     trained = {name: p for name, p in whole.named_parameters() if p.requires_grad}
-    assert all("lora_" in name for name in trained) and any("experts.lora_A_W_down" in name for name in trained)
+    assert all("lora_" in name for name in trained) and any("experts.W_down.lora_A" in name for name in trained)
     whole_optimizer = torch.optim.AdamW(trained.values(), lr=1e-2)
-    trainer = make_trainer(checkpoint_path, *layout, use_lora=True)
+    trainer = make_trainer(checkpoint_path, *layout, lora_forward=lora_forward)
     model = trainer.model["transformer"]
     base = {name: gather_full_param(p.detach()).clone() for name, p in model.named_parameters() if not p.requires_grad}
     dp_rank, dp_size = trainer.parallel_state.dp_rank, trainer.parallel_state.dp_size
@@ -209,11 +218,13 @@ def check_lora_training_matches_one_process(checkpoint_path, *layout):
             (loss_of(expected) / dp_size).backward()
             if sample == dp_rank:
                 output = model(**sample_inputs(sample, step))
-                assert_same(output, expected, f"LoRA {layout} step {step} output")
+                assert_same(output, expected, f"LoRA {lora_forward} {layout} step {step} output")
                 loss_of(output).backward()
         norm = FSDPTrainRayActor._apply_step(trainer)
         assert_same(
-            norm, torch.nn.utils.clip_grad_norm_(trained.values(), MAX_NORM), f"LoRA {layout} step {step} norm"
+            norm,
+            torch.nn.utils.clip_grad_norm_(trained.values(), MAX_NORM),
+            f"LoRA {lora_forward} {layout} step {step} norm",
         )
         whole_optimizer.step()
         for optimizer in (trainer.optimizer, whole_optimizer):
@@ -223,10 +234,10 @@ def check_lora_training_matches_one_process(checkpoint_path, *layout):
         full = gather_full_param(parameter.detach())
         if name in trained:
             assert full.any(), f"{name} did not move"
-            assert_same(full, trained[name], f"LoRA {layout} {name}")
+            assert_same(full, trained[name], f"LoRA {lora_forward} {layout} {name}")
         else:
             assert torch.equal(full, base[name]), f"{name} is frozen and moved"
-    with torch.no_grad(), lora.lora_disabled(model):
+    with torch.no_grad(), model.disable_adapter():
         assert_same(
             model(**sample_inputs(dp_rank, 0)), load_whole(checkpoint_path)(**sample_inputs(dp_rank, 0)), "base"
         )

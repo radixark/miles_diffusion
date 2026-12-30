@@ -26,8 +26,8 @@ def test_every_row_goes_through_its_own_expert():
     out = experts(rows, rows_per_expert)
     out.float().square().sum().backward()
 
-    hidden = _swiglu(torch.bmm(experts.W_gate_up[expert_ids], rows[..., None])[..., 0])
-    expected = torch.bmm(experts.W_down[expert_ids], hidden[..., None])[..., 0]
+    hidden = _swiglu(torch.bmm(experts.W_gate_up.weight[expert_ids], rows[..., None])[..., 0])
+    expected = torch.bmm(experts.W_down.weight[expert_ids], hidden[..., None])[..., 0]
     torch.testing.assert_close(out, expected, rtol=0, atol=0.05)
     for parameter in experts.parameters():
         assert torch.equal(parameter.grad.flatten(1).any(dim=1), rows_per_expert > 0)

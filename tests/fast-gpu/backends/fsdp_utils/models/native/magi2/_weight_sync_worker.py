@@ -26,10 +26,10 @@ import _dummy
 from _expert_parallel_training_worker import make_args, make_parallel_state
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+from miles.backends.fsdp_utils.configs.magi2 import Magi2TrainPipelineConfig
 from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.fsdp_utils.model_backend import MilesModelBackend
 from miles.backends.fsdp_utils.model_loader import load_fsdp_models
-from miles.backends.fsdp_utils.models.native.magi2 import lora
 from miles.utils.distributed_utils import init_gloo_group
 
 LAYOUT = (1, (4, 4, "gather"), 4, 1)  # (replicas, SP layout, ep, expert_fsdp)
@@ -50,9 +50,9 @@ def make_trainer(checkpoint_path, use_lora=False, layout=LAYOUT):
     args.diffusion_forward_dtype = "bf16"
     args.fsdp_attention_backend = _dummy.ATTENTION_BACKEND
     args.update_weight_buffer_size = 256 << 20
-    args.use_lora, args.lora_rank, args.lora_alpha, args.seed = use_lora, 4, 8, 0
-    args.lora_init_weights = "gaussian"
-    args.lora_target_modules = lora.TARGETS
+    args.use_lora, args.lora_rank, args.lora_alpha, args.seed = use_lora, 8, 16, 0
+    args.lora_implementation, args.lora_forward, args.lora_init_weights = "native", "merged", "gaussian"
+    args.lora_target_modules = Magi2TrainPipelineConfig.lora_target_modules
     args.fsdp_frozen_params_in_forward_dtype = use_lora
     config = SimpleNamespace(
         model_package="miles.backends.fsdp_utils.models.native.magi2",

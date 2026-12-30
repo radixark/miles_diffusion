@@ -118,8 +118,6 @@ class TinyMoE(nn.Module):
 class TinyBackend:
     """Builds the model from a seed on rank 0, or from ``files`` on every rank."""
 
-    native_lora = None
-
     def __init__(self, attention_dtype, files=None):
         self.attention_dtype = attention_dtype
         self.files = files
