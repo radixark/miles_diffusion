@@ -16,20 +16,20 @@ ATTENTION_BACKEND = (
 CONFIG = dict(
     num_layers=4,
     hidden_size=2048,
-    num_heads=16,
-    num_kv_heads=8,
+    num_attention_heads=16,
+    num_query_groups=8,
     head_dim=128,
-    intermediate_size=4096,
-    modality_layers=(0, 3),
+    dense_intermediate_size=4096,
+    mm_layers=(0, 3),
     moe_layers=(1, 2),
-    moe_dim=2048,
-    num_moe_heads=4,
-    experts_per_head=32,
-    top_k=8,
-    expert_intermediate_size=2048,
-    shared_expert_intermediate_size=1024,
-    modality_expert_intermediate_size=1024,
-    text_channels=256,
+    split_merge_intermediate_size=2048,
+    moe_num_heads=4,
+    moe_num_experts=32,
+    moe_top_k=8,
+    moe_expert_intermediate_size=2048,
+    moe_shared_expert_intermediate_size=1024,
+    moe_modality_expert_intermediate_size=1024,
+    text_in_channels=256,
 )
 
 
@@ -37,26 +37,7 @@ def sglang_config(config=CONFIG):
     """sglang-diffusion's config of the same model."""
     from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2BaseArchConfig, Magi2BaseConfig
 
-    return Magi2BaseConfig(
-        arch_config=Magi2BaseArchConfig(
-            num_layers=config["num_layers"],
-            hidden_size=config["hidden_size"],
-            num_attention_heads=config["num_heads"],
-            num_query_groups=config["num_kv_heads"],
-            head_dim=config["head_dim"],
-            mm_layers=config["modality_layers"],
-            moe_layers=config["moe_layers"],
-            dense_intermediate_size=config["intermediate_size"],
-            split_merge_intermediate_size=config["moe_dim"],
-            moe_num_heads=config["num_moe_heads"],
-            moe_num_experts=config["experts_per_head"],
-            moe_top_k=config["top_k"],
-            moe_expert_intermediate_size=config["expert_intermediate_size"],
-            moe_shared_expert_intermediate_size=config["shared_expert_intermediate_size"],
-            moe_modality_expert_intermediate_size=config["modality_expert_intermediate_size"],
-            text_in_channels=config["text_channels"],
-        )
-    )
+    return Magi2BaseConfig(arch_config=Magi2BaseArchConfig(**config))
 
 
 def save_checkpoint(folder, config=CONFIG):

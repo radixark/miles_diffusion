@@ -447,53 +447,53 @@ class Magi2Transformer(nn.Module):
         self,
         num_layers: int = 40,
         hidden_size: int = 6144,
-        num_heads: int = 64,
-        num_kv_heads: int = 8,
+        num_attention_heads: int = 64,
+        num_query_groups: int = 8,
         head_dim: int = 128,
-        num_streams: int = 4,
-        intermediate_size: int = 16384,
-        modality_layers: tuple[int, ...] = (0, 1, 38, 39),
+        num_stream: int = 4,
+        dense_intermediate_size: int = 16384,
+        mm_layers: tuple[int, ...] = (0, 1, 38, 39),
         moe_layers: tuple[int, ...] = tuple(range(2, 38)),
-        moe_dim: int = 8192,
-        num_moe_heads: int = 16,
-        experts_per_head: int = 256,
-        top_k: int = 8,
-        route_scale: float = 5.16,
-        expert_intermediate_size: int = 2048,
-        shared_expert_intermediate_size: int = 2048,
-        modality_expert_intermediate_size: int = 2048,
-        video_channels: int = 48,
-        audio_channels: int = 64,
-        text_channels: int = 5120,
+        split_merge_intermediate_size: int = 8192,
+        moe_num_heads: int = 16,
+        moe_num_experts: int = 256,
+        moe_top_k: int = 8,
+        moe_route_scale: float = 5.16,
+        moe_expert_intermediate_size: int = 2048,
+        moe_shared_expert_intermediate_size: int = 2048,
+        moe_modality_expert_intermediate_size: int = 2048,
+        num_channels_latents: int = 48,
+        audio_in_channels: int = 64,
+        text_in_channels: int = 5120,
     ):
         super().__init__()
-        self.num_streams = num_streams
-        self.num_kv_heads = num_kv_heads
+        self.num_stream = num_stream
+        self.num_query_groups = num_query_groups
         self.gradient_checkpointing = False
-        width = num_streams * hidden_size
-        self.rope = RotaryEmbedding(hidden_size // num_heads // 8)
-        self.pre_adapter = PreAdapter(width, video_channels, audio_channels, text_channels)
+        width = num_stream * hidden_size
+        self.rope = RotaryEmbedding(hidden_size // num_attention_heads // 8)
+        self.pre_adapter = PreAdapter(width, num_channels_latents, audio_in_channels, text_in_channels)
         layers = []
         for index in range(num_layers):
-            num_modalities = NUM_MODALITIES if index in modality_layers else 1
-            attention = Attention(hidden_size, num_heads, num_kv_heads, head_dim, num_modalities)
+            num_modalities = NUM_MODALITIES if index in mm_layers else 1
+            attention = Attention(hidden_size, num_attention_heads, num_query_groups, head_dim, num_modalities)
             if index in moe_layers:
                 mlp = MoEMLP(
                     hidden_size,
-                    moe_dim,
-                    shared_expert_intermediate_size,
-                    modality_expert_intermediate_size,
-                    num_heads=num_moe_heads,
-                    experts_per_head=experts_per_head,
-                    top_k=top_k,
-                    route_scale=route_scale,
-                    intermediate=expert_intermediate_size,
+                    split_merge_intermediate_size,
+                    moe_shared_expert_intermediate_size,
+                    moe_modality_expert_intermediate_size,
+                    num_heads=moe_num_heads,
+                    experts_per_head=moe_num_experts,
+                    top_k=moe_top_k,
+                    route_scale=moe_route_scale,
+                    intermediate=moe_expert_intermediate_size,
                 )
             else:
-                mlp = DenseMLP(hidden_size, intermediate_size, num_modalities)
-            layers.append(TransformerLayer(num_streams, hidden_size, num_modalities, attention, mlp))
+                mlp = DenseMLP(hidden_size, dense_intermediate_size, num_modalities)
+            layers.append(TransformerLayer(num_stream, hidden_size, num_modalities, attention, mlp))
         self.block = nn.ModuleDict({"layers": nn.ModuleList(layers)})  # as the checkpoint names them
-        self.post_adapter = PostAdapter(width, video_channels, audio_channels)
+        self.post_adapter = PostAdapter(width, num_channels_latents, audio_in_channels)
 
     def forward(
         self,
@@ -509,7 +509,7 @@ class Magi2Transformer(nn.Module):
 
         Args:
             latents: [rows, max(video, audio) channels], the latent of every video and audio row, zero elsewhere.
-            text: [text rows, text_channels], the text encoder's features.
+            text: [text rows, text_in_channels], the text encoder's features.
             text_index: [rows], each text row's index into ``text``; not read for other rows.
             coords: [rows, 10], see ``RotaryEmbedding``.
             modality: [rows], ``VIDEO``, ``AUDIO`` or ``TEXT``; padding counts as text.
@@ -526,7 +526,7 @@ class Magi2Transformer(nn.Module):
         hidden = self.pre_adapter(latents, text, text_index, modality)
         hidden[:, : time_features.shape[-1]] = time_features.to(HIDDEN_DTYPE)
         order = RowOrder.of(modality)
-        streams = hidden[order.to_modality].unflatten(-1, (self.num_streams, -1))
+        streams = hidden[order.to_modality].unflatten(-1, (self.num_stream, -1))
         for layer in self.block.layers:
             if self.gradient_checkpointing and torch.is_grad_enabled():
                 streams = checkpoint(layer, streams, rope, order, num_valid, use_reentrant=False)
