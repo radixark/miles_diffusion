@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 
 import torch
@@ -12,6 +13,20 @@ from miles.backends.fsdp_utils.models.native.magi2.modeling import TEXT
 from miles.utils.types import CondKwargs
 
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
+
+NON_EXPERT_LORA_TARGETS = (
+    "linear_qkv",
+    "linear_proj",
+    "gate_up_proj",
+    "down_proj",
+    "split_linear",
+    "merge_linear",
+    "shared_gate_up_proj",
+    "shared_down_proj",
+    "modality_gate_up_proj",
+    "modality_down_proj",
+)
+EXPERT_LORA_TARGETS = ("W_gate_up", "W_down")
 
 
 @register_train_pipeline_config("magi2")
@@ -25,27 +40,28 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     default_video_fps = 25
     lora_implementation = "native"
     # every projection that runs in bf16, the experts' included
-    lora_target_modules = [
-        "linear_qkv",
-        "linear_proj",
-        "gate_up_proj",
-        "down_proj",
-        "split_linear",
-        "merge_linear",
-        "shared_gate_up_proj",
-        "shared_down_proj",
-        "modality_gate_up_proj",
-        "modality_down_proj",
-        "W_gate_up",
-        "W_down",
-    ]
+    lora_target_modules = [*NON_EXPERT_LORA_TARGETS, *EXPERT_LORA_TARGETS]
     enable_autocast = False
+    rollout_video_flow_shift = 7.0
+    rollout_audio_flow_shift = 3.0
+
+    @classmethod
+    def rollout_encode_uses_vae(cls, args: Namespace) -> bool:
+        if args.diffusion_task != "t2va":
+            raise ValueError(
+                "MAGI-2 trainer rollout currently supports --diffusion-task t2va only "
+                f"(MAGI-2 VAEs do not support --vae-load-mode encoder_only), got {args.diffusion_task!r}"
+            )
+        return False
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
-        if args.loss_type not in ("policy_loss", "sft_loss", "art", "custom_loss"):
+        # Every check below governs FSDP training; a --debug-rollout-only run builds no trainer.
+        if args.debug_rollout_only:
+            return
+        if args.loss_type not in ("policy_loss", "sft_loss", "dmd2", "art", "custom_loss"):
             raise ValueError(
-                f"MAGI-2 trains with --loss-type policy_loss, sft_loss, art or custom_loss, not {args.loss_type}"
+                f"MAGI-2 trains with --loss-type policy_loss, sft_loss, dmd2, art or custom_loss, not {args.loss_type}"
             )
         if args.micro_batch_size != 1:
             raise ValueError("MAGI-2 packs one sample per forward: pass --micro-batch-size 1")
@@ -53,6 +69,21 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             raise ValueError("MAGI-2 runs with --diffusion-forward-dtype bf16 and --fsdp-master-dtype fp32 only")
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
             raise ValueError("MAGI-2 SFT noises both streams: pass --fsdp-flow-shift visual=...,audio=...")
+        if args.loss_type == "dmd2":
+            rollout_video_shift = (
+                cls.rollout_video_flow_shift if args.diffusion_flow_shift is None else float(args.diffusion_flow_shift)
+            )
+            # 15/7 repeats in decimal; 6-decimal CLI values like 2.142857 agree to ~1e-7.
+            if not math.isclose(
+                args.fsdp_flow_shift["visual"] * cls.rollout_audio_flow_shift,
+                args.fsdp_flow_shift["audio"] * rollout_video_shift,
+                rel_tol=1e-5,
+            ):
+                raise ValueError(
+                    f"MAGI-2 DMD2 needs --fsdp-flow-shift visual : audio = {args.fsdp_flow_shift['visual']} : "
+                    f"{args.fsdp_flow_shift['audio']} to equal the rollout shifts "
+                    f"{rollout_video_shift} : {cls.rollout_audio_flow_shift}"
+                )
         if args.fsdp_attention_backend not in ("_flash_3", "_flash_4"):
             raise ValueError(
                 "MAGI-2 attends with sinks: --fsdp-attention-backend takes _flash_3 or _flash_4, "

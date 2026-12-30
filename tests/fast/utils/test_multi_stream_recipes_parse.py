@@ -10,6 +10,7 @@ and validated as train_diffusion.py does.
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     MiniMax H3 Ref2VA Flow-GRPO       video trained, scored by a colocated DOVER++; audio rolled out as ode
     MAGI-2 Ref2VA DiffusionART-Flash  video trained, scored by a colocated DOVER++; audio rolled out as ode
+    MAGI-2 T2VA DMD2 LoRA (pDMD)      both streams distilled at 720p, 5 s, shifts 5.0 / 2.142857, TTUR 5
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -118,3 +119,91 @@ def test_ltx_trains_every_stream_it_rolls_out(monkeypatch, audio, streams, super
     assert args.fsdp_supervised_streams == supervised
     assert set(args.diffusion_sde_type.values()) == {"cps"}
     assert args.video_fps == 24
+
+
+@pytest.mark.parametrize("reference", ["", "teacher", "base4"])
+def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch, reference):
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("/prompts",),
+        reference=reference,
+    )
+    assert args.forward_extra_streams == ["audio"]
+    assert (args.diffusion_width, args.diffusion_height, args.diffusion_output_num_frames, args.video_fps) == (
+        1280,
+        720,
+        126,
+        25,
+    )
+    if reference:
+        assert args.debug_rollout_only
+        assert args.diffusion_eval_num_steps == (16 if reference == "teacher" else 4)
+        return
+    assert args.loss_type == "dmd2"
+    assert args.fsdp_supervised_streams == ["visual", "audio"]
+    assert args.diffusion_num_steps == 4
+    assert args.dmd2_critic_steps_per_rollout == 5
+    assert args.dmd2_pdmd is True
+    assert args.fsdp_flow_shift == {"visual": 5.0, "audio": 2.142857}
+    assert args.use_lora and args.teacher_from_lora_base and args.fsdp_frozen_params_in_forward_dtype
+    assert args.lora_implementation == "native" and args.lora_forward == "merged"
+    assert args.rm_type == "none"
+    assert args.offload_train and args.offload_rollout_drop_weights
+
+
+def test_magi2_t2va_dmd2_non_expert_lora_and_multinode_parse(monkeypatch):
+    """Non-expert LoRA, custom prompt JSONL, and 4x8 H200 multi-node expert FSDP parse cleanly."""
+    from miles.backends.fsdp_utils.configs.magi2 import EXPERT_LORA_TARGETS, NON_EXPERT_LORA_TARGETS
+
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("",),
+        num_nodes=4,
+        num_gpus=8,
+        attention_backend="_flash_3",
+        non_expert_lora_only=True,
+        prompt_data="/data/ref2va_t2va_train.jsonl",
+        input_key="prompt",
+        eval_interval=0,
+    )
+    assert args.actor_num_nodes == 4
+    assert args.actor_num_gpus_per_node == 8
+    assert args.rollout_num_gpus == 32
+    assert args.expert_parallel_size == 8
+    assert args.expert_fsdp_size == 4
+    assert args.lora_target_modules == list(NON_EXPERT_LORA_TARGETS)
+    assert set(args.lora_target_modules).isdisjoint(EXPERT_LORA_TARGETS)
+    assert args.prompt_data == "/data/ref2va_t2va_train.jsonl"
+    assert args.input_key == "prompt"
+
+
+def test_magi2_t2va_dmd2_trainer_rollout_parses(monkeypatch):
+    """Trainer rollout mode switches to --diffusion-task t2va, drops --offload-rollout-drop-weights, and skips VAEs."""
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("",),
+        num_nodes=4,
+        num_gpus=8,
+        attention_backend="_flash_3",
+        rollout_denoise_backend="trainer",
+        non_expert_lora_only=True,
+        prompt_data="/data/ref2va_t2va_train.jsonl",
+        input_key="prompt",
+        eval_interval=0,
+    )
+    assert args.rollout_denoise_backend == "trainer"
+    assert args.rollout_vae_load_mode == "none"
+    assert args.diffusion_task == "t2va"
+    assert args.offload_rollout_drop_weights is False
+    assert args.expert_fsdp_size == 4
+
+    with pytest.raises(ValueError, match="--rollout-denoise-backend must be"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("/prompts",),
+            rollout_denoise_backend="invalid",
+        )
