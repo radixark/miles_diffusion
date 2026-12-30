@@ -1,12 +1,12 @@
-"""MAGI-2 T2VA 4-step DMD2 distillation with LoRA and pDMD at 720p (5 s, 25 fps).
+"""MAGI-2 T2VA / Ref2VA 4-step DMD2 distillation with LoRA and pDMD at 720p (5 s, 25 fps).
 
-Data-free T2VA distillation from MAGI-2 Base (16 steps, unguided, shifts 7.0 / 3.0) to a 4-step student:
+Data-free distillation from MAGI-2 Base (16 steps, unguided, shifts 7.0 / 3.0) to a 4-step student:
   * LoRA student and critic (default rank 32, alpha 64) over frozen bf16 bases; the critic shares its frozen base as
     the teacher (--teacher-from-lora-base);
   * both video and audio streams are distilled (--fsdp-supervised-streams visual,audio) with pDMD (--dmd2-pdmd),
     critic x0 loss, TTUR 5 (--dmd2-critic-steps-per-rollout 5), and scoring shifts visual=5.0,audio=2.142857;
-  * 1280x720, 126 frames at 25 fps with 44.1 kHz stereo audio; training rollouts skip VAE decode (--rm-type none) and
-    eval decodes MP4 clips.
+  * default 1280x720, 126 frames at 25 fps with 44.1 kHz stereo audio; training rollouts skip VAE decode
+    (--rm-type none) and T2VA eval decodes MP4 clips.
 
 Multi-node (--num-nodes > 1): start the Ray cluster across all nodes first (see docs/user-guide/launch-script.md),
 then submit on the head node with MILES_SCRIPT_EXTERNAL_RAY=1 and a shared --output-dir visible on every node.
@@ -16,7 +16,9 @@ Usage:
     python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py --hf-checkpoint /data/MAGI-2/ckpt --reference teacher
     MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py \\
         --hf-checkpoint /shared/MAGI-2/ckpt --output-dir /shared/runs --num-nodes 4 --num-gpus 8 \\
-        --attention-backend _flash_3 --non-expert-lora-only --save-total-limit 20 --eval-interval 0
+        --attention-backend _flash_3 --diffusion-task ref2va --rollout-denoise-backend trainer \\
+        --non-expert-lora-only --save-total-limit 20 \\
+        --prompt-data /shared/ref2va/magi2_ref2va/train.jsonl --input-key prompt --eval-interval 0
 """
 
 import os
@@ -40,9 +42,13 @@ NUM_EVAL_MEDIA_PROMPTS = 26
 class ScriptArgs(U.ExecuteTrainConfig):
     hf_checkpoint: str = "/root/models/MAGI-2/ckpt"
     data_dir: str = "/root/datasets"
-    # Optional prebuilt T2VA prompt JSONL; skips VidProM download when eval is off.
+    # Optional prebuilt prompt JSONL; required for --diffusion-task ref2va, skips VidProM when eval is off.
     prompt_data: str = ""
     input_key: str = "input"
+    # "t2va" (text-to-audio-video) or "ref2va" (reference-conditioned audio-video).
+    diffusion_task: str = "t2va"
+    width: int = 1280
+    height: int = 720
     num_gpus: int = NUM_GPUS
     num_rollout: int = 200
     # Must be divisible by critic_steps_per_rollout: 20 = 5 critic steps x 4 samples + 1 actor step of 4.
@@ -92,8 +98,23 @@ def _validate_multinode_args(args: ScriptArgs) -> None:
         )
 
 
+def _validate_task_args(args: ScriptArgs) -> None:
+    if args.diffusion_task not in ("t2va", "ref2va"):
+        raise ValueError(f"--diffusion-task must be 't2va' or 'ref2va', got {args.diffusion_task!r}")
+    if args.width <= 0 or args.height <= 0:
+        raise ValueError(f"--width and --height must be positive, got {args.width}x{args.height}")
+    if args.diffusion_task == "ref2va":
+        if not args.prompt_data:
+            raise ValueError("--diffusion-task ref2va requires --prompt-data pointing to a Ref2VA JSONL")
+        if args.reference:
+            raise ValueError("--reference is only supported for --diffusion-task t2va")
+        if args.eval_interval > 0:
+            raise ValueError("--diffusion-task ref2va has no built-in eval split; pass --eval-interval 0")
+
+
 def prepare(args: ScriptArgs) -> str:
     """Prepare the training/eval prompt directory; returns empty string when --prompt-data needs no eval splits."""
+    _validate_task_args(args)
     if args.prompt_data and not args.reference and args.eval_interval <= 0:
         if not Path(args.prompt_data).is_file():
             raise FileNotFoundError(f"--prompt-data file not found: {args.prompt_data}")
@@ -112,13 +133,14 @@ def prepare(args: ScriptArgs) -> str:
 def execute(args: ScriptArgs, prompt_dir: str) -> None:
     _validate_eval_size(args.eval_size)
     _validate_multinode_args(args)
+    _validate_task_args(args)
     if args.save_total_limit < 0:
         raise ValueError(f"--save-total-limit must be >= 0, got {args.save_total_limit}")
     if args.reference and args.load:
         raise ValueError("--reference renders the base model without training; drop --load")
 
     tag = args.reference or f"lora{args.lora_rank}"
-    run_name = args.run_name or f"magi2_t2va_dmd2_{tag}_{U.create_run_id()}"
+    run_name = args.run_name or f"magi2_{args.diffusion_task}_dmd2_{tag}_{U.create_run_id()}"
     run_dir = f"{args.output_dir}/{run_name}"
 
     if args.rollout_denoise_backend not in ("engine", "trainer"):
@@ -130,8 +152,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         f"--hf-checkpoint {args.hf_checkpoint} --hf-checkpoint-component transformer=base "
         "--diffusion-model-family magi2 --update-weight-target-module transformer "
     )
+    if use_trainer_rollout or args.diffusion_task == "ref2va":
+        model_args += f"--diffusion-task {args.diffusion_task} "
     if use_trainer_rollout:
-        model_args += "--diffusion-task t2va --rollout-denoise-backend trainer "
+        model_args += "--rollout-denoise-backend trainer "
 
     prompt_data = args.prompt_data or f"{prompt_dir}/train.jsonl"
     rollout_args = (
@@ -143,8 +167,9 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     )
 
     diffusion_args = (
-        # 720p 16:9, 5 s at 25 fps (4n+2 = 126 frames); 4-step unguided student.
-        "--diffusion-width 1280 --diffusion-height 720 --diffusion-output-num-frames 126 --diffusion-fps 25 "
+        # Default 720p 16:9, 5 s at 25 fps (4n+2 = 126 frames); 4-step unguided student.
+        f"--diffusion-width {args.width} --diffusion-height {args.height} "
+        "--diffusion-output-num-frames 126 --diffusion-fps 25 "
         "--diffusion-num-steps 4 --diffusion-guidance-scale 1.0 "
     )
 
