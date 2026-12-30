@@ -299,7 +299,7 @@ Replace GRPO advantage normalization in
 
 ```python
 def post_process(args, samples) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
-    # Returns (raw_rewards_by_stream_view, rewards_by_stream_view)
+    # Returns (view_rewards_by_stream_view, rewards_by_stream_view)
     ...
 ```
 
@@ -399,7 +399,7 @@ objective.
 ### `--custom-expand-samples-to-train-pairs-path`
 
 ```python
-def expand_samples_to_train_pairs(args, samples, rewards, raw_rewards) -> dict:
+def expand_samples_to_train_pairs(args, samples, rewards, view_rewards) -> dict:
     ...
 ```
 

@@ -174,9 +174,9 @@ class TestNftHooks:
             Sample(index=1, prompt="b", reward=3.0, dit_trajectory=_Traj(), denoising_env=_Env()),
         ]
         args = _args()
-        raw_rewards = {"visual": [1.0, 3.0]}
+        view_rewards = {"visual": [1.0, 3.0]}
         rewards = {"visual": [-1.0, 1.0]}
-        out = expand_samples_to_train_pairs(args, samples, rewards, raw_rewards)
+        out = expand_samples_to_train_pairs(args, samples, rewards, view_rewards)
         assert len(out["train_data"]) == 4
         assert {p["timestep"]["visual"].item() for p in out["train_data"]} == {1.0, 0.5}
         assert out["train_data"][0]["x0"]["visual"] is out["train_data"][1]["x0"]["visual"]

@@ -15,25 +15,25 @@ def expand_samples_to_train_pairs(
     args,
     samples: list[Sample],
     rewards: Mapping[str, Sequence[float]],
-    raw_rewards: Mapping[str, Sequence[float]],
+    view_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Flat train pairs in sample-major order (all pairs for sample 0, then sample 1, ...).
 
     A pair's per-step fields are keyed by latent stream name, like an SFT pair's ``latent``.
     """
-    advantages_list, raw_rewards_list = transpose_stream_view_rewards(
-        len(samples), rewards, raw_rewards, label="Flow-GRPO convert"
+    advantages_list, view_rewards_list = transpose_stream_view_rewards(
+        len(samples), rewards, view_rewards, label="Flow-GRPO convert"
     )
     train_data: list[dict[str, Any]] = []
-    for sample, advantages_by_stream_view, raw_rewards_by_stream_view in zip(
-        samples, advantages_list, raw_rewards_list, strict=True
+    for sample, advantages_by_stream_view, view_rewards_by_stream_view in zip(
+        samples, advantages_list, view_rewards_list, strict=True
     ):
         if sample.denoising_env is None:
             raise ValueError("Sample missing denoising_env")
         per_sample_features = _build_per_sample_features(
             sample,
             advantage=advantages_by_stream_view,
-            raw_reward=raw_rewards_by_stream_view,
+            view_reward=view_rewards_by_stream_view,
             denoising_env=sample.denoising_env,
         )
         stream_steps = {
@@ -88,13 +88,13 @@ def _build_per_sample_features(
     sample: Sample,
     *,
     advantage: dict[str, float],
-    raw_reward: dict[str, float],
+    view_reward: dict[str, float],
     denoising_env,
 ) -> dict[str, Any]:
     """Fields shared by every train pair produced from one sample."""
     features = {
         "advantage": dict(advantage),
-        "raw_reward": dict(raw_reward),
+        "view_reward": dict(view_reward),
         "denoising_env": denoising_env,
         "sample_index": sample.index,
         "prompt": sample.prompt,

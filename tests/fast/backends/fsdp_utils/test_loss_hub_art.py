@@ -365,7 +365,7 @@ def _rank_pairs():
             {
                 "sample_index": 10 + position,
                 "prompt": f"prompt {position // 4}",
-                "raw_reward": {STREAM: reward},
+                "view_reward": {STREAM: reward},
                 # The opposite sign: a direction taken from the advantages would point down the reward.
                 "advantage": {STREAM: -reward},
                 "final_x0": {STREAM: final_x0},
@@ -382,7 +382,7 @@ def test_every_pair_gets_the_guidance_of_its_prompts_final_x0s():
     # A sample's final x0 is its last pair's next latent; samples 10..13 are prompt 0, 14..17 prompt 1.
     pairs = _rank_pairs()
     x0 = torch.stack([pair["next_latent"][STREAM] for pair in pairs[2::3]])
-    rewards = torch.tensor([pair["raw_reward"][STREAM] for pair in pairs[2::3]])
+    rewards = torch.tensor([pair["view_reward"][STREAM] for pair in pairs[2::3]])
     guidance = reward_guidance(x0, rewards, 4)
 
     out = attach_reward_guidance(_hook_ctx(), pairs)

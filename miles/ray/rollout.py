@@ -18,7 +18,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from miles.backends.sglang_diffusion_utils.sglang_diffusion_engine import SGLangDiffusionEngine
 from miles.ray.data_conversion_hub import resolve_conversion
 from miles.rollout.base_types import call_rollout_fn
-from miles.rollout.rm_hub import create_colocated_reward_pools
+from miles.rollout.rm_hub import create_colocated_reward_pools, group_zscore_view_rewards
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
 from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
@@ -416,27 +416,32 @@ class RolloutManager:
         # list[list[Sample]] is for custom reward post process function
         stream_view_names = tuple(self.args.reward_weights_by_stream_view)
         if self.custom_reward_post_process_func is not None:
-            raw_rewards_by_stream_view, rewards_by_stream_view = self.custom_reward_post_process_func(
+            view_rewards_by_stream_view, rewards_by_stream_view = self.custom_reward_post_process_func(
                 self.args, samples
             )
             expected_views = set(stream_view_names)
             if (
-                not isinstance(raw_rewards_by_stream_view, Mapping)
+                not isinstance(view_rewards_by_stream_view, Mapping)
                 or not isinstance(rewards_by_stream_view, Mapping)
-                or set(raw_rewards_by_stream_view) != expected_views
+                or set(view_rewards_by_stream_view) != expected_views
                 or set(rewards_by_stream_view) != expected_views
             ):
                 raise ValueError(
-                    "--custom-reward-post-process-path must return (raw_rewards, rewards) dicts keyed by active "
-                    f"stream views {list(stream_view_names)}, got raw={list(raw_rewards_by_stream_view) if isinstance(raw_rewards_by_stream_view, Mapping) else type(raw_rewards_by_stream_view).__name__} "
+                    "--custom-reward-post-process-path must return (view_rewards, rewards) dicts keyed by active "
+                    f"stream views {list(stream_view_names)}, got view_rewards={list(view_rewards_by_stream_view) if isinstance(view_rewards_by_stream_view, Mapping) else type(view_rewards_by_stream_view).__name__} "
                     f"and rewards={list(rewards_by_stream_view) if isinstance(rewards_by_stream_view, Mapping) else type(rewards_by_stream_view).__name__}"
                 )
-            return raw_rewards_by_stream_view, rewards_by_stream_view
-        raw_rewards_by_stream_view: dict[str, list[float]] = {}
+            return view_rewards_by_stream_view, rewards_by_stream_view
+        # the reward each view's loss consumes before GRPO normalizes it: the raw weighted sum, or under group_zscore
+        # the weighted sum of item z-scores
+        view_rewards_by_stream_view: dict[str, list[float]] = {}
         rewards_by_stream_view: dict[str, list[float]] = {}
         for stream_view_name in stream_view_names:
-            raw_rewards = [sample.get_reward_value(self.args, stream_view_name) for sample in samples]
-            rewards_flat = torch.tensor(raw_rewards, dtype=torch.float)
+            if self.args.rm_item_normalization == "group_zscore":
+                view_rewards = group_zscore_view_rewards(self.args, samples, stream_view_name)
+            else:
+                view_rewards = [sample.get_reward_value(self.args, stream_view_name) for sample in samples]
+            rewards_flat = torch.tensor(view_rewards, dtype=torch.float)
             rewards = rewards_flat.view(-1, self.args.n_samples_per_prompt)
             mean = rewards_flat.mean() if self.args.globalize_reward_mean else rewards.mean(dim=-1, keepdim=True)
             rewards = rewards - mean
@@ -444,9 +449,9 @@ class RolloutManager:
                 std = rewards_flat.std() if self.args.globalize_reward_std else rewards.std(dim=-1, keepdim=True)
                 # matches flow_grpo's `+ 1e-4` in both stat_tracking branches
                 rewards = rewards / (std + 1e-4)
-            raw_rewards_by_stream_view[stream_view_name] = raw_rewards
+            view_rewards_by_stream_view[stream_view_name] = view_rewards
             rewards_by_stream_view[stream_view_name] = rewards.flatten().tolist()
-        return raw_rewards_by_stream_view, rewards_by_stream_view
+        return view_rewards_by_stream_view, rewards_by_stream_view
 
     def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
         """
@@ -456,7 +461,14 @@ class RolloutManager:
         if self.conversion.kind == "full":
             return self.conversion.fn(self.args, samples)
 
-        raw_rewards, rewards = self._post_process_rewards(samples)
+        view_rewards, rewards = self._post_process_rewards(samples)
+        item_zscored = self.args.rm_item_normalization == "group_zscore"
+        # raw_* is the reward curve people read, so it stays the raw weighted sum when the loss consumes z-scores
+        raw_rewards = (
+            {view: [sample.get_reward_value(self.args, view) for sample in samples] for view in view_rewards}
+            if item_zscored
+            else view_rewards
+        )
 
         reward_stats: dict[str, Any] = {}
         is_multi_stream_view = len(raw_rewards) > 1
@@ -464,6 +476,12 @@ class RolloutManager:
             stream_view_rewards = rewards[stream_view_name]
             assert len(stream_view_raw_rewards) == len(samples) and len(stream_view_rewards) == len(samples)
             prefix = f"rollout/reward/{stream_view_name}/" if is_multi_stream_view else "rollout/reward/"
+            if item_zscored:
+                reward_stats.update(
+                    _reward_stats_dict(
+                        torch.tensor(view_rewards[stream_view_name], dtype=torch.float), f"{prefix}item_zscored_"
+                    )
+                )
             stream_view_prefix = f"{stream_view_name}/" if is_multi_stream_view else ""
             tag = f"reward stats:{stream_view_name}" if is_multi_stream_view else "reward stats"
             raw_t = torch.tensor(stream_view_raw_rewards, dtype=torch.float)
@@ -512,7 +530,7 @@ class RolloutManager:
                 reward_key=self.args.reward_key,
             )
 
-        return self.conversion.fn(self.args, samples, rewards, raw_rewards)
+        return self.conversion.fn(self.args, samples, rewards, view_rewards)
 
     def _log_images_async(self, *args, **kwargs) -> None:
         # mp4 encode + wandb upload take ~1min per log round; keep them off the train barrier

@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import torch
+
 from miles.utils.misc import load_function
 from miles.utils.types import Sample
 
@@ -167,6 +169,39 @@ def resolve_reward_weights_by_stream_view(args: Any, stream_view_names: Sequence
                 f"--reward-key={args.reward_key!r} must be one of {sorted(valid_keys)} for --rm-type={args.rm_type!r}"
             )
     return resolved
+
+
+def group_zscore_view_rewards(args: Any, samples: Sequence[Sample], stream_view_name: str) -> list[float]:
+    """One view's reward per sample: the weighted sum of its items, each z-scored within its prompt group.
+
+    Args:
+        args: Run args; ``n_samples_per_prompt`` consecutive samples are one prompt group.
+        samples: Samples whose ``reward`` dict holds every item's raw score.
+        stream_view_name: The view whose ``{rm_name: weight}`` (``--rm-type`` or the group's ``metadata.rm_type``)
+            weighs the items; ``none`` adds nothing.
+
+    Returns:
+        The view reward of every sample, in order.
+    """
+    group_size = args.n_samples_per_prompt
+    view_rewards = []
+    for start in range(0, len(samples), group_size):
+        group = samples[start : start + group_size]
+        weights = _sample_weights_by_view(args, group[0])[stream_view_name]
+        if any(_sample_weights_by_view(args, sample)[stream_view_name] != weights for sample in group[1:]):
+            raise ValueError(
+                f"--rm-item-normalization group_zscore z-scores each item within a prompt group, but the samples of "
+                f"group {start // group_size} weigh view {stream_view_name!r} differently (metadata.rm_type)"
+            )
+        total = torch.zeros(len(group))
+        for rm_name, weight in weights.items():
+            if rm_name == "none":
+                continue
+            scores = torch.tensor([sample.reward[rm_name] for sample in group], dtype=torch.float)
+            # the GRPO normalization's own form, so a z-scored item matches an item GRPO would normalize alone
+            total += weight * (scores - scores.mean()) / (scores.std() + 1e-4)
+        view_rewards.extend(total.tolist())
+    return view_rewards
 
 
 def requires_decoded_media(args: Any) -> bool:
