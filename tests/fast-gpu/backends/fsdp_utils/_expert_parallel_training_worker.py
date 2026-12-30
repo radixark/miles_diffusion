@@ -40,6 +40,10 @@ from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 from miles.backends.fsdp_utils.sequence_parallel.plan import SequenceParallelPlan
 from miles.utils.distributed_utils import init_gloo_group
 
+# The process groups of every layout stay alive until the worker exits. With NVLS they would take all multicast slots
+# of the NVSwitch, which the CI jobs on the host's other GPUs share. NCCL reads this at its first communicator.
+os.environ["NCCL_NVLS_ENABLE"] = "0"
+
 NUM_EXPERTS, TOP_K, DIM, HIDDEN, HEADS = 8, 2, 32, 12, 4
 MAX_NORM = 0.1
 STEPS = 3
