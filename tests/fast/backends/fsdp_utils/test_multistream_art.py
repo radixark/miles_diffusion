@@ -1,6 +1,6 @@
 """Multi-stream DiffusionART (`separate` & `flatten`) across LTX-AV and MiniMax H3.
 
-    Flow-GRPO ODE train pairs + per-view raw_reward dict
+    Flow-GRPO ODE train pairs + per-view view_reward dict
         │
         ▼
     attach_reward_guidance ──► per-view G(c) + round-robin optimizer windows

@@ -346,7 +346,7 @@ def test_a_declaring_conversion_is_accepted():
     from miles.ray.data_conversion_hub import labels_rollout_shape
 
     @labels_rollout_shape
-    def convert(args, samples, rewards, raw_rewards):
+    def convert(args, samples, rewards, view_rewards):
         raise NotImplementedError
 
     sys.modules[__name__].convert = convert

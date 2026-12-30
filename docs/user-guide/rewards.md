@@ -14,6 +14,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 | Stage | Flag | Role |
 |---|---|---|
 | Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
+| Item normalization | `--rm-item-normalization` | `group_zscore` z-scores each `--rm-type` item within its prompt group before a view's weighted sum; `none` (default) sums raw scores |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -441,7 +442,7 @@ generate_and_rm_microgroup()
 
 # after the rollout, in the RolloutManager Ray actor:
 RolloutManager._convert_samples_to_train_data()
-  → _post_process_rewards()                     # GRPO advantage normalization per stream view
+  → _post_process_rewards()                     # [group_zscore: sum of z-scored items] GRPO normalization per view
 ```
 
 Every built-in reward hands its pool one `GeneratedMedia` per sample (`miles/utils/types.py`): `visual` is
@@ -453,6 +454,11 @@ lacks one of them and sends no other tensor field, so an image reward never move
 
 After rollout, `RolloutManager._post_process_rewards` subtracts the mean and
 optionally divides by std to produce normalized advantages for training.
+With `--rm-item-normalization group_zscore` it first rebuilds each view's reward from the items: every item is
+z-scored within its prompt group, then weighted. The weights are the group's own, so a `metadata.rm_type` override
+counts; a group whose samples resolve to different weights is an error. The loss consumes this sum (GRPO normalizes
+it once more; ART reads it as its reward). The logs keep both: `rollout/reward/raw_*` is still the raw weighted sum,
+and `rollout/reward/item_zscored_*` is the sum the loss consumed.
 Override that path with `--custom-reward-post-process-path` — see
 [Customization](customization.md) § Reward.
 
@@ -493,6 +499,5 @@ metadata.get("rm_type") or args.rm_type
 ```
 
 Samples within a microgroup are grouped by resolved `rm_type` so each unique
-scorer runs batched once. Combining `metadata.rm_type` with a linear-combination
-or per-view `--rm-type` expression raises `ValueError` instead of silently
-ignoring either side.
+scorer runs batched once. The override is parsed like `--rm-type` against the run's
+stream views and replaces it whole, so with several views it must name every view.

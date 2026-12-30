@@ -14,7 +14,7 @@ def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
     rewards: Mapping[str, Sequence[float]],
-    raw_rewards: Mapping[str, Sequence[float]],
+    view_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """One pair per sample: per stream, the student's input ``x_i`` at the stop step ``i`` and its x0 prediction there.
 

@@ -57,7 +57,7 @@ def expand_samples_to_train_pairs(
     args: Namespace,
     samples: list[Sample],
     rewards: Mapping[str, Sequence[float]],
-    raw_rewards: Mapping[str, Sequence[float]],
+    view_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Expand NFT rollout samples into K `(x0, timestep)` train pairs per sample.
 
@@ -68,12 +68,14 @@ def expand_samples_to_train_pairs(
     """
     if not samples:
         raise ValueError("NFT convert received empty samples")
-    advantages_list, raw_rewards_list = transpose_stream_view_rewards(
-        len(samples), rewards, raw_rewards, label="NFT convert"
+    advantages_list, view_rewards_list = transpose_stream_view_rewards(
+        len(samples), rewards, view_rewards, label="NFT convert"
     )
     select_train_steps = load_function(args.diffusion_nft_timestep_strategy_path)
     train_data: list[dict[str, Any]] = []
-    for position, (sample, adv, raw) in enumerate(zip(samples, advantages_list, raw_rewards_list, strict=True)):
+    for position, (sample, adv, view_reward) in enumerate(
+        zip(samples, advantages_list, view_rewards_list, strict=True)
+    ):
         if sample.denoising_env is None:
             raise ValueError(f"sample {sample.index} missing denoising_env")
         rollouts_by_stream = stream_rollouts(args, sample)
@@ -117,7 +119,7 @@ def expand_samples_to_train_pairs(
                     },
                     "denoising_env": sample.denoising_env,
                     "advantage": dict(adv),
-                    "raw_reward": dict(raw),
+                    "view_reward": dict(view_reward),
                     "sample_index": sample.index,
                     "prompt": sample.prompt,
                     "nft_num_timesteps": num_timesteps,

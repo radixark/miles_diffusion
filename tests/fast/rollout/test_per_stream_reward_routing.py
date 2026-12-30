@@ -50,6 +50,7 @@ def _args(**overrides) -> Namespace:
         custom_eval_rollout_log_function_path=None,
         reward_weights_by_stream_view={},
         n_samples_per_prompt=2,
+        rm_item_normalization="none",
         advantage_estimator="grpo",
         grpo_std_normalization=True,
         globalize_reward_mean=False,
@@ -244,10 +245,10 @@ def test_always_dict_normalization_filter_and_custom_post_process():
     ]
     assert check_reward_nonzero_std(args, samples).keep is True
 
-    raw_rewards, rewards = raw_cls._post_process_rewards(
+    view_rewards, rewards = raw_cls._post_process_rewards(
         Namespace(args=args, custom_reward_post_process_func=None), samples
     )
-    assert raw_rewards == {"visual": [1.0, 3.0], "audio": [0.5, 0.5]}
+    assert view_rewards == {"visual": [1.0, 3.0], "audio": [0.5, 0.5]}
     assert rewards["visual"][0] < 0.0 < rewards["visual"][1]
     assert rewards["audio"] == pytest.approx([0.0, 0.0])
 
@@ -256,10 +257,10 @@ def test_always_dict_normalization_filter_and_custom_post_process():
         Sample(prompt="p", reward={"joint": 0.5}),
         Sample(prompt="p", reward={"joint": 0.5}),
     ]
-    single_raw_rewards, single_rewards = raw_cls._post_process_rewards(
+    single_view_rewards, single_rewards = raw_cls._post_process_rewards(
         Namespace(args=single_args, custom_reward_post_process_func=None), single_samples
     )
-    assert single_raw_rewards == {"joint": [0.5, 0.5]}
+    assert single_view_rewards == {"joint": [0.5, 0.5]}
     assert single_rewards == {"joint": [0.0, 0.0]}
     tied_out = check_reward_nonzero_std(single_args, single_samples)
     assert tied_out.keep is False and tied_out.reason == "zero_std_0.5"

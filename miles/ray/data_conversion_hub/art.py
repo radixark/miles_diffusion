@@ -41,14 +41,14 @@ def expand_samples_to_train_pairs(
     args: Any,
     samples: list[Sample],
     rewards: Mapping[str, Sequence[float]],
-    raw_rewards: Mapping[str, Sequence[float]],
+    view_rewards: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
     """Expand ART samples via Flow-GRPO's converter and attach each sample's clean ``final_x0`` per stream.
 
     Attaching ``final_x0`` here decouples ART's reward guidance from the last denoising step being a train pair,
     enabling ART-Flash high-noise step subsets via ``random_step_subset_and_return_last``.
     """
-    payload = _expand_flow_grpo_pairs(args, samples, rewards, raw_rewards)
+    payload = _expand_flow_grpo_pairs(args, samples, rewards, view_rewards)
     supervised_streams = tuple(args.fsdp_supervised_streams)
     final_x0_by_sample_index = {
         sample.index: {
