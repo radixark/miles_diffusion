@@ -14,6 +14,7 @@ from . import checkpoint
 from .device_move import move_model
 from .expert_parallel import StackedExperts, split_experts
 from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
+from .models import native_lora
 from .sequence_parallel.plan import apply_sequence_parallel
 
 logger = logging.getLogger(__name__)
@@ -34,12 +35,14 @@ def load_fsdp_models(
     for module_index, module_name in enumerate(args.update_weight_target_modules):
         component = args.hf_checkpoint_components[module_name]
         use_lora = lora_adapter_paths is not None or (trainable and args.use_lora)
-        # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
+        adds_native_adapters = trainable and args.use_lora and args.lora_implementation == "native"
+        # PEFT draws its adapters from the base at hand, so rank 0 loads and broadcasts; native ones after sharding
+        reads_files = not use_lora or adds_native_adapters
         safetensors_files = (
-            None if use_lora else model_backend.safetensors_files(component, checkpoint_path=checkpoint_path)
+            model_backend.safetensors_files(component, checkpoint_path=checkpoint_path) if reads_files else None
         )
         # Decided before building, on every rank alike: ranks that see the files while others do not raise together.
-        if not use_lora and not checkpoint.holds_on_every_rank(
+        if reads_files and not checkpoint.holds_on_every_rank(
             safetensors_files is not None,
             what=f"the safetensors files of {component} under {checkpoint_path} are seen",
         ):
@@ -63,7 +66,13 @@ def load_fsdp_models(
                 model_backend.enable_attention_output_cache(
                     model, max_nbytes=int(args.gradient_checkpointing_attention_output_cache_gib * 2**30)
                 )
-        if lora_adapter_paths is not None:
+        if adds_native_adapters:
+            model = native_lora.get_native_lora_model(
+                model, lora_config_from_args(args, train_pipeline_config), dtype=master_dtype
+            )
+            if dist.get_rank() == 0:
+                model.print_trainable_parameters()
+        elif lora_adapter_paths is not None:
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
@@ -101,6 +110,8 @@ def load_fsdp_models(
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
+        if adds_native_adapters:
+            native_lora.init_adapters(model, seed=args.seed)
         if parallel_state.get_optional_mesh("sp") is not None:
             apply_sequence_parallel(
                 model,

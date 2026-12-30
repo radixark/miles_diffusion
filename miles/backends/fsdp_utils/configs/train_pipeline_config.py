@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import os
+from typing import Literal
 
 import torch
 from miles.utils.types import CondKwargs
@@ -92,6 +93,8 @@ class TrainPipelineConfig(abc.ABC):
     # The streams the trained forward reads besides the primary one; the engine rolls them out next to it.
     forward_extra_streams: tuple[str, ...] = ()
     lora_target_modules: list[str] = ["to_q", "to_k", "to_v", "to_out.0"]
+    # "peft" wraps the model with PEFT; "native" adapts its nn.Linear and GroupedLinear modules (models/native_lora.py).
+    lora_implementation: Literal["peft", "native"] = "peft"
     optimizer_state_allowed_missing: list[str] = []
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
     hf_ckpt_name_patterns: tuple[str, ...] = ()
