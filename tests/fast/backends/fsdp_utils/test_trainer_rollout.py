@@ -683,6 +683,10 @@ def test_score_groups_labels_generated_video_fps(monkeypatch):
     asyncio.run(tdr._score_groups(args, state, [[eval_video]], evaluation=True))
     assert eval_video.video_fps == 24.0
 
+    bad_res = Sample(index=3, prompt="bad", height=32, width=32, generated_output=torch.zeros(3, 8, 16, 16))
+    with pytest.raises(ValueError, match="16x16 sample for a 32x32 request"):
+        asyncio.run(tdr._score_groups(args, state, [[bad_res]], evaluation=False))
+
 
 def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
     """fallback_box keeps the ObjectRef wrapped in Box so Ray does not dereference it before rollout_denoise."""
@@ -781,15 +785,18 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
     events: list[tuple] = []
 
     class _FakeDecoder(TrainerMediaDecoder):
-        def __init__(self, args, fail_on_second: bool = False):
+        def __init__(self, args, fail_on_second: bool = False, fail_on_wake: bool = False):
             super().__init__(args)
             self.fail_on_second = fail_on_second
+            self.fail_on_wake = fail_on_wake
 
         def load_on_cpu(self, *, need_audio: bool = False) -> None:
             events.append(("load", need_audio))
 
         def move_to(self, device, *, include_audio: bool = False) -> None:
             events.append(("move", str(device), include_audio))
+            if self.fail_on_wake and str(device) != "cpu":
+                raise RuntimeError("wake boom")
 
         def decode_one(self, task, final_latents, *, device, decode_audio):
             del final_latents, device
@@ -838,12 +845,18 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
     assert out[0][0].audio is None
     assert out[1][0].audio is not None and out[1][0].audio_sample_rate == 32000
 
-    # Offload to CPU still runs in finally even when decode_one raises.
+    # Offload to CPU still runs in finally even when decode_one or move_to(device) raises.
     events.clear()
     failing = _FakeDecoder(Namespace(), fail_on_second=True)
     with pytest.raises(RuntimeError, match="boom"):
         failing.decode_batch([(t0, {}), (t1, {})], device=torch.device("cpu"), video_dtype="fp32")
     assert events[-1] == ("move", "cpu", True)
+
+    events.clear()
+    wake_failing = _FakeDecoder(Namespace(), fail_on_wake=True)
+    with pytest.raises(RuntimeError, match="wake boom"):
+        wake_failing.decode_batch([(t0, {}), (t1, {})], device=torch.device("meta"), video_dtype="fp32")
+    assert events == [("load", True), ("move", "meta", True), ("move", "cpu", True)]
 
 
 def test_qwen_image_trainer_decoder_unpack_patch_grid_and_decode(monkeypatch):

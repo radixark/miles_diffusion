@@ -49,6 +49,7 @@ from miles.rollout.sglang_diffusion_rollout import (
 )
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
+from miles.utils.diffusion_rollout_response import check_generated_resolution
 from miles.utils.hash_utils import stable_hash
 from miles.utils.misc import load_function
 from miles.utils.output_store import record_dropped_samples, store_refs_of
@@ -433,6 +434,8 @@ async def _score_groups(
 ) -> None:
     """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release media."""
     for group in groups:
+        for sample in group:
+            check_generated_resolution(sample)
         check_generated_num_frames(group, state.train_pipeline_config_cls)
         label_generated_video_fps(group, args.video_fps, state.train_pipeline_config_cls)
         if args.group_rm and not evaluation:

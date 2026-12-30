@@ -42,5 +42,12 @@ def test_references_are_renumbered_per_type_in_request_order():
     ]
 
 
+def test_magi2_numbers_all_references_in_the_order_of_the_conditions():
+    row = converter.convert(_sample("@Image2 and @Image3 walk in @Video1"), "..", "magi2")
+
+    assert row["input"] == "ref_1 and ref_2 walk in ref_3"
+    assert [condition["type"] for condition in row["conditions"]] == ["image", "image", "video"]
+
+
 def test_a_sample_citing_a_reference_it_does_not_carry_is_dropped():
     assert converter.convert(_sample("@Image2 speaks in the voice of @Audio1"), "..") is None

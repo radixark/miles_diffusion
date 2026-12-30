@@ -72,6 +72,8 @@ class DiffusionUpdateWeight(abc.ABC):
     def _update_component_weights(self, target_module: str) -> None:
         for bucket in self._iter_buckets(target_module):
             self.update_bucket_weights(bucket, target_module)
+            # freed before the next bucket is made
+            del bucket
 
     def _iter_buckets(self, target_module: str) -> Iterator[list[tuple[str, torch.Tensor]]]:
         return self.hf_weight_iterators[target_module].iter_hf_weights()
@@ -187,6 +189,7 @@ class DiffusionUpdateWeightFromTensorLoRA(DiffusionUpdateWeightFromTensor):
             if verify:
                 # CPU snapshots, so the hash covers exactly the bytes the rollout engine stored
                 pushed.extend((name, tensor.detach().cpu().contiguous()) for name, tensor in bucket)
+            del bucket
         if verify:
             self._verify_weight_sync(pushed, target_module)
 
