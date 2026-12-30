@@ -349,7 +349,7 @@ def test_the_files_are_seen_on_every_rank_or_none_or_the_ranks_raise_together(mo
     # No rank may take the read while another takes the broadcast; a copy only some ranks see is an error for all.
     monkeypatch.setattr(checkpoint.dist, "get_world_size", lambda: len(answers))
     monkeypatch.setattr(
-        checkpoint.dist, "all_gather_object", lambda out, answer: out.__setitem__(slice(None), answers)
+        checkpoint.dist, "all_gather_object", lambda out, answer, group=None: out.__setitem__(slice(None), answers)
     )
     if holds is None:
         with pytest.raises(ValueError, match=r"the files are seen on ranks \[0\] only"):
@@ -371,6 +371,72 @@ def test_lora_models_are_broadcast(tmp_path, monkeypatch):
     holds = lambda condition, **_: pytest.fail("LoRA loads are never read from the files")  # noqa: E731
     _, materialize_requests, broadcasts = load(monkeypatch, tmp_path, holds=holds, lora_adapter_paths=["a", "b"])
     assert materialize_requests == [True, True] and len(broadcasts) == 2
+
+
+def test_checkpoint_routes_dcp_and_metadata_over_gloo_under_nccl(tmp_path, monkeypatch):
+    """Under an NCCL default group, DCP load/save and object/barrier calls must receive the Gloo process group."""
+    sentinel_gloo = object()
+    seen: list[tuple[str, object]] = []
+
+    monkeypatch.setattr(checkpoint.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(checkpoint.dist, "get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr(checkpoint.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(checkpoint.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(checkpoint, "init_gloo_group", lambda: sentinel_gloo)
+    monkeypatch.setattr(checkpoint.dist, "barrier", lambda group=None: seen.append(("barrier", group)))
+    monkeypatch.setattr(
+        checkpoint.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: (seen.append(("all_gather_object", group)), out.__setitem__(0, obj)),
+    )
+    monkeypatch.setattr(
+        checkpoint.dist,
+        "broadcast_object_list",
+        lambda objs, src=0, group=None: seen.append(("broadcast_object_list", group)),
+    )
+    monkeypatch.setattr(
+        checkpoint.dcp,
+        "save",
+        lambda state_dict, *, checkpoint_id=None, process_group=None, **kw: seen.append(("dcp.save", process_group)),
+    )
+    monkeypatch.setattr(
+        checkpoint.dcp,
+        "load",
+        lambda state_dict, *, checkpoint_id=None, storage_reader=None, process_group=None, **kw: seen.append(
+            ("dcp.load", process_group)
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    assert checkpoint.holds_on_every_rank(True, what="probe") is True
+    checkpoint.sync_model_dtypes(torch.nn.Linear(2, 2))
+    actor = SimpleNamespace(
+        model=torch.nn.Linear(2, 2),
+        optimizer=None,
+        ema_optimizer=None,
+        lr_scheduler=None,
+        global_step=0,
+        micro_step=0,
+        train_pipeline_config=SimpleNamespace(optimizer_state_allowed_missing=()),
+        args=SimpleNamespace(
+            save=str(tmp_path),
+            load=str(tmp_path),
+            ckpt_step=1,
+            use_lora=False,
+            no_save_optim=True,
+            no_load_optim=True,
+            no_load_rng=True,
+            save_total_limit=None,
+            start_rollout_id=None,
+        ),
+    )
+    checkpoint.save(actor, iteration=0)
+    payload = checkpoint.load(actor)
+    checkpoint.finalize_load(actor, payload)
+
+    names = {name for name, _ in seen}
+    assert names == {"all_gather_object", "broadcast_object_list", "barrier", "dcp.save", "dcp.load"}
+    assert all(pg is sentinel_gloo for _, pg in seen), seen
 
 
 if __name__ == "__main__":

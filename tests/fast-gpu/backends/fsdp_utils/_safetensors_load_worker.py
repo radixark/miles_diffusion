@@ -10,6 +10,7 @@
 
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +20,10 @@ from tests.fast.backends.fsdp_utils.test_reference_models import TinyPipelineCon
 from tests.fast.backends.fsdp_utils.test_safetensors_load import FileBackend, save_checkpoint, saved_weight
 from torch.distributed.device_mesh import init_device_mesh
 
+from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.model_loader import load_fsdp_models
+from miles.backends.fsdp_utils.parallel import isolate_from_default_group
+from miles.utils.distributed_utils import group_timeout, init_gloo_group
 
 
 class RankTaggedBackend(FileBackend):
@@ -55,10 +59,48 @@ def load(mesh, path, cpu_offload, stored_dtype=torch.float32):
     return models, backend.materialize_requests
 
 
+def check_checkpoint_round_trip(model, root, rank):
+    expected = model.block.proj.weight.to_local().detach().clone()
+    ckpt_dir = root / "round_trip"
+    actor = SimpleNamespace(
+        model=model,
+        optimizer=None,
+        ema_optimizer=None,
+        lr_scheduler=None,
+        global_step=3,
+        micro_step=5,
+        train_pipeline_config=SimpleNamespace(optimizer_state_allowed_missing=()),
+        args=SimpleNamespace(
+            save=str(ckpt_dir),
+            load=str(ckpt_dir),
+            ckpt_step=1,
+            use_lora=False,
+            no_save_optim=True,
+            no_load_optim=True,
+            no_load_rng=True,
+            save_total_limit=None,
+            start_rollout_id=None,
+        ),
+    )
+    checkpoint.save(actor, iteration=0)
+    with torch.no_grad():
+        model.block.proj.weight.to_local().zero_()
+    payload = checkpoint.load(actor)
+    assert payload is not None
+    checkpoint.finalize_load(actor, payload)
+    assert torch.equal(model.block.proj.weight.to_local(), expected), f"rank {rank} mismatch after DCP reload"
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl", device_id=torch.device("cuda", torch.cuda.current_device()))
+    backend = sys.argv[2] if len(sys.argv) > 2 else "nccl"
+    timeout = timedelta(minutes=42)
+    dist.init_process_group(backend, timeout=timeout, device_id=torch.device("cuda", torch.cuda.current_device()))
     mesh = init_device_mesh("cuda", (dist.get_world_size(),))
+    assert mesh.get_group() is dist.group.WORLD
+    isolated = isolate_from_default_group(mesh.get_group())
+    assert isolated is not dist.group.WORLD
+    assert group_timeout(isolated) == timeout
     rank, root = dist.get_rank(), Path(sys.argv[1])
     if rank == 0:
         save_checkpoint(root / "state")
@@ -66,9 +108,12 @@ def main():
         save_checkpoint(root / "rank1-only")
     dist.barrier()
     inputs = torch.ones(2, 3, device="cuda")
+    gpu_model = None
     for cpu_offload in (False, True):
         models, materialize_requests = load(mesh, root / "state", cpu_offload)
         assert materialize_requests == [False, False]
+        if not cpu_offload:
+            gpu_model = models["transformer"]
         for component, model in models.items():
             expected = saved_weight(component).float()
             assert torch.equal(model.block.proj.weight.to_local().cpu(), expected[2 * rank : 2 * rank + 2])
@@ -94,6 +139,8 @@ def main():
             assert "are seen on ranks [1] only" in str(error)
         else:
             raise AssertionError("rank1-only: expected a ValueError on every rank")
+    check_checkpoint_round_trip(gpu_model, root, rank)
+    assert group_timeout(init_gloo_group()) == timeout
     dist.barrier()
     if rank == 0:
         print("OK")

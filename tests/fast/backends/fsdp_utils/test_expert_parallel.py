@@ -21,7 +21,8 @@ def test_expert_parallel():
             "--nproc_per_node=4",
             str(Path(__file__).with_name("_expert_parallel_worker.py")),
         ],
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        # Keep CPU/Gloo DeviceMesh on dist.group.WORLD so full-world isolation is exercised even on GPU hosts.
+        env={**os.environ, "PYTHONUNBUFFERED": "1", "CUDA_VISIBLE_DEVICES": ""},
         capture_output=True,
         text=True,
         timeout=300,
