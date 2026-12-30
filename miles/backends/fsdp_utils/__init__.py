@@ -29,5 +29,3 @@ else:
     load_fsdp_args = _raise_import_error
 
 __all__ = ["load_fsdp_args", "FSDPTrainRayActor"]
-
-logging.getLogger().setLevel(logging.WARNING)

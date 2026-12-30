@@ -97,6 +97,10 @@ class BaseModelBackend(abc.ABC):
         """
         return None
 
+    def checkpoint_name(self, name: str) -> str:
+        """The name in ``safetensors_files`` of the model's state dict entry ``name``, one to one; by default the same."""
+        return name
+
     @abc.abstractmethod
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         raise NotImplementedError
@@ -166,6 +170,10 @@ class MilesModelBackend(BaseModelBackend):
     def safetensors_files(self, component: str, *, checkpoint_path: str) -> list[Path] | None:
         files = getattr(self._pkg.loading, "safetensors_files", None)
         return None if files is None else files(component, checkpoint_path=checkpoint_path)
+
+    def checkpoint_name(self, name: str) -> str:
+        checkpoint_name = getattr(self._pkg.loading, "checkpoint_name", None)
+        return name if checkpoint_name is None else checkpoint_name(name)
 
     def enable_gradient_checkpointing(self, model: torch.nn.Module) -> None:
         self._pkg.modeling.enable_gradient_checkpointing(model)

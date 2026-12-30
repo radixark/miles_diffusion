@@ -47,6 +47,8 @@ class CondKwargs:
     h3_reference_audio: torch.Tensor | None = None
     h3_reference_visual_timestep: float | None = None
     h3_reference_audio_timestep: float | None = None
+    # MAGI-2: the packed sequence's conditioning rows and per-row tags, as the rollout fed its DiT.
+    magi2_packed_sequence: dict | None = None
     # Krea2: joint text+image 3-axis RoPE coordinates (seq_len, 3).
     pos: torch.Tensor | None = None
     # Krea2: joint text+image key mask (seq_len,); None when every text token is valid.

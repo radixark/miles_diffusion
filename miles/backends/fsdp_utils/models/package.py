@@ -6,7 +6,8 @@ Each native model family is a Python package under ``models/native/<family>/`` w
     checkpoint_path=..., master_dtype=..., materialize_weights=...)``;
     distributed rank selection stays outside the package. Optional
     ``safetensors_files(component, checkpoint_path=...)``: the files every
-    rank reads its own shards from, as ``BaseModelBackend.safetensors_files``
+    rank reads its own shards from, as ``BaseModelBackend.safetensors_files``,
+    and ``checkpoint_name(name)`` if they name a tensor otherwise than the model
   - ``modeling`` — ``enable_gradient_checkpointing``,
     optional ``flash_attention_entrypoints`` / ``required_flash_kernel_label``,
     optional ``enable_attention_output_cache``

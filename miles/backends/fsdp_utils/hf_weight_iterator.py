@@ -64,7 +64,11 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
                 )
             hf_name = to_hf_name(name)
             expand = get_param_transform(hf_name, full, self.diffusion_model_family)
-            yield [(hf_name, full)] if expand is None else list(expand(hf_name, full, self.model))
+            unit = [(hf_name, full)] if expand is None else list(expand(hf_name, full, self.model))
+            # Nothing here outlives the unit: a whole layer's experts are tens of GiB, a few copies of which do not fit.
+            del full
+            yield unit
+            del unit
 
     def _iter_hf_adapter_units(self) -> Iterator[list[tuple[str, torch.Tensor]]]:
         """One unit per LoRA module: sglang-d's lora_merge applies its lora_A and lora_B as a pair."""
@@ -98,5 +102,8 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
 
     def _drain(self, pending: deque[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         while pending:
-            name, full = pending.popleft()
-            yield name, full.wait() if isinstance(full, AsyncCollectiveTensor) else full
+            yield _waited(*pending.popleft())
+
+
+def _waited(name: str, full: torch.Tensor) -> tuple[str, torch.Tensor]:
+    return name, full.wait() if isinstance(full, AsyncCollectiveTensor) else full

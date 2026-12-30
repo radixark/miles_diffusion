@@ -208,6 +208,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--offload-rollout-drop-weights",
+                action="store_true",
+                default=False,
+                help=(
+                    "While the engines sleep, free the trained modules' weights instead of copying them to host "
+                    "memory; the weight sync that follows every sleep rewrites them. Needs an sglang-diffusion with "
+                    "drop_weights on /release_memory_occupation; an older one ignores it and copies."
+                ),
+            )
+            parser.add_argument(
                 "--skip-train-actor-gc-collect",
                 action="store_true",
                 help=(
@@ -1280,6 +1290,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "this much, as the per-element KL between their Flow-GRPO SDE steps at noise level 0.8, is left out "
                 "of the loss while the update would push it further out. Logs the KL as train/art_step_kl and the "
                 "share of pairs left out as train/art_masked_frac.",
+            )
+            parser.add_argument(
+                "--diffusion-art-reference-mse-beta",
+                type=float,
+                default=0.0,
+                help="Weight of the MSE to the reference model's velocity (--ref-mode lora_base or ref) added to "
+                "every pair's loss under --loss-type art, also where the trust region masks the policy term. Logs "
+                "the MSE as train/art_reference_mse.",
             )
             parser.add_argument(
                 "--dmd2-critic-steps-per-rollout",
@@ -2576,6 +2594,26 @@ def validate_native_lora_args(args) -> None:
         )
 
 
+def validate_offload_rollout_drop_weights_args(args) -> None:
+    # A --debug-rollout-only run never puts its engines to sleep.
+    if not args.offload_rollout_drop_weights or args.debug_rollout_only:
+        return
+    if not args.offload_rollout:
+        raise ValueError(
+            "--offload-rollout-drop-weights changes how --offload-rollout frees the engines' weights: add it"
+        )
+    if rollout_skips_dit(args):
+        raise ValueError(
+            "--offload-rollout-drop-weights drops engine DiT weights between weight syncs, "
+            "which does not apply when --rollout-denoise-backend trainer skips loading the DiT"
+        )
+    if rollout_merges_lora(args):
+        raise ValueError(
+            "--offload-rollout-drop-weights needs a weight sync that rewrites every weight; this one sends the LoRA "
+            "adapters alone: drop --lora-ipc-weight-sync, or the flag"
+        )
+
+
 def validate_score_centering_args(args) -> None:
     """Score centering closes the Gaussian integral the stock flow-SDE step and its recorded log-probs define."""
     if not args.diffusion_score_centering:
@@ -2930,8 +2968,16 @@ def validate_art_args(args) -> None:
         raise ValueError(
             "--loss-type art takes v_old from the actor's weights; drop --use-ema and --rollout-weights ema"
         )
-    if args.ref_mode != "none":
-        raise ValueError("--loss-type art uses no reference model; drop --ref-mode and --diffusion-kl-beta")
+    if any(beta > 0 for beta in args.diffusion_kl_beta.values()):
+        raise ValueError("--loss-type art has no KL term; anchor it with --diffusion-art-reference-mse-beta")
+    reference_mse_beta = args.diffusion_art_reference_mse_beta
+    if not (math.isfinite(reference_mse_beta) and reference_mse_beta >= 0):
+        raise ValueError(f"--diffusion-art-reference-mse-beta must be finite and >= 0, got {reference_mse_beta}")
+    if (reference_mse_beta > 0) != (args.ref_mode != "none"):
+        raise ValueError(
+            "--diffusion-art-reference-mse-beta and --ref-mode (lora_base or ref) of --loss-type art go together, got "
+            f"{reference_mse_beta} and {args.ref_mode}"
+        )
     if args.diffusion_recompute_old_log_prob:
         raise ValueError(
             "--loss-type art always runs the pass that stores v_old; drop --diffusion-recompute-old-log-prob"
@@ -3582,6 +3628,7 @@ def miles_validate_args(args):
         args.offload_train = False
     if args.offload_rollout is None:
         args.offload_rollout = False
+    validate_offload_rollout_drop_weights_args(args)
 
     if args.hps_num_workers <= 0:
         raise ValueError(f"--hps-num-workers must be positive, got {args.hps_num_workers}")

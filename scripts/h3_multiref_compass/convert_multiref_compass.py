@@ -1,4 +1,4 @@
-"""Convert MultiRef-Compass to MiniMax H3 Ref2VA rollout rows.
+"""Convert MultiRef-Compass to MiniMax H3 Ref2VA rollout rows, or to MAGI-2's with a third argument ``magi2``.
 
 Usage:
     hf download --repo-type dataset zxhhhhhh/MultiRef-Compass \\
@@ -23,6 +23,8 @@ The benchmark cites a reference by its slot; H3 numbers references per type, in 
     board 4      @Video1                   ->  <Video 1>
                  @Image2 @Image3           ->  <Picture 1> <Picture 2>
 
+MAGI-2 numbers all of a request's references in one row: ref_1, ref_2, ref_3, the images first.
+
 A sample whose prompt cites a reference it does not carry is left out: at the pinned revision these are the 32
 samples citing @Audio1, a voice reference the release has no files for.
 
@@ -46,7 +48,7 @@ VIDEO_KEY = "reference_video_1"
 HANDLE = re.compile(r"@(Image|Video|Audio)(\d+)")
 
 
-def convert(sample: dict, dataset_dir_from_output: str) -> dict | None:
+def convert(sample: dict, dataset_dir_from_output: str, model: str = "h3") -> dict | None:
     """The sample's row, or None when its prompt cites a reference it does not carry."""
 
     def uri(key: str) -> str:
@@ -58,6 +60,9 @@ def convert(sample: dict, dataset_dir_from_output: str) -> dict | None:
     if sample[VIDEO_KEY]:
         tags["Video1"] = "<Video 1>"
         conditions.append({"type": "video", "uri": uri(VIDEO_KEY), "role": "reference"})
+    if model == "magi2":
+        # tags is in the order of conditions
+        tags = {handle: f"ref_{ordinal}" for ordinal, handle in enumerate(tags, 1)}
     cited = {kind + slot for kind, slot in HANDLE.findall(sample["prompt"])}
     if not cited <= tags.keys():
         return None
@@ -69,7 +74,7 @@ def convert(sample: dict, dataset_dir_from_output: str) -> dict | None:
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["h3"], ["magi2"]):
         sys.exit(__doc__)
     dataset_dir, output_dir = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve()
     samples = [json.loads(line) for line in (dataset_dir / "data/samples.jsonl").read_text().splitlines() if line]
@@ -77,7 +82,7 @@ def main() -> None:
 
     rows_by_board, dropped = collections.defaultdict(list), []
     for sample in samples:
-        row = convert(sample, dataset_dir_from_output)
+        row = convert(sample, dataset_dir_from_output, *sys.argv[3:])
         if row is None:
             dropped.append(sample["sample_id"])
         else:
