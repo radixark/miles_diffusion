@@ -9,6 +9,8 @@ from tests.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="stage-b-3-gpu-h200", labels=["fsdp"])
 
+import sys
+
 import pytest
 import torch
 
@@ -59,3 +61,7 @@ def test_rows_past_2_31_elements():
     expected, expected_gradient = output_and_gradient(eager_swiglu, gate_and_up[last], grad[last])
     assert torch.equal(out[last], expected)
     assert torch.equal(gradient[last], expected_gradient)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
