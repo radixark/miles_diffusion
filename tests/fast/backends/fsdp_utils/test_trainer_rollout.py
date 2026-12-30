@@ -434,12 +434,11 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     assert generic_ref.rollout_skips_dit is True
     assert generic_ref.rollout_vae_load_mode == "encoder_only"
 
-    # Text-only T2I skips both DiT and VAE on SGLang; Wan2.2 T2V and H3 T2VA support reward / eval decode.
-    t2i_no_decode = _base(
-        diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="none", eval_interval=None
-    )
-    validate_trainer_rollout_args(t2i_no_decode, QwenImageTrainPipelineConfig)
-    assert t2i_no_decode.rollout_vae_load_mode == "none"
+    # Qwen-Image T2I, Wan2.2 T2V, and H3 T2VA skip both DiT and VAE on SGLang and support reward / eval decode.
+    qwen = _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore", eval_interval=1)
+    validate_trainer_rollout_args(qwen, QwenImageTrainPipelineConfig)
+    assert qwen.rollout_skips_dit is True
+    assert qwen.rollout_vae_load_mode == "none"
     wan = _base(diffusion_task="t2v", diffusion_model_family="wan2_2", rm_type="pickscore")
     validate_trainer_rollout_args(wan, Wan2_2TrainPipelineConfig)
     assert wan.rollout_vae_load_mode == "none"
@@ -489,11 +488,6 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     with pytest.raises(ValueError, match="trainer-side VAE decoder"):
         validate_trainer_rollout_args(
             _base(diffusion_model_family="sd3", custom_rm_path="my.custom.rm"), H3TrainPipelineConfig
-        )
-    with pytest.raises(ValueError, match="trainer-side VAE decoder"):
-        validate_trainer_rollout_args(
-            _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore"),
-            QwenImageTrainPipelineConfig,
         )
     with pytest.raises(ValueError, match="trainer-side VAE decoder"):
         validate_trainer_rollout_args(_base(diffusion_model_family="sd3", eval_interval=1), H3TrainPipelineConfig)
@@ -654,10 +648,10 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
         registered_trainer_decoders,
     )
 
-    assert {"h3", "wan2_2"} <= set(registered_trainer_decoders())
+    assert {"h3", "qwen_image", "wan2_2"} <= set(registered_trainer_decoders())
     assert has_trainer_decoder("h3") is True
+    assert has_trainer_decoder("qwen_image") is True
     assert has_trainer_decoder("wan2_2") is True
-    assert has_trainer_decoder("qwen_image") is False
     assert has_trainer_decoder("nonexistent_family") is False
 
     events: list[tuple] = []
@@ -726,6 +720,76 @@ def test_decoder_hub_registry_and_batch_offload_lifecycle():
     with pytest.raises(RuntimeError, match="boom"):
         failing.decode_batch([(t0, {}), (t1, {})], device=torch.device("cpu"), video_dtype="fp32")
     assert events[-1] == ("move", "cpu", True)
+
+
+def test_qwen_image_trainer_decoder_unpack_patch_grid_and_decode():
+    from miles.backends.fsdp_utils.decoder_hub.qwen_image import (
+        QwenImageTrainerDecoder,
+        _resolve_patch_grid,
+        _unpack_qwen_image_latents,
+    )
+
+    # 2x3 patch grid -> 4x6 latent spatial dims, 16 channels -> 64 packed channels.
+    raw = torch.arange(1 * 16 * 1 * 4 * 6, dtype=torch.float32).reshape(1, 16, 1, 4, 6)
+    packed = raw.view(1, 16, 2, 2, 3, 2).permute(0, 2, 4, 1, 3, 5).reshape(6, 64)
+    unpacked = _unpack_qwen_image_latents(packed, patch_h=2, patch_w=3)
+    assert torch.equal(unpacked, raw)
+
+    uncut = torch.tensor([1.0, 0.0])
+    task_with_shapes = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": packed},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(img_shapes=[[(1, 32, 48)]])),
+        height=1024,
+        width=1024,
+    )
+    assert _resolve_patch_grid(task_with_shapes, Namespace(diffusion_height=512, diffusion_width=512)) == (32, 48)
+
+    task_fallback = TrainerRolloutTask(
+        sample_index=1,
+        seed=0,
+        initial_latents={"visual": packed},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+        height=512,
+        width=768,
+    )
+    assert _resolve_patch_grid(task_fallback, Namespace(diffusion_height=256, diffusion_width=256)) == (32, 48)
+
+    seen_latents: list[torch.Tensor] = []
+
+    class _FakeQwenVae:
+        dtype = torch.float32
+
+        def decode(self, z: torch.Tensor, return_dict: bool = False):
+            assert return_dict is False
+            seen_latents.append(z.clone())
+            return (torch.full((1, 3, 1, 32, 48), 0.5, dtype=torch.float32),)
+
+    dec = QwenImageTrainerDecoder(Namespace(primary_stream="visual", diffusion_height=32, diffusion_width=48))
+    dec._vae = _FakeQwenVae()
+    dec._latents_mean = torch.tensor([1.0, -1.0]).view(1, 2, 1, 1, 1)
+    dec._latents_std = torch.tensor([2.0, 4.0]).view(1, 2, 1, 1, 1)
+
+    packed_2ch = torch.ones(2 * 3, 2 * 4, dtype=torch.float32)
+    task_decode = TrainerRolloutTask(
+        sample_index=2,
+        seed=0,
+        initial_latents={"visual": packed_2ch},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(img_shapes=[[(1, 2, 3)]])),
+    )
+    media = dec.decode_one(task_decode, {"visual": packed_2ch}, device=torch.device("cpu"), decode_audio=False)
+    assert len(seen_latents) == 1 and seen_latents[0].shape == (1, 2, 1, 4, 6)
+    assert torch.allclose(seen_latents[0][0, 0], torch.full((1, 4, 6), 3.0))
+    assert torch.allclose(seen_latents[0][0, 1], torch.full((1, 4, 6), 3.0))
+    assert media.visual.shape == (3, 1, 32, 48)
+    assert torch.allclose(media.visual, torch.full((3, 1, 32, 48), 0.75))
 
 
 def test_wan2_2_trainer_decoder_denormalizes_and_clamps():
