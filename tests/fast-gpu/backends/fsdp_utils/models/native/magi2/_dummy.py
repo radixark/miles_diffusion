@@ -59,6 +59,18 @@ def sglang_config(config=CONFIG):
     )
 
 
+def released_config(config):
+    """``config``, ``Magi2Transformer``'s arguments, as the release's config.json names them."""
+    if unknown := set(config) - set(loading.CONFIG_ARGUMENTS.values()):
+        raise ValueError(f"the release's config.json has no entry for {sorted(unknown)}")
+    released = {}
+    for key, argument in loading.CONFIG_ARGUMENTS.items():
+        if argument in config:
+            section, _, name = key.rpartition(".")
+            (released.setdefault(section, {}) if section else released)[name] = config[argument]
+    return released
+
+
 def save_checkpoint(folder, config=CONFIG):
     """Write ``<folder>/transformer`` with ``config`` and random weights in the release's dtypes."""
     torch.manual_seed(0)
@@ -81,7 +93,7 @@ def save_checkpoint(folder, config=CONFIG):
     save_file(state, component / "model.safetensors")
     index = {"weight_map": dict.fromkeys(state, "model.safetensors")}
     (component / "model.safetensors.index.json").write_text(json.dumps(index))
-    (component / "config.json").write_text(json.dumps(config))
+    (component / "config.json").write_text(json.dumps(released_config(config)))
 
 
 def packed_inputs(
