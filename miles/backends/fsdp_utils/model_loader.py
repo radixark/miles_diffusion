@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import warnings
 from argparse import Namespace
@@ -13,7 +14,12 @@ from torch.distributed.tensor import Shard
 from . import checkpoint
 from .device_move import move_model
 from .expert_parallel import StackedExperts, split_experts
-from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
+from .mixed_precision import (
+    compile_param_dtype_maps,
+    parse_dtype_from_str,
+    resolve_param_dtype_overrides,
+    store_frozen_params_in_forward_dtype,
+)
 from .models import native_lora
 from .sequence_parallel.plan import apply_sequence_parallel
 
@@ -68,7 +74,10 @@ def load_fsdp_models(
                 )
         if adds_native_adapters:
             model = native_lora.get_native_lora_model(
-                model, lora_config_from_args(args, train_pipeline_config), dtype=master_dtype
+                model,
+                lora_config_from_args(args, train_pipeline_config),
+                dtype=master_dtype,
+                merged_forward=args.lora_forward == "merged",
             )
             if dist.get_rank() == 0:
                 model.print_trainable_parameters()
@@ -90,6 +99,22 @@ def load_fsdp_models(
                 )
             logger.info(f"FSDP: {component} weights of {checkpoint_path}: {source}")
         parallel_plan = model_backend.fsdp_parallel_plan(model)
+        if adapter_patterns := native_lora.adapter_param_dtype_patterns(model):
+            # the sync merges into the weight in the forward dtype; a weight the family keeps in another would differ
+            forward_dtype = parse_dtype_from_str(args.diffusion_forward_dtype)
+            dtype_by_param = resolve_param_dtype_overrides(model, parallel_plan.param_dtype_patterns)
+            adapted_names = native_lora.adapted_modules_by_weight_name(model)
+            if kept := [
+                name
+                for name, module in adapted_names.items()
+                if dtype_by_param.get(module.weight, forward_dtype) != forward_dtype
+            ]:
+                raise ValueError(
+                    f"--lora-forward merged runs on weights the forward reads in --diffusion-forward-dtype, but "
+                    f"{type(model).__name__} keeps {kept[:3]} in another: drop them from --lora-target-modules"
+                )
+            patterns = {**parallel_plan.param_dtype_patterns, **adapter_patterns}
+            parallel_plan = dataclasses.replace(parallel_plan, param_dtype_patterns=patterns)
         # A full-parameter trained model is left alone: its checkpoints and weight sync read every parameter.
         if args.fsdp_frozen_params_in_forward_dtype and (use_lora or not trainable):
             store_frozen_params_in_forward_dtype(

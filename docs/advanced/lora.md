@@ -97,14 +97,16 @@ PEFT's interface: `get_native_lora_model(model, LoraConfig)` as `get_peft_model`
 adapters named `<module>.lora_A.weight` / `<module>.lora_B.weight` as in PEFT's
 saved adapters, and `model.disable_adapter()`. Every plain `nn.Linear` or `GroupedLinear` (one weight
 per group of rows, as experts or modalities) that `--lora-target-modules` names
-gets an adapter, stacked over the groups for a `GroupedLinear`. The forward adds the low-rank update
-without merging it; every rank reads its own shards of the base, and the
-adapters are split with the weights they adapt, experts included. It syncs by
-train-side merge only, in float32 rounded once, `--update-weight-buffer-size` of
-temporaries at a time, so it needs `--colocate` without `--lora-ipc-weight-sync`;
-it reads no PEFT adapter and initializes with `gaussian` or `kaiming-uniform`. On a
-`GroupedLinear`, `--lora-rank` is a multiple of 8. With `--expert-parallel-size` above 1,
-it is also a multiple of `--expert-fsdp-size`, whatever the targets.
+gets an adapter, stacked over the groups for a `GroupedLinear`. With `--lora-forward unmerged`
+(the default) the forward adds the low-rank update to the module's output. With `--lora-forward merged`
+it runs on the weight with the adapter merged in, the weight the sync sends the rollout; this costs a merge
+per weight per forward and keeps each merged weight for the backward, so it needs `--gradient-checkpointing`,
+and it refuses a target the family's parallel plan keeps in another dtype than the forward's. Every rank
+reads its own shards of the base, and the adapters are split with the weights they adapt, experts included.
+It syncs by train-side merge only, in float32 rounded once, `--update-weight-buffer-size` of temporaries at
+a time, so it needs `--colocate` without `--lora-ipc-weight-sync`; it reads no PEFT adapter and initializes
+with `gaussian` or `kaiming-uniform`. On a `GroupedLinear`, `--lora-rank` is a multiple of 8. With
+`--expert-parallel-size` above 1, it is also a multiple of `--expert-fsdp-size`, whatever the targets.
 
 ### NCCL sync (no `--colocate`)
 

@@ -1589,6 +1589,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--lora-forward",
+                choices=["unmerged", "merged"],
+                default="unmerged",
+                help=(
+                    "Native LoRA's forward: unmerged adds each adapter's low-rank update to its module's output; merged "
+                    "runs on the weight with the adapter merged in, as the weight sync sends it to the rollout, at the "
+                    "cost of a merge per weight per forward and the merged weight kept for the backward (needs "
+                    "--gradient-checkpointing)."
+                ),
+            )
+            parser.add_argument(
                 "--lora-ipc-weight-sync",
                 action="store_true",
                 default=False,
@@ -2378,8 +2389,17 @@ NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
 
 def validate_native_lora_args(args) -> None:
     """Native LoRA syncs the weights with its adapters merged in, and reads no PEFT adapter."""
-    if not args.use_lora or args.lora_implementation != "native":
+    if not args.use_lora:
         return
+    if args.lora_implementation != "native":
+        if args.lora_forward == "merged":
+            raise ValueError("--lora-forward merged is native LoRA's; PEFT runs its own forward: drop the flag")
+        return
+    if args.lora_forward == "merged" and not args.gradient_checkpointing:
+        raise ValueError(
+            "--lora-forward merged keeps each merged weight, whole, for the backward: add --gradient-checkpointing, "
+            "which keeps one checkpointed block's at a time"
+        )
     if rollout_merges_lora(args):
         raise ValueError(
             "native LoRA (the family's TrainPipelineConfig) syncs the weights with its adapters merged in, which a "

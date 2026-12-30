@@ -210,7 +210,12 @@ def test_native_lora_reads_the_base_on_every_rank_and_values_the_adapters_after(
         use_lora=True,
         lora_implementation="native",
         lora_settings=dict(
-            lora_rank=2, lora_alpha=2, lora_target_modules=["proj"], lora_init_weights="gaussian", seed=0
+            lora_rank=2,
+            lora_alpha=2,
+            lora_target_modules=["proj"],
+            lora_init_weights="gaussian",
+            seed=0,
+            lora_forward="unmerged",
         ),
         trainable=True,
     )

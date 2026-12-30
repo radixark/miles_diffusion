@@ -396,6 +396,7 @@ Every one takes a dotted path.
 | `--lora-adapter-path` | str+ | – | PEFT adapter directories the actor continues from, one per `--update-weight-target-module` entry, in order; `--lora-rank` / `--lora-alpha` must match their configs. |
 | `--lora-target-modules` | str+ | – | Defaults per model family. |
 | `--lora-init-weights` | str | `gaussian` | `kaiming-uniform` maps to PEFT's default; other PEFT schemes pass through. Native LoRA takes `gaussian` or `kaiming-uniform` only. |
+| `--lora-forward` | str | `unmerged` | Native LoRA only. `unmerged` adds each adapter's low-rank update to its module's output; `merged` runs on the weight with the adapter merged in, the weight the sync sends the rollout, at the cost of a merge per weight per forward and the merged weight kept for the backward; needs `--gradient-checkpointing`. |
 | `--lora-ipc-weight-sync` | flag | off | Push only `lora_A`/`lora_B` over CUDA IPC and let the rollout merge them (`weight_update_mode=lora_merge`); without it, the trainer merges LoRA into the base weights and pushes full weights. Requires `--use-lora`, and `--colocate` whenever weights are synced (not under `--train-only` / `--debug-rollout-only`). Without `--colocate`, LoRA always pushes `lora_A`/`lora_B` over NCCL for the rollout to merge. |
 
 ### EMA

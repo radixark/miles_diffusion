@@ -5,6 +5,7 @@
     a PEFT adapter for the actor, reference, teacher --> ValueError
     split experts whose expert_fsdp does not divide the rank --> ValueError
     an init that is not gaussian / kaiming-uniform --> ValueError
+    a merged forward under PEFT, or without gradient checkpointing --> ValueError
     PEFT                                           --> none of these checks
 """
 
@@ -35,6 +36,8 @@ def make_args(**overrides):
         ref_load=None,
         teacher_load=None,
         lora_rank=16,
+        lora_forward="unmerged",
+        gradient_checkpointing=False,
         expert_parallel_size=1,
         expert_fsdp_size=1,
     )
@@ -78,6 +81,14 @@ def test_split_experts_shard_the_rank_of_their_adapters(expert_fsdp_size, accept
     else:
         with pytest.raises(ValueError, match="multiple of --expert-fsdp-size 32"):
             validate_native_lora_args(args)
+
+
+def test_a_merged_forward_is_native_loras_alone_and_checkpoints_its_blocks():
+    with pytest.raises(ValueError, match="--lora-forward merged is native LoRA's"):
+        validate_native_lora_args(make_args(lora_implementation="peft", lora_forward="merged"))
+    with pytest.raises(ValueError, match="add --gradient-checkpointing"):
+        validate_native_lora_args(make_args(lora_forward="merged"))
+    validate_native_lora_args(make_args(lora_forward="merged", gradient_checkpointing=True))
 
 
 def test_peft_is_left_to_its_own_checks():

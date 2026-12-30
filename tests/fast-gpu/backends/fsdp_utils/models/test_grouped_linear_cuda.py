@@ -1,6 +1,7 @@
 """GroupedLinear on the CUDA kernel it runs in training: bf16, an adapter, groups without rows, and the group limit.
 
     bf16, rank 8 or 16, empty groups first, middle, last --> the fp32 per-group linear plus update, forward and backward
+    a merged forward under bf16 autocast             --> the merged weight's output, bit for bit
     more groups than one torch._grouped_mm call takes --> split, the per-group values; the kernel refuses that many
 """
 
@@ -14,7 +15,7 @@ import pytest
 import torch
 
 from miles.backends.fsdp_utils.models.grouped_linear import MAX_GROUPS_PER_CALL, GroupedLinear
-from miles.backends.fsdp_utils.models.native_lora import LoraWeight
+from miles.backends.fsdp_utils.models.native_lora import LoraWeight, merge_adapter_into_weight
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
 
@@ -62,6 +63,28 @@ def test_bf16_groups_with_an_adapter_and_empty_groups_match_the_fp32_per_group_l
     expected.backward(grad)
     assert_close_in_bf16(rows.grad.float(), reference_rows.grad.float())
     assert module.lora_A.weight.grad is not None and module.lora_B.weight.grad is not None
+
+
+def test_a_merged_forward_under_autocast_runs_on_the_merged_weight():
+    """Autocast would run the forward's merge in bf16 and the sync's in float32: the rollout would get another weight."""
+    module = make_module(5, 64, 32, rank=8)
+    module.lora_A.weight.data, module.lora_B.weight.data = module.lora_A.weight.float(), module.lora_B.weight.float()
+    module.lora_merged_forward = True
+    rows_per_group = torch.tensor([3, 0, 6, 4, 3], device="cuda")
+    rows = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = module(rows, rows_per_group)
+    merged = merge_adapter_into_weight(
+        module.weight,
+        module.lora_A.weight,
+        module.lora_B.weight,
+        module.lora_scaling,
+        dtype=torch.bfloat16,
+        max_bytes=1,
+    )
+    reference = GroupedLinear(5, 64, 32).cuda().to(torch.bfloat16)
+    reference.weight.data = merged
+    assert torch.equal(out, reference(rows, rows_per_group))
 
 
 def test_more_groups_than_one_kernel_call_takes_are_split():
