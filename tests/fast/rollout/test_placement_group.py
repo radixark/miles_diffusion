@@ -21,6 +21,7 @@ def _args(**overrides):
         colocate=False,
         train_only=True,
         debug_rollout_only=False,
+        rollout_denoise_backend="engine",
     )
     values.update(overrides)
     return Namespace(**values)
