@@ -35,6 +35,37 @@ def tensor_dtype(name: str, master_dtype: torch.dtype) -> torch.dtype:
     return torch.float32 if fp32 else master_dtype
 
 
+def _parse_magi2_config(raw: dict) -> dict:
+    """Map either the released HF config.json schema or flat Magi2Transformer kwargs."""
+    if not raw or ("moe_config" not in raw and "num_heads_q" not in raw):
+        return raw
+    moe = raw.get("moe_config") or {}
+    mhc = raw.get("mhc_config") or {}
+    mapped = {
+        "num_layers": raw.get("num_layers", 40),
+        "hidden_size": raw.get("hidden_size", 6144),
+        "num_heads": raw.get("num_heads_q", raw.get("num_heads", 64)),
+        "num_kv_heads": raw.get("num_heads_kv", raw.get("num_kv_heads", 8)),
+        "head_dim": raw.get("head_dim", 128),
+        "num_streams": mhc.get("num_stream", raw.get("num_streams", 4)),
+        "intermediate_size": raw.get("intermediate_size", 16384),
+        "modality_layers": tuple(raw.get("mm_layers", (0, 1, 38, 39))),
+        "moe_layers": tuple(moe.get("moe_layers", tuple(range(2, 38)))),
+        "moe_dim": moe.get("split_merge_intermediate_size", 8192),
+        "num_moe_heads": moe.get("num_heads", 16),
+        "experts_per_head": moe.get("num_experts", 256),
+        "top_k": moe.get("top_k", 8),
+        "route_scale": moe.get("route_scale", 5.16),
+        "expert_intermediate_size": moe.get("expert_intermediate_size", 2048),
+        "shared_expert_intermediate_size": moe.get("shared_expert_intermediate_size", 2048),
+        "modality_expert_intermediate_size": moe.get("modality_specific_expert_intermediate_size", 2048),
+        "video_channels": raw.get("video_in_channels", 48),
+        "audio_channels": raw.get("audio_in_channels", 64),
+        "text_channels": raw.get("text_in_channels", 5120),
+    }
+    return mapped
+
+
 def load_component(
     component: str,
     *,
@@ -47,7 +78,7 @@ def load_component(
     A ``config.json`` in the folder gives ``Magi2Transformer``'s arguments; without one it has the released sizes.
     """
     config_file = Path(checkpoint_path) / component / "config.json"
-    config = json.loads(config_file.read_text()) if config_file.is_file() else {}
+    config = _parse_magi2_config(json.loads(config_file.read_text())) if config_file.is_file() else {}
     # No initialization: the weights come from the files, here or in the per-rank read.
     with init_empty_weights(include_buffers=False):
         model = Magi2Transformer(**config)
