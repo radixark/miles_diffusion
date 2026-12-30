@@ -3,10 +3,13 @@ from collections import deque
 from collections.abc import Iterator
 
 import torch
+from peft.tuners.lora import LoraLayer
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from miles.backends.fsdp_utils.adaptations import get_param_transform
 from miles.backends.fsdp_utils.dtensor import gather_full_param
+from miles.backends.fsdp_utils.mixed_precision import parse_dtype_from_str
+from miles.backends.fsdp_utils.models.native_lora import adapted_modules_by_weight_name, merge_adapter_into_weight
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 
@@ -32,9 +35,10 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
         self._lora_by_base_weight: dict[str, tuple] = {
             f"{name}.base_layer.weight": (module.lora_A[adapter], module.lora_B[adapter], module.scaling[adapter])
             for name, module in self.model.named_modules()
-            if hasattr(module, "lora_A") and hasattr(module, "lora_B")
+            if isinstance(module, LoraLayer)
             for adapter in module.lora_A
         }
+        self._native_lora_modules_by_weight_name = adapted_modules_by_weight_name(self.model)
 
     def _iter_hf_param_units(self) -> Iterator[list[tuple[str, torch.Tensor]]]:
         weights = ((name, param) for name, param in self.model.state_dict().items() if "lora_" not in name)
@@ -44,6 +48,20 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
                 # one delta resident at a time: all of Qwen-Image's deltas at once take tens of GB
                 delta = gather_full_param(lora_B.weight) @ gather_full_param(lora_A.weight) * scaling
                 full = full + delta.to(full.dtype)
+            elif name in self._native_lora_modules_by_weight_name:
+                module = self._native_lora_modules_by_weight_name[name]
+                full = merge_adapter_into_weight(
+                    full,
+                    gather_full_param(module.lora_A.weight),
+                    gather_full_param(module.lora_B.weight),
+                    module.lora_scaling,
+                    dtype=(
+                        parse_dtype_from_str(self.args.diffusion_forward_dtype)
+                        if module.lora_merged_forward
+                        else full.dtype
+                    ),
+                    max_bytes=self.args.update_weight_buffer_size,
+                )
             hf_name = to_hf_name(name)
             expand = get_param_transform(hf_name, full, self.diffusion_model_family)
             yield [(hf_name, full)] if expand is None else list(expand(hf_name, full, self.model))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import warnings
 from argparse import Namespace
@@ -7,12 +8,19 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
 from torch.distributed.tensor import Shard
 
 from . import checkpoint
 from .device_move import move_model
 from .expert_parallel import StackedExperts, split_experts
-from .mixed_precision import compile_param_dtype_maps, parse_dtype_from_str, store_frozen_params_in_forward_dtype
+from .mixed_precision import (
+    compile_param_dtype_maps,
+    parse_dtype_from_str,
+    resolve_param_dtype_overrides,
+    store_frozen_params_in_forward_dtype,
+)
+from .models import native_lora
 from .sequence_parallel.plan import apply_sequence_parallel
 
 logger = logging.getLogger(__name__)
@@ -32,13 +40,15 @@ def load_fsdp_models(
     models = {}
     for module_index, module_name in enumerate(args.update_weight_target_modules):
         component = args.hf_checkpoint_components[module_name]
-        # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
         use_lora = lora_adapter_paths is not None or (trainable and args.use_lora)
+        adds_native_adapters = trainable and args.use_lora and args.lora_implementation == "native"
+        # PEFT draws its adapters from the base at hand, so rank 0 loads and broadcasts; native ones after sharding
+        reads_files = not use_lora or adds_native_adapters
         safetensors_files = (
-            None if use_lora else model_backend.safetensors_files(component, checkpoint_path=checkpoint_path)
+            model_backend.safetensors_files(component, checkpoint_path=checkpoint_path) if reads_files else None
         )
         # Decided before building, on every rank alike: ranks that see the files while others do not raise together.
-        if not use_lora and not checkpoint.holds_on_every_rank(
+        if reads_files and not checkpoint.holds_on_every_rank(
             safetensors_files is not None,
             what=f"the safetensors files of {component} under {checkpoint_path} are seen",
         ):
@@ -62,7 +72,16 @@ def load_fsdp_models(
                 model_backend.enable_attention_output_cache(
                     model, max_nbytes=int(args.gradient_checkpointing_attention_output_cache_gib * 2**30)
                 )
-        if lora_adapter_paths is not None:
+        if adds_native_adapters:
+            model = native_lora.get_native_lora_model(
+                model,
+                lora_config_from_args(args, train_pipeline_config),
+                dtype=master_dtype,
+                merged_forward=args.lora_forward == "merged",
+            )
+            if dist.get_rank() == 0:
+                model.print_trainable_parameters()
+        elif lora_adapter_paths is not None:
             model = load_lora_adapter(model, lora_adapter_paths[module_index], trainable=trainable)
         elif trainable and args.use_lora:
             model = apply_lora(model, args, train_pipeline_config)
@@ -80,6 +99,22 @@ def load_fsdp_models(
                 )
             logger.info(f"FSDP: {component} weights of {checkpoint_path}: {source}")
         parallel_plan = model_backend.fsdp_parallel_plan(model)
+        if adapter_patterns := native_lora.adapter_param_dtype_patterns(model):
+            # the sync merges into the weight in the forward dtype; a weight the family keeps in another would differ
+            forward_dtype = parse_dtype_from_str(args.diffusion_forward_dtype)
+            dtype_by_param = resolve_param_dtype_overrides(model, parallel_plan.param_dtype_patterns)
+            adapted_names = native_lora.adapted_modules_by_weight_name(model)
+            if kept := [
+                name
+                for name, module in adapted_names.items()
+                if dtype_by_param.get(module.weight, forward_dtype) != forward_dtype
+            ]:
+                raise ValueError(
+                    f"--lora-forward merged runs on weights the forward reads in --diffusion-forward-dtype, but "
+                    f"{type(model).__name__} keeps {kept[:3]} in another: drop them from --lora-target-modules"
+                )
+            patterns = {**parallel_plan.param_dtype_patterns, **adapter_patterns}
+            parallel_plan = dataclasses.replace(parallel_plan, param_dtype_patterns=patterns)
         # A full-parameter trained model is left alone: its checkpoints and weight sync read every parameter.
         if args.fsdp_frozen_params_in_forward_dtype and (use_lora or not trainable):
             store_frozen_params_in_forward_dtype(
@@ -100,6 +135,8 @@ def load_fsdp_models(
         else:
             checkpoint.broadcast_full_state_to_fsdp(model, full_state, cpu_offload=cpu_offload)
         del full_state
+        if adds_native_adapters:
+            native_lora.init_adapters(model, seed=args.seed)
         if parallel_state.get_optional_mesh("sp") is not None:
             apply_sequence_parallel(
                 model,
@@ -155,8 +192,6 @@ def model_init_context(*, materialize_weights: bool):
 
 
 def load_lora_adapter(model, adapter_path: str, *, trainable: bool):
-    from peft import PeftConfig, PeftModel, get_peft_model
-
     if dist.get_rank() == 0:
         return PeftModel.from_pretrained(model, adapter_path, is_trainable=trainable, autocast_adapter_dtype=False)
     config = PeftConfig.from_pretrained(adapter_path)
@@ -164,26 +199,27 @@ def load_lora_adapter(model, adapter_path: str, *, trainable: bool):
     return get_peft_model(model, config, low_cpu_mem_usage=True, autocast_adapter_dtype=False)
 
 
-def apply_lora(model: torch.nn.Module, args: Namespace, train_pipeline_config) -> torch.nn.Module:
-    """Apply PEFT LoRA, leaving non-rank0 adapters uninitialized on meta."""
-    from peft import LoraConfig, get_peft_model
-
-    on_meta = dist.get_rank() != 0
-    # Per-model fallback when --lora-target-modules is unset (runtime inference: depends on loaded pipeline).
-    targets = args.lora_target_modules or train_pipeline_config.lora_target_modules
+def lora_config_from_args(args: Namespace, train_pipeline_config):
+    """The ``LoraConfig`` of ``--lora-*``, for PEFT and native LoRA alike."""
     init_lora_weight = args.lora_init_weights
     if init_lora_weight == "kaiming-uniform":
         init_lora_weight = True  # namely kaiming-uniform
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=args.lora_rank,
-            lora_alpha=args.lora_alpha,
-            target_modules=targets,
-            init_lora_weights=False if on_meta else init_lora_weight,
-        ),
-        low_cpu_mem_usage=on_meta,
+    return LoraConfig(
+        r=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        # Per-model fallback when --lora-target-modules is unset (runtime inference: depends on loaded pipeline).
+        target_modules=args.lora_target_modules or train_pipeline_config.lora_target_modules,
+        init_lora_weights=init_lora_weight,
     )
+
+
+def apply_lora(model: torch.nn.Module, args: Namespace, train_pipeline_config) -> torch.nn.Module:
+    """Apply PEFT LoRA, leaving non-rank0 adapters uninitialized on meta."""
+    on_meta = dist.get_rank() != 0
+    config = lora_config_from_args(args, train_pipeline_config)
+    if on_meta:
+        config.init_lora_weights = False
+    model = get_peft_model(model, config, low_cpu_mem_usage=on_meta)
     if dist.get_rank() == 0:
         model.print_trainable_parameters()
     return model

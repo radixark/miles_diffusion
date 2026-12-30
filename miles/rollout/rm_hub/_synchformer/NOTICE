@@ -1,0 +1,53 @@
+Vendored Synchformer model code
+===============================
+
+All .py files except hf_src/modeling_ast.py, vit_helper.py and video_model_builder.py
+    Copyright (c) 2024 Sony Research Inc.
+    From hkchengrex/av-benchmark (av_bench/synchformer, commit
+    f351b9a6fc6abde746d5f8e1d4c47c883319cb41), licensed under the MIT License;
+    only the package-relative imports differ. __init__.py and hf_src/__init__.py
+    are local: they export Synchformer and make hf_src a package.
+    The full text is in LICENSE. The model is Synchformer by Vladimir Iashin,
+    also MIT licensed; that license text follows.
+
+vit_helper.py, video_model_builder.py
+    Copyright (c) Facebook, Inc. and its affiliates; Copyright 2020 Ross Wightman.
+    Motionformer model code (facebookresearch/Motionformer) as av-benchmark ships
+    it. Motionformer states that the majority of its work is licensed under
+    Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0),
+    with the pytorch-image-models portions under the Apache License 2.0: these
+    two files are NON-COMMERCIAL. The Synchformer weights the reward downloads
+    (hkchengrex/MMAudio) are listed as CC BY-NC 4.0 as well.
+
+divided_224_16x4.yaml
+    MotionFormer config, from av-benchmark at the same commit (originally
+    v-iashin/Synchformer, MIT License, below). motionformer.py would download it
+    (utils.py) if it were missing; utils.py is kept so motionformer.py stays
+    verbatim.
+
+hf_src/modeling_ast.py
+    Copyright 2022 MIT and The HuggingFace Inc. team, licensed under the
+    Apache License, Version 2.0 (see the file header). Modified: the call to
+    PreTrainedModel.get_head_mask, which transformers 5 removed, is dropped.
+
+MIT License
+
+Copyright (c) 2024 Vladimir Iashin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

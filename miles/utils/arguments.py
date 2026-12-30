@@ -447,11 +447,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--video-fps",
                 "--diffusion-fps",
                 type=float,
                 default=None,
-                help="Video fps for rollout, also the fps logged and saved media play at (8 when unset); "
-                "None for image models.",
+                help="The fps the video renders at, sent to the engine; rewards read the video by it and saved media "
+                "play at it. Defaults to the model family's (its TrainPipelineConfig.default_video_fps).",
             )
             parser.add_argument(
                 "--diffusion-output-num-frames",
@@ -1610,6 +1611,17 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--lora-forward",
+                choices=["unmerged", "merged"],
+                default="unmerged",
+                help=(
+                    "Native LoRA's forward: unmerged adds each adapter's low-rank update to its module's output; merged "
+                    "runs on the weight with the adapter merged in, as the weight sync sends it to the rollout, at the "
+                    "cost of a merge per weight per forward and the merged weight kept for the backward (needs "
+                    "--gradient-checkpointing)."
+                ),
+            )
+            parser.add_argument(
                 "--lora-ipc-weight-sync",
                 action="store_true",
                 default=False,
@@ -1787,7 +1799,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
-                    "clap / dover / audiobox / custom_api / openai_api / none), a real-weighted linear combination "
+                    "clap / dover / audiobox / videoalign / desync / imagebind / custom_api / openai_api / none), a real-weighted linear combination "
                     "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
                     "'1.0*pickscore-0.2*ocr' for penalty terms), or per-view assignments under --stream-mode "
                     "separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and "
@@ -2104,6 +2116,115 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default="pq",
                 help="AudioBox Aesthetics axis to optimize: production quality / complexity, content enjoyment / usefulness.",
             )
+            parser.add_argument(
+                "--videoalign-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray VideoAlign actors used when --rm-type videoalign.",
+            )
+            parser.add_argument(
+                "--videoalign-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per VideoAlign actor when reward is not colocated.",
+            )
+            parser.add_argument(
+                "--videoalign-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat VideoAlign actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--videoalign-batch-size",
+                type=int,
+                default=4,
+                help="Videos per VideoAlign actor call, embedded in one forward.",
+            )
+            parser.add_argument(
+                "--videoalign-model-path",
+                type=str,
+                default="Qwen/Qwen2-VL-2B-Instruct",
+                help=(
+                    "Qwen2-VL-2B-Instruct config and processor for --rm-type videoalign: a Hugging Face repo or a "
+                    "local path. The default repo loads at the revision the reward was checked against."
+                ),
+            )
+            parser.add_argument(
+                "--videoalign-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local VideoReward model.pth; otherwise download it from KwaiVGI/VideoReward.",
+            )
+            parser.add_argument(
+                "--videoalign-score-type",
+                choices=["overall", "vq", "mq", "ta"],
+                default="overall",
+                help="VideoAlign score to optimize: visual quality, motion quality, text alignment, or their sum.",
+            )
+
+            parser.add_argument(
+                "--desync-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray DeSync actors used when --rm-type desync.",
+            )
+            parser.add_argument(
+                "--desync-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per DeSync actor when the reward is not colocated. "
+                "Use a fractional value below 1.0 to share a GPU with other reward models.",
+            )
+            parser.add_argument(
+                "--desync-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat DeSync actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--desync-batch-size",
+                type=int,
+                default=8,
+                help="Samples scored per DeSync actor call.",
+            )
+            parser.add_argument(
+                "--desync-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local synchformer_state_dict.pth; otherwise download it from hkchengrex/MMAudio.",
+            )
+
+            parser.add_argument(
+                "--imagebind-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray ImageBind actors used when --rm-type imagebind.",
+            )
+            parser.add_argument(
+                "--imagebind-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per ImageBind actor when the reward is not colocated. "
+                "Use a fractional value below 1.0 to share a GPU with other reward models.",
+            )
+            parser.add_argument(
+                "--imagebind-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat ImageBind actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--imagebind-batch-size",
+                type=int,
+                default=8,
+                help="Samples scored per ImageBind actor call, embedded in one forward.",
+            )
+            parser.add_argument(
+                "--imagebind-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local imagebind_huge.pth; otherwise download the official checkpoint.",
+            )
 
             parser.add_argument(
                 "--rm-url",
@@ -2414,6 +2535,47 @@ def rollout_merges_lora(args) -> bool:
     )
 
 
+NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
+
+
+def validate_native_lora_args(args) -> None:
+    """Native LoRA syncs the weights with its adapters merged in, and reads no PEFT adapter."""
+    if not args.use_lora:
+        return
+    if args.lora_implementation != "native":
+        if args.lora_forward == "merged":
+            raise ValueError("--lora-forward merged is native LoRA's; PEFT runs its own forward: drop the flag")
+        return
+    if args.lora_forward == "merged" and not args.gradient_checkpointing:
+        raise ValueError(
+            "--lora-forward merged keeps each merged weight, whole, for the backward: add --gradient-checkpointing, "
+            "which keeps one checkpointed block's at a time"
+        )
+    if rollout_merges_lora(args):
+        raise ValueError(
+            "native LoRA (the family's TrainPipelineConfig) syncs the weights with its adapters merged in, which a "
+            "rollout engine cannot do itself: use --colocate without --lora-ipc-weight-sync"
+        )
+    for flag, adapter_paths in (
+        ("--lora-adapter-path", args.lora_adapter_paths),
+        ("--ref-lora-adapter-path", args.ref_lora_adapter_paths),
+        ("--teacher-lora-adapter-path", args.teacher_lora_adapter_paths),
+    ):
+        if adapter_paths is not None:
+            raise ValueError(f"native LoRA (the family's TrainPipelineConfig) reads no PEFT adapter: drop {flag}")
+    # split experts shard dim 1 over expert_fsdp, which is the rank in an expert's lora_A [r, in]; which targets
+    # land on experts is known only once the model is built
+    if args.expert_parallel_size > 1 and args.lora_rank % args.expert_fsdp_size:
+        raise ValueError(
+            f"native LoRA with --expert-parallel-size {args.expert_parallel_size} needs --lora-rank "
+            f"{args.lora_rank} to be a multiple of --expert-fsdp-size {args.expert_fsdp_size}"
+        )
+    if args.lora_init_weights not in NATIVE_LORA_INIT_WEIGHTS:
+        raise ValueError(
+            f"native LoRA initializes with {NATIVE_LORA_INIT_WEIGHTS}, got --lora-init-weights {args.lora_init_weights}"
+        )
+
+
 def validate_score_centering_args(args) -> None:
     """Score centering closes the Gaussian integral the stock flow-SDE step and its recorded log-probs define."""
     if not args.diffusion_score_centering:
@@ -2616,7 +2778,14 @@ def validate_frozen_params_in_forward_dtype_args(args) -> None:
             "--fsdp-frozen-params-in-forward-dtype casts frozen parameters down from an fp32 master, got "
             f"--fsdp-master-dtype {args.fsdp_master_dtype}"
         )
-    if args.use_lora and not args.train_only and not rollout_skips_dit(args) and not rollout_merges_lora(args):
+    # Native LoRA merges in float32 and rounds once, from the base weights its forward reads.
+    if (
+        args.use_lora
+        and not args.train_only
+        and not rollout_skips_dit(args)
+        and not rollout_merges_lora(args)
+        and args.lora_implementation != "native"
+    ):
         raise ValueError(
             "--fsdp-frozen-params-in-forward-dtype: this weight sync merges the adapters into the base weights in "
             "the dtype the trainer stores them in, which the flag changes; send the adapters alone with "
@@ -3171,6 +3340,8 @@ def miles_validate_args(args):
     if args.model_backend_path is None:
         args.model_backend_path = cfg_cls.model_backend_path
     args.primary_stream = cfg_cls.primary_stream
+    if args.video_fps is None:
+        args.video_fps = cfg_cls.default_video_fps
     if not cfg_cls.supports_cfg_training and (
         args.diffusion_guidance_scale != 1.0 or args.diffusion_negative_prompt is not None
     ):
@@ -3206,8 +3377,10 @@ def miles_validate_args(args):
     validate_flow_shifts(args, streams)
     cfg_cls.validate_args(args)
     validate_train_balance_args(args, cfg_cls)
-    if args.use_lora and args.lora_target_modules is None:
-        args.lora_target_modules = list(cfg_cls.lora_target_modules)
+    if args.use_lora:
+        if args.lora_target_modules is None:
+            args.lora_target_modules = list(cfg_cls.lora_target_modules)
+        args.lora_implementation = cfg_cls.lora_implementation
 
     if args.rollout_patch_groups:
         from miles.backends.sglang_diffusion_utils.monkey_patches import validate_rollout_patch_groups
@@ -3409,6 +3582,28 @@ def miles_validate_args(args):
         raise ValueError(
             f"--audiobox-num-gpus-per-worker must be non-negative, got {args.audiobox_num_gpus_per_worker}"
         )
+    if args.videoalign_num_workers <= 0:
+        raise ValueError(f"--videoalign-num-workers must be positive, got {args.videoalign_num_workers}")
+    if args.videoalign_batch_size <= 0:
+        raise ValueError(f"--videoalign-batch-size must be positive, got {args.videoalign_batch_size}")
+    if args.videoalign_num_gpus_per_worker < 0:
+        raise ValueError(
+            f"--videoalign-num-gpus-per-worker must be non-negative, got {args.videoalign_num_gpus_per_worker}"
+        )
+    if args.desync_num_workers <= 0:
+        raise ValueError(f"--desync-num-workers must be positive, got {args.desync_num_workers}")
+    if args.desync_batch_size <= 0:
+        raise ValueError(f"--desync-batch-size must be positive, got {args.desync_batch_size}")
+    if args.desync_num_gpus_per_worker < 0:
+        raise ValueError(f"--desync-num-gpus-per-worker must be non-negative, got {args.desync_num_gpus_per_worker}")
+    if args.imagebind_num_workers <= 0:
+        raise ValueError(f"--imagebind-num-workers must be positive, got {args.imagebind_num_workers}")
+    if args.imagebind_batch_size <= 0:
+        raise ValueError(f"--imagebind-batch-size must be positive, got {args.imagebind_batch_size}")
+    if args.imagebind_num_gpus_per_worker < 0:
+        raise ValueError(
+            f"--imagebind-num-gpus-per-worker must be non-negative, got {args.imagebind_num_gpus_per_worker}"
+        )
 
     colocated_reward_workers = {
         name: getattr(args, f"{name}_num_workers")
@@ -3509,6 +3704,7 @@ def miles_validate_args(args):
     validate_art_args(args)
     validate_teacher_from_lora_base_args(args)
     # after --load-debug-rollout-data has set train_only: such a run syncs no weights
+    validate_native_lora_args(args)
     validate_frozen_params_in_forward_dtype_args(args)
     validate_shape_strategy(args, cfg_cls)
 

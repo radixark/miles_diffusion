@@ -89,8 +89,8 @@ def build_rollout_sampling_params(
     if args.diffusion_output_num_frames is not None:
         sampling_params["num_frames"] = int(args.diffusion_output_num_frames)
 
-    if args.diffusion_fps is not None:
-        sampling_params["fps"] = int(args.diffusion_fps)
+    if args.video_fps is not None:
+        sampling_params["fps"] = args.video_fps
 
     extra_sampling_params = dict(extra_sampling_params or {})
     extra_sampling_params["quality"] = args.diffusion_quality
@@ -380,6 +380,7 @@ async def generate_and_rm_microgroup(
                 microgroup = await generate_microgroup(args, microgroup, sampling_params, evaluation=evaluation)
     # Before any reward releases the decoded media; an engine that skips the decode leaves nothing to check.
     check_generated_num_frames(microgroup, state.train_pipeline_config_cls)
+    label_generated_video_fps(microgroup, args.video_fps, state.train_pipeline_config_cls)
 
     # for the rm that need the whole group, we will not do the rm here
     if args.group_rm:
@@ -462,6 +463,24 @@ def check_generated_num_frames(microgroup: list[Sample], train_pipeline_config_c
                 f"rollout returned {rendered} frames for a {sample.num_frames}-frame request, which renders "
                 f"{expected} (prompt {str(sample.prompt)[:60]!r}); the shape strategy and the engine disagree"
             )
+
+
+def label_generated_video_fps(
+    microgroup: list[Sample], video_fps: float | None, train_pipeline_config_cls: type
+) -> None:
+    """Give each generated video the fps it plays at, which rewards that read it by time and saved media use."""
+    for sample in microgroup:
+        if sample.generated_output is None:
+            continue
+        num_frames = generated_output_num_frames(sample.generated_output.shape)
+        if num_frames == 1:
+            continue
+        if video_fps is None:
+            raise ValueError(
+                f"rollout returned a {num_frames}-frame video, but its fps is unknown: "
+                f"{train_pipeline_config_cls.__name__} declares no default_video_fps and --video-fps is unset"
+            )
+        sample.video_fps = video_fps
 
 
 async def generate_and_rm_group(

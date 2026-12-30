@@ -11,7 +11,8 @@ Per-stream SDE settings and KL betas: one value for every stream, or one for eac
 once. One KL beta > 0 over ode and scored streams is rejected: their KL terms differ in scale. Any stream's beta > 0
 turns on the lora_base reference by default.
 The log-prob form the request asks for follows the SDE type; a custom step backend goes to the scored streams.
-One rejected command line per validator shows the parser still calls it.
+One rejected command line per validator shows the parser still calls it. A family's lora_implementation reaches
+args, and native LoRA's rules run after a replayed rollout has turned the weight sync off.
 
 --fsdp-supervised-streams names the streams the main objective trains: a rollout loss on a forward that reads one
 stream trains it, on one that reads several it must name them. One --diffusion-sde-type value is every stream's;
@@ -100,6 +101,9 @@ def parse(monkeypatch: pytest.MonkeyPatch):
         supports_cfg_training = True
         tasks = ("t2i", "t2v")
         lora_target_modules = ("to_q",)
+        lora_implementation = "peft"
+
+        default_video_fps = None
 
         @classmethod
         def validate_args(cls, args: Namespace) -> None:
@@ -128,6 +132,15 @@ def parse(monkeypatch: pytest.MonkeyPatch):
 def test_each_loss_type_recipe_parses_and_validates(parse, loss_type):
     args = parse(ARGV_BY_LOSS_TYPE[loss_type])
     assert args.loss_type == loss_type
+
+
+def test_the_video_fps_is_the_familys_default_unless_given(parse, monkeypatch):
+    """Rewards cut clips and saved media play at args.video_fps; a rounded value would shift a 12.5 fps clock. The old
+    --diffusion-fps spelling still sets it."""
+    monkeypatch.setattr(parse.config, "default_video_fps", 24)
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"]).video_fps == 24
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --video-fps 12.5").video_fps == 12.5
+    assert parse(ARGV_BY_LOSS_TYPE["policy_loss"] + " --diffusion-fps 30").video_fps == 30
 
 
 def test_the_models_primary_stream_is_resolved_into_args(parse):
@@ -653,6 +666,16 @@ def test_a_replayed_rollout_syncs_no_weights_so_its_lora_base_may_take_the_forwa
     merged sync of --colocate and reject the run."""
     argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --use-lora --colocate --fsdp-frozen-params-in-forward-dtype"
     with pytest.raises(ValueError, match="merges the adapters into the base weights"):
+        parse(argv)
+    assert parse(argv + " --load-debug-rollout-data rollout_{rollout_id}.pt").train_only
+
+
+def test_a_native_lora_family_resolves_and_validates_on_a_parsed_command_line(parse, monkeypatch):
+    """A validator called before --load-debug-rollout-data sets train_only would reject a replay that syncs nothing."""
+    monkeypatch.setattr(parse.config, "lora_implementation", "native")
+    argv = ARGV_BY_LOSS_TYPE["policy_loss"] + " --use-lora"
+    assert parse(argv + " --colocate").lora_implementation == "native"
+    with pytest.raises(ValueError, match="cannot do itself"):
         parse(argv)
     assert parse(argv + " --load-debug-rollout-data rollout_{rollout_id}.pt").train_only
 
