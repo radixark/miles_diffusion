@@ -196,7 +196,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--rollout-microgroup-size` | int | `1` | |
 | `--video-fps` (alias `--diffusion-fps`) | float | family's fps | Video only. The fps the video renders at, fractional rates included; defaults to the family's (LTX 24, Wan2.2 16, H3 24). Sent to the engine as given, and the fps rewards read the video by and saved media play at. H3's engine renders only at 24, so any other value is an error there. |
 | `--diffusion-output-num-frames` | int | `1` | Rollout frame count; SFT target media must already have it. An H3 rollout renders at 24 fps for 4 to 15 s; the request names it by duration, frames / 24. |
-| `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR and the OpenAI-API reward round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
+| `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR, the OpenAI-API and VideoAlign rewards round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
 | `--diffusion-guidance-scale` | float | `4.0` | |
 | `--diffusion-guidance-scale-2` | float | – | Wan2.2 low-noise expert; **required** when training it. |
 | `--diffusion-true-cfg-scale` | float | – | |
@@ -320,7 +320,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api` / `none`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms), or per-view mappings under `--stream-mode separate` (`visual=pickscore,audio=0.7*clap+0.3*audiobox`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type`; ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `videoalign` / `openai_api` / `custom_api` / `none`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms), or per-view mappings under `--stream-mode separate` (`visual=pickscore,audio=0.7*clap+0.3*audiobox`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type`; ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -369,6 +369,13 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--audiobox-batch-size` | int | `8` | Samples per actor call; their 10 s windows are stacked into one forward. |
 | `--audiobox-checkpoint-path` | str | – | `facebook/audiobox-aesthetics` repo id or a local dir; unset downloads the HF repo. |
 | `--audiobox-score-type` | enum | `pq` | `pq` / `pc` / `ce` / `cu`: the aesthetic axis GRPO trains on. |
+| `--videoalign-num-workers` | int | `1` | |
+| `--videoalign-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--videoalign-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--videoalign-batch-size` | int | `4` | Videos per actor call, embedded in one forward. |
+| `--videoalign-model-path` | str | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor for `--rm-type videoalign`. |
+| `--videoalign-checkpoint-path` | str | – | Local VideoReward `model.pth`; unset downloads it from `KwaiVGI/VideoReward`. |
+| `--videoalign-score-type` | enum | `overall` | `overall` / `vq` / `mq` / `ta`: the score GRPO trains on; `overall` is the sum of the normalized heads. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |
 | `--rollout-fetch-in-parser` | flag | off | Parser actors pick the least-loaded engine through the miles router, then fetch and parse its response in place, skipping the router's data plane and the manager's event loop. Requires `--use-miles-router` and at least as many parser workers as concurrency slots. |
