@@ -22,7 +22,6 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     model_package = "miles.backends.fsdp_utils.models.native.magi2"
     supports_cfg_training = False
     forward_extra_streams = ("audio",)
-    engine_splits_experts = True
     lora_target_modules = list(TARGETS)
     merges_lora_in_forward = True
     enable_autocast = False

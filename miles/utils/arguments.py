@@ -3317,7 +3317,7 @@ def miles_validate_args(args):
 
     validate_sp_args(args)
     validate_hybrid_shard_args(args)
-    validate_expert_parallel_args(args, cfg_cls)
+    validate_expert_parallel_args(args)
     validate_attention_output_cache_args(args, cfg_cls)
 
     # Offload defaults on under --colocate; an explicit --no-offload-* is kept.

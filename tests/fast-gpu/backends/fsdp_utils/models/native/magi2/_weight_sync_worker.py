@@ -6,6 +6,8 @@ same GPUs, as a colocated update does.
                    the trainer's velocity  ==  sglang-diffusion's, bit for bit  ◄──────┘
                    another step, synced without one tensor  ──►  the velocities differ
     a LoRA trainer, two steps ──► its merged weights ──► sglang-diffusion, bit for bit again
+    trainers at ep = 2 x expert_fsdp = 2 and at ep = 1 ──► every expert ──► each engine rank keeps its heads' rows;
+                                                                         velocities bit for bit again
 """
 
 import os
@@ -32,6 +34,7 @@ from miles.utils.distributed_utils import init_gloo_group
 
 LAYOUT = (1, (4, 4, "gather"), 4, 1)  # (replicas, SP layout, ep, expert_fsdp)
 SKIPPED = "blocks.1.mlp.moe_mlp.experts.w2"
+ROW_SPLIT_PARAM_SUFFIXES = (".moe_mlp.experts.w13_weight", ".moe_mlp.experts.w2", ".moe_mlp.router.gate")
 
 
 def packed_inputs(seed):
@@ -40,9 +43,9 @@ def packed_inputs(seed):
     return _dummy.packed_inputs(num_video=12480, num_padding=2, seed=seed)
 
 
-def make_trainer(checkpoint_path, use_lora=False):
+def make_trainer(checkpoint_path, use_lora=False, layout=LAYOUT):
     """What ``FSDPTrainRayActor._apply_step`` reads of the actor, in the mixed precision sglang-diffusion matches."""
-    args = make_args(*LAYOUT)
+    args = make_args(*layout)
     args.fsdp_master_dtype = args.fsdp_reduce_dtype = "fp32"
     args.diffusion_forward_dtype = "bf16"
     args.fsdp_attention_backend = _dummy.ATTENTION_BACKEND
@@ -59,7 +62,7 @@ def make_trainer(checkpoint_path, use_lora=False):
         args,
         MilesModelBackend(config),
         config,
-        make_parallel_state(*LAYOUT),
+        make_parallel_state(*layout),
         checkpoint_path=str(checkpoint_path),
         trainable=True,
     )
@@ -80,16 +83,29 @@ def step(trainer, inputs):
     trainer.optimizer.zero_grad()
 
 
+def slice_engine_rank_rows(name, tensor):
+    """What this engine rank keeps of a sent tensor: of an expert one, the rows of its own heads."""
+    if not name.endswith(ROW_SPLIT_PARAM_SUFFIXES):
+        return tensor
+    group = parallel_state.get_sp_group().ulysses_group
+    return tensor.chunk(dist.get_world_size(group))[dist.get_rank(group)]
+
+
 def sync(trainer, engine, skip=None):
-    """The trainer's buckets through sglang-diffusion's update of a module, one update each; returns what was sent."""
+    """The trainer's buckets through sglang-diffusion's update of a module, one update each; returns what this engine
+    rank keeps of what was sent."""
     iterator = FSDPHfWeightIterator(trainer.args, trainer.model["transformer"], diffusion_model_family="magi2")
-    sent = {}
+    kept = {}
     for bucket in iterator.iter_hf_weights():
         bucket = [(name, tensor) for name, tensor in bucket if name != skip]
-        sent.update({name: (tensor.shape, tensor.dtype) for name, tensor in bucket})
+        kept.update({name: slice_engine_rank_rows(name, tensor).clone() for name, tensor in bucket})
         weights_updater._load_weights_into_module(engine, iter(bucket))
     engine.refresh_weight_derived_caches(weights_path=None)
-    return sent
+    return kept
+
+
+def shapes_and_dtypes(tensors):
+    return {name: (tensor.shape, tensor.dtype) for name, tensor in tensors.items()}
 
 
 def velocities(trainer, engine, inputs):
@@ -138,8 +154,8 @@ def main():
     step(trainer, packed_inputs(seed=2))
     before = velocities(trainer, engine, inputs)
     assert not equal_on_every_rank(*before), "a step does not change the velocity"
-    sent = sync(trainer, engine)
-    assert sent == {name: (p.shape, p.dtype) for name, p in engine.named_parameters()}
+    kept = sync(trainer, engine)
+    assert shapes_and_dtypes(kept) == shapes_and_dtypes(dict(engine.named_parameters()))
     trained, rollout = velocities(trainer, engine, inputs)
     assert equal_on_every_rank(trained, rollout), "not equal after the sync"
 
@@ -152,8 +168,18 @@ def main():
     for seed in (2, 3):
         step(trainer, packed_inputs(seed))
     assert not equal_on_every_rank(*velocities(trainer, engine, inputs)), "the adapters do not change the velocity"
-    assert sync(trainer, engine) == sent
+    assert shapes_and_dtypes(sync(trainer, engine)) == shapes_and_dtypes(kept)
     assert equal_on_every_rank(*velocities(trainer, engine, inputs)), "not equal after the LoRA sync"
+
+    # A row's experts are one head's, which every rank holds whole at both splits.
+    for seed, layout in [(4, (1, (4, 4, "gather"), 2, 2)), (5, (1, (4, 4, "gather"), 1, 1))]:
+        trainer = make_trainer(checkpoint_path, layout=layout)
+        step(trainer, packed_inputs(seed))
+        assert not equal_on_every_rank(*velocities(trainer, engine, inputs)), f"{layout}: equal before the sync"
+        kept = sync(trainer, engine)
+        for name, parameter in engine.named_parameters():
+            assert torch.equal(parameter, kept[name]), f"{layout} {name}"
+        assert equal_on_every_rank(*velocities(trainer, engine, inputs)), f"{layout}: not equal after the sync"
 
     dist.barrier()
     if rank == 0:

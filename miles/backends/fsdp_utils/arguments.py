@@ -202,7 +202,7 @@ def validate_hybrid_shard_args(args) -> None:
         )
 
 
-def validate_expert_parallel_args(args, train_pipeline_config_cls=None) -> None:
+def validate_expert_parallel_args(args) -> None:
     world_size = args.actor_num_gpus_per_node * args.actor_num_nodes
     ep_size, expert_fsdp_size = args.expert_parallel_size, args.expert_fsdp_size
     if ep_size < 1 or expert_fsdp_size < 1 or world_size % (ep_size * expert_fsdp_size):
@@ -213,25 +213,6 @@ def validate_expert_parallel_args(args, train_pipeline_config_cls=None) -> None:
     if expert_fsdp_size > 1 and ep_size == 1:
         raise ValueError(
             "--expert-fsdp-size shards the experts of each expert-parallel rank: add --expert-parallel-size"
-        )
-    if args.train_only or args.debug_rollout_only:
-        return
-    # Each rank sends the engine rank on its GPU the experts it holds itself.
-    if ep_size > 1 and (not args.colocate or args.rollout_num_gpus_per_engine != ep_size):
-        raise ValueError(
-            f"--expert-parallel-size {ep_size} with rollout engines needs --colocate and "
-            f"--rollout-num-gpus-per-engine {ep_size}, so that every GPU's engine rank holds the "
-            "experts of its training rank"
-        )
-    # An engine that splits the experts over all its GPUs does so also when the trainer keeps them whole.
-    if (
-        getattr(train_pipeline_config_cls, "engine_splits_experts", False)
-        and args.rollout_num_gpus_per_engine != ep_size
-    ):
-        raise ValueError(
-            f"--expert-parallel-size {ep_size} must equal --rollout-num-gpus-per-engine "
-            f"{args.rollout_num_gpus_per_engine}: the engine splits the experts over its GPUs, each holding those of "
-            "the training rank on it"
         )
 
 
