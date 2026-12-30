@@ -39,10 +39,10 @@ NUM_MODALITIES = 3
 HIDDEN_DTYPE = torch.bfloat16
 WIDE_DTYPE = torch.float32
 
-# A rank's experts run in this many calls, so that the fp32 SwiGLU features of one call are alive at a time. A rank gets
+# A rank's experts run in this many calls, so that the SwiGLU features of one call are alive at a time. A rank gets
 # as many rows whatever its share of the experts, so the calls are counted, not their experts. torch._grouped_mm takes
 # fewer than 1024 experts.
-CALLS_PER_LAYER = 64
+CALLS_PER_LAYER = 8
 
 
 def flash_attention_entrypoints(backend: str) -> list[tuple[str, ModuleType, str]]:
@@ -129,8 +129,100 @@ class ModalityLinear(GroupedLinear):
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
+
+
+if triton is not None:
+
+    @triton.jit
+    def _swiglu_fwd_kernel(x_ptr, out_ptr, stride_x, stride_out, H, BLOCK_H: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H).to(tl.int64)
+        mask = offs < H
+        row_x = x_ptr + row * stride_x
+        gate = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(row_x + H + offs, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.minimum(gate, 7.0)
+        sig = tl.sigmoid(1.702 * gate)
+        up = tl.minimum(tl.maximum(up, -7.0), 7.0) + 1.0
+        out = gate * sig * up
+        tl.store(out_ptr + row * stride_out + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _swiglu_bwd_kernel(
+        x_ptr, go_ptr, gx_ptr, stride_x, stride_go, stride_gx, H, BLOCK_H: tl.constexpr
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H).to(tl.int64)
+        mask = offs < H
+        row_x = x_ptr + row * stride_x
+        row_gx = gx_ptr + row * stride_gx
+        g_raw = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
+        u_raw = tl.load(row_x + H + offs, mask=mask, other=0.0).to(tl.float32)
+        go = tl.load(go_ptr + row * stride_go + offs, mask=mask, other=0.0).to(tl.float32)
+
+        g = tl.minimum(g_raw, 7.0)
+        sig = tl.sigmoid(1.702 * g)
+        gs = g * sig
+        u = tl.minimum(tl.maximum(u_raw, -7.0), 7.0) + 1.0
+
+        d_g = go * u * sig * (1.0 + 1.702 * g * (1.0 - sig))
+        d_g = tl.where(g_raw <= 7.0, d_g, 0.0)
+        d_u = tl.where((u_raw >= -7.0) & (u_raw <= 7.0), go * gs, 0.0)
+
+        tl.store(row_gx + offs, d_g.to(gx_ptr.dtype.element_ty), mask=mask)
+        tl.store(row_gx + H + offs, d_u.to(gx_ptr.dtype.element_ty), mask=mask)
+
+
+class _FusedSwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_and_up: torch.Tensor) -> torch.Tensor:
+        x = gate_and_up.contiguous()
+        H = x.shape[-1] // 2
+        x_2d = x.view(-1, 2 * H)
+        N = x_2d.shape[0]
+        out = torch.empty((*x.shape[:-1], H), device=x.device, dtype=HIDDEN_DTYPE)
+        if N > 0:
+            BLOCK_H = triton.next_power_of_2(H)
+            _swiglu_fwd_kernel[(N,)](
+                x_2d, out.view(N, H), x_2d.stride(0), H, H, BLOCK_H=BLOCK_H, num_warps=4 if BLOCK_H <= 2048 else 8
+            )
+        ctx.save_for_backward(x)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        go = grad_out.contiguous()
+        H = x.shape[-1] // 2
+        x_2d = x.view(-1, 2 * H)
+        N = x_2d.shape[0]
+        gx = torch.empty_like(x)
+        if N > 0:
+            BLOCK_H = triton.next_power_of_2(H)
+            _swiglu_bwd_kernel[(N,)](
+                x_2d,
+                go.view(N, H),
+                gx.view(N, 2 * H),
+                x_2d.stride(0),
+                H,
+                2 * H,
+                H,
+                BLOCK_H=BLOCK_H,
+                num_warps=4 if BLOCK_H <= 2048 else 8,
+            )
+        return gx
+
+
 def _swiglu(gate_and_up: torch.Tensor) -> torch.Tensor:
     """SwiGLU of [gate | up] features, clamped at 7, in the hidden dtype."""
+    if triton is not None and gate_and_up.is_cuda and gate_and_up.shape[-1] <= 32768:
+        return _FusedSwiGLU.apply(gate_and_up)
     gate, up = gate_and_up.to(WIDE_DTYPE).chunk(2, dim=-1)
     gate = gate.clamp(max=7.0)
     return (gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7.0, 7.0) + 1)).to(HIDDEN_DTYPE)
