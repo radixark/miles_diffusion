@@ -24,7 +24,7 @@ def _args(**overrides):
         diffusion_guidance_scale_2=None,
         diffusion_true_cfg_scale=None,
         diffusion_output_num_frames=None,
-        diffusion_fps=None,
+        video_fps=None,
         primary_stream="visual",
         diffusion_sde_type={"visual": "ode"},
         diffusion_noise_level={"visual": 0.7},

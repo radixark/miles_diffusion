@@ -55,6 +55,8 @@ def test_h3_flow_grpo_trains_the_video_and_rolls_audio_out_as_ode(monkeypatch):
     assert args.forward_extra_streams == ["audio"]
     assert args.fsdp_supervised_streams == ["visual"]
     assert args.diffusion_sde_type == {"visual": "sde", "audio": "ode"}
+    # the recipe passes no --video-fps; the video is still 24 fps, which media rewards read
+    assert args.video_fps == 24
 
 
 @pytest.mark.parametrize("reference", ["", "teacher", "fasth3"])
@@ -115,3 +117,4 @@ def test_ltx_trains_every_stream_it_rolls_out(monkeypatch, audio, streams, super
     assert args.forward_extra_streams == streams
     assert args.fsdp_supervised_streams == supervised
     assert set(args.diffusion_sde_type.values()) == {"cps"}
+    assert args.video_fps == 24

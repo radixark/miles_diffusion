@@ -1,4 +1,4 @@
-"""Logged and saved media: videos play at --diffusion-fps and carry the engine's audio; eval media can be kept on disk."""
+"""Logged and saved media: videos play at their sample's video_fps and carry the engine's audio; eval media can be kept on disk."""
 
 from tests.ci.ci_register import register_cpu_ci
 
@@ -23,11 +23,11 @@ def _streams(path):
 
 
 def _video_sample(**fields):
-    return Sample(prompt="a boat", seed=7, generated_output=torch.rand(3, 12, 16, 16), **fields)
+    return Sample(prompt="a boat", seed=7, generated_output=torch.rand(3, 12, 16, 16), video_fps=24, **fields)
 
 
-def test_video_plays_at_the_given_fps(tmp_path):
-    path = rollout.write_sample_media(_video_sample(), str(tmp_path / "clip"), fps=24)
+def test_video_plays_at_its_fps(tmp_path):
+    path = rollout.write_sample_media(_video_sample(), str(tmp_path / "clip"))
 
     frames, seconds = imageio_ffmpeg.count_frames_and_secs(path)
     assert path.endswith(".mp4") and frames == 12
@@ -38,7 +38,7 @@ def test_video_plays_at_the_given_fps(tmp_path):
 def test_audio_is_muxed_into_the_video(tmp_path):
     sample = _video_sample(generated_audio=torch.rand(2, 24000) * 2 - 1, audio_sample_rate=48000)
 
-    path = rollout.write_sample_media(sample, str(tmp_path / "clip"), fps=24)
+    path = rollout.write_sample_media(sample, str(tmp_path / "clip"))
 
     assert _streams(path) == {"Video", "Audio"}
     assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4"]
@@ -47,11 +47,11 @@ def test_audio_is_muxed_into_the_video(tmp_path):
 def test_a_single_frame_is_saved_as_an_image(tmp_path):
     sample = Sample(generated_output=torch.rand(3, 1, 16, 16))
 
-    assert rollout.write_sample_media(sample, str(tmp_path / "image"), fps=8).endswith(".png")
+    assert rollout.write_sample_media(sample, str(tmp_path / "image")).endswith(".png")
 
 
 def test_saved_eval_media_keeps_every_sample_without_wandb(tmp_path):
-    manager = SimpleNamespace(args=Namespace(diffusion_fps=24))
+    manager = SimpleNamespace(args=Namespace())
     samples = [_video_sample(), Sample(prompt="no media")]
 
     rollout.RolloutManager.__ray_metadata__.modified_class._log_images(

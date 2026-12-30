@@ -106,6 +106,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     """MiniMax H3: GRPO and SFT of t2va or Ref2VA, through one packed forward over video and audio."""
 
     tasks = ("t2va", "ref2va")
+    default_video_fps = H3_FPS
     hf_ckpt_name_patterns = ("minimax-h3", "minimax_h3", "/h3")
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.h3"
@@ -138,6 +139,12 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     def validate_args(cls, args: Namespace) -> None:
         if getattr(args, "rollout_trainer_micro_batch_size", 1) != 1:
             raise ValueError("H3 packed forward requires --rollout-trainer-micro-batch-size 1")
+        # sgl-d's MiniMaxH3SamplingParams pins fps to 24 (init=False, reset in _adjust and _validate), so the request
+        # drops it (apply_rollout_sampling_params); lift this once the engine renders H3 at another fps
+        if args.video_fps != H3_FPS:
+            raise ValueError(
+                f"sgl-d renders H3 only at {H3_FPS} fps, so --video-fps cannot change it; got {args.video_fps:g}"
+            )
         if args.loss_type == "sft_loss" and args.micro_batch_size != 1:
             raise ValueError("H3 packed SFT requires --micro-batch-size 1")
         # The visual shift would mis-set the audio's corruption sigmas and AdaLN conditioning.

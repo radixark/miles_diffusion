@@ -103,8 +103,9 @@ class GeneratedMedia:
     reads it.
     """
 
-    # [C, F, H, W]; F == 1 for an image.
+    # [C, F, H, W] at video_fps; F == 1 for an image.
     visual: torch.Tensor | StoredTensor | None = None
+    video_fps: float | None = None
     # [C, L] waveform at audio_sample_rate.
     audio: torch.Tensor | StoredTensor | None = None
     audio_sample_rate: int | None = None
@@ -138,6 +139,8 @@ class Sample:
     # Eager tensor on CPU. Image rollout shape: ``[C, T, H, W]`` (``T==1`` typical).
     # With --use-output-store, a StoredTensor from generation until its reward, then None (or a tensor kept for media).
     generated_output: torch.Tensor | None = None
+    # The fps a video generated_output plays at (args.video_fps, set once it is generated); None for an image.
+    video_fps: float | None = None
     # [C, L] waveform at audio_sample_rate, for engines that also return audio (e.g. H3 t2va).
     # With --use-output-store it is stored and released with generated_output.
     generated_audio: torch.Tensor | None = None
@@ -219,6 +222,7 @@ class Sample:
         """What this sample generated, as rewards score it."""
         return GeneratedMedia(
             visual=self.generated_output,
+            video_fps=self.video_fps,
             audio=self.generated_audio,
             audio_sample_rate=self.audio_sample_rate,
         )

@@ -59,6 +59,7 @@ def _validate_args(**overrides):
     args = dict(
         loss_type="policy_loss",
         diffusion_task="t2va",
+        video_fps=24,
         hf_checkpoint_components={"transformer": "transformer"},
         sglang_model_variant=None,
         sglang_model_subfolder=None,

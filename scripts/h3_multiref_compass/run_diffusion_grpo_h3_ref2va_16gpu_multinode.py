@@ -115,7 +115,6 @@ def execute(args: ScriptArgs, rows_dir: str, dover_checkpoint: str) -> None:
         "--diffusion-h3-reference-resize-mode match "
         "--diffusion-audio-flow-shift 3.0 "
         "--diffusion-flow-shift 12.0 "
-        "--diffusion-fps 24 "
     )
 
     eval_args = ""

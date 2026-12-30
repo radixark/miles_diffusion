@@ -491,9 +491,7 @@ def test_tiny_h3_and_ltx_av_joint_art_forward_backward(monkeypatch):
             return video.latent * self.v_weight, audio.latent * self.a_weight
 
     ltx_cfg = LTXAVTrainPipelineConfig()
-    ltx_cfg.configure(
-        Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, diffusion_fps=24)
-    )
+    ltx_cfg.configure(Namespace(diffusion_height=64, diffusion_width=96, diffusion_output_num_frames=9, video_fps=24))
     ltx_env = DenoisingEnv(
         pos_cond_kwargs=CondKwargs(
             encoder_hidden_states=[torch.randn(4, 8)], audio_encoder_hidden_states=[torch.randn(4, 8)]
