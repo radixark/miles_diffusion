@@ -21,7 +21,9 @@ non-commercial use is free; commercial use, which includes any use by a for-prof
 from Sand AI.
 
 The rollout engine is sglang-diffusion with MAGI-2 Base served on `/rollout/generate` per stream, `drop_weights` on
-`/release_memory_occupation`, and the 448x256 rollout tier.
+`/release_memory_occupation`, and the 448x256 rollout tier. These live on sglang's `sglang-miles-magi2` branch, not on
+`sglang-miles`: build the image with `--build-arg SGLANG_DIFFUSION_BRANCH=sglang-miles-magi2` (see
+[Installation](../../getting-started/installation.md)), or check that branch out in a local install.
 
 ## 3. Family config
 
