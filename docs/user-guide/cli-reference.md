@@ -194,7 +194,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-num-steps` | int | `10` | |
 | `--diffusion-flow-shift` | float | – | Generation-schedule shift, sent to the engine. |
 | `--rollout-microgroup-size` | int | `1` | |
-| `--diffusion-fps` | float | – | Video only. Also the fps logged and saved media play at (8 when unset); H3 drops it from the request, so set it to 24 there. |
+| `--video-fps` (alias `--diffusion-fps`) | float | family's fps | Video only. The fps the video renders at, fractional rates included; defaults to the family's (LTX 24, Wan2.2 16, H3 24). Sent to the engine as given, and the fps rewards read the video by and saved media play at. H3's engine renders only at 24, so any other value is an error there. |
 | `--diffusion-output-num-frames` | int | `1` | Rollout frame count; SFT target media must already have it. An H3 rollout renders at 24 fps for 4 to 15 s; the request names it by duration, frames / 24. |
 | `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR and the OpenAI-API reward round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
 | `--diffusion-guidance-scale` | float | `4.0` | |

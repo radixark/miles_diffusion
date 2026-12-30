@@ -40,6 +40,8 @@ def args(monkeypatch: pytest.MonkeyPatch) -> Namespace:
         supports_cfg_training = True
         tasks = ("t2v",)
 
+        default_video_fps = None
+
         @classmethod
         def validate_args(cls, args: Namespace) -> None:
             pass

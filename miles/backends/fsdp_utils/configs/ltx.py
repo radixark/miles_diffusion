@@ -15,6 +15,8 @@ class _LTXForwardConfig(TrainPipelineConfig):
     """The unguided ltx_core velocity forward of LTX-2.3, shared by the video-only and the audio-video family."""
 
     tasks = ("t2v",)
+    # sgl-d LTX2SamplingParams (LTX-2.3 keeps it)
+    default_video_fps = 24
     supports_cfg_training = False
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.ltx"
@@ -27,7 +29,7 @@ class _LTXForwardConfig(TrainPipelineConfig):
         self._height = args.diffusion_height
         self._width = args.diffusion_width
         self._num_frames = args.diffusion_output_num_frames
-        self._fps = args.diffusion_fps
+        self._fps = args.video_fps
 
     lora_target_modules = [
         "to_q",
