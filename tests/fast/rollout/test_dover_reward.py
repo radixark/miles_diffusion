@@ -101,6 +101,8 @@ def test_colocated_dover_pool_uses_the_managers_shared_slots(monkeypatch):
         dover_reward_colocate=True,
         audiobox_reward_colocate=False,
         videoalign_reward_colocate=False,
+        desync_reward_colocate=False,
+        imagebind_reward_colocate=False,
     )
     placement_group, slots = object(), object()
 
