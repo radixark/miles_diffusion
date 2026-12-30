@@ -57,6 +57,7 @@ def test_validate_hybrid_shard_args_accepts(world_size, dp_replicate_size, sp_si
 def expert_args(dp_replicate_size, ep_size, expert_fsdp_size):
     args = hybrid_shard_args(8, dp_replicate_size, sp_size=1)
     args.expert_parallel_size, args.expert_fsdp_size = ep_size, expert_fsdp_size
+    args.train_only, args.debug_rollout_only = True, False
     return args
 
 
@@ -80,6 +81,31 @@ def test_validate_expert_parallel_args_rejects(ep_size, expert_fsdp_size):
 )
 def test_validate_expert_parallel_args_accepts(dp_replicate_size, ep_size, expert_fsdp_size):
     validate_expert_parallel_args(expert_args(dp_replicate_size, ep_size, expert_fsdp_size))
+
+
+def expert_parallel_args(ep_size, *, colocate, gpus_per_engine, train_only=False):
+    args = hybrid_shard_args(8, dp_replicate_size=1, sp_size=1)
+    args.expert_parallel_size, args.expert_fsdp_size = ep_size, 1
+    args.colocate, args.rollout_num_gpus_per_engine = colocate, gpus_per_engine
+    args.train_only, args.debug_rollout_only = train_only, False
+    return args
+
+
+# Each GPU's engine rank must hold the experts of its training rank.
+@pytest.mark.parametrize("colocate, gpus_per_engine", [(False, 4), (True, 8), (True, 2)])
+def test_expert_parallel_weight_sync_rejects(colocate, gpus_per_engine):
+    args = expert_parallel_args(4, colocate=colocate, gpus_per_engine=gpus_per_engine)
+    with pytest.raises(ValueError, match="--colocate"):
+        validate_expert_parallel_args(args)
+
+
+@pytest.mark.parametrize(
+    "ep_size, colocate, gpus_per_engine, train_only",
+    [(4, True, 4, False), (4, False, 8, True), (1, False, 8, False)],
+)
+def test_expert_parallel_weight_sync_accepts(ep_size, colocate, gpus_per_engine, train_only):
+    args = expert_parallel_args(ep_size, colocate=colocate, gpus_per_engine=gpus_per_engine, train_only=train_only)
+    validate_expert_parallel_args(args)
 
 
 def test_mesh_axes():

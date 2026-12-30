@@ -7,6 +7,8 @@
 
     one step --> save at one (replicas, sp, ep, expert_fsdp) --> load at another --> sleep, wake --> the same next step
 
+    weight sync at (replicas, sp, ep) --> each rank's share of the experts, every other weight whole
+
 fp64, except the rotating ring, whose flash kernel runs in bf16: there only the first step is compared, before its
 update, loosely.
 """
@@ -33,6 +35,7 @@ from miles.backends.fsdp_utils.checkpoint import ModelState, OptimizerState
 from miles.backends.fsdp_utils.device_move import move_model, move_optimizer
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.fsdp_utils.expert_parallel import StackedExperts, run_experts
+from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.fsdp_utils.model_backend import FSDPParallelPlan
 from miles.backends.fsdp_utils.model_loader import load_fsdp_models
 from miles.backends.fsdp_utils.parallel import create_fsdp_parallel_state
@@ -298,6 +301,23 @@ def check_checkpoint_loads_at_another_layout(folder):
             assert_same(parameter, expected[name], 1e-9, f"{saved_at} -> {loaded_at} {name}")
 
 
+def check_weight_sync_sends_each_rank_its_experts():
+    for layout in [(1, (4, 2, "gather"), 4, 1), (1, (2, 1, "gather"), 2, 2), (2, (2, 2, "gather"), 2, 1)]:
+        trainer = make_trainer(*layout)
+        step_once(trainer, step=0)
+        model = trainer.model["transformer"]
+        trainer.args.update_weight_buffer_size = 4096  # several buckets, gathered ahead
+        iterator = FSDPHfWeightIterator(trainer.args, model, diffusion_model_family=None)
+        sent = {name: tensor for bucket in iterator.iter_hf_weights() for name, tensor in bucket}
+        ep_group = model.blocks[0].experts.ep_group
+        for name, parameter in model.state_dict().items():
+            expected = full(parameter)
+            if ".experts." in name:
+                expected = expected.chunk(dist.get_world_size(ep_group))[dist.get_rank(ep_group)]
+            assert torch.equal(sent.pop(name), expected), f"{layout} {name}"
+        assert not sent, f"{layout}: {list(sent)}"
+
+
 def main():
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
@@ -317,6 +337,7 @@ def main():
         files = [folder / "model.safetensors"] if index % 2 else None
         check_training_matches_one_process(*layout, files)
     check_checkpoint_loads_at_another_layout(folder)
+    check_weight_sync_sends_each_rank_its_experts()
 
     dist.barrier()
     if rank == 0:
