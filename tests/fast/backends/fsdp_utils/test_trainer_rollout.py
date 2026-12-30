@@ -674,7 +674,7 @@ def test_score_groups_labels_generated_video_fps(monkeypatch):
     monkeypatch.setattr(tdr, "batched_async_rm", _fake_rm)
     video_sample = Sample(index=0, prompt="v", generated_output=torch.zeros(3, 8, 16, 16))
     image_sample = Sample(index=1, prompt="i", generated_output=torch.zeros(3, 1, 16, 16))
-    state = SimpleNamespace(train_pipeline_config_cls=H3TrainPipelineConfig)
+    state = SimpleNamespace(train_pipeline_config_cls=H3TrainPipelineConfig, media_outputs_left=0)
     args = Namespace(
         group_rm=False,
         video_fps=24.0,
