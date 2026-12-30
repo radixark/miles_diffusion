@@ -193,7 +193,11 @@ Periodic evaluation during training uses the fixed shape.
   `apply_rollout_num_frames` / `rendered_num_frames` say which lengths it accepts, how a
   request names one (`num_frames` by default, `target.duration_seconds` for H3) and how
   many frames the engine returns (H3 snaps up to 17n+5), which the rollout checks on
-  decoded media. A family with lengths alone keeps the run's canvas: its strategy
+  decoded media. The class attribute `default_video_fps` declares the fps the engine renders at when
+  the request names none, the default of `--video-fps`; it resolves once as
+  `args.video_fps`, which the request sends and every generated video then carries as
+  `Sample.video_fps` (a video with no fps fails there). A family whose engine pins its fps
+  rejects any other `--video-fps` in `validate_args`, as H3 does for 24. A family with lengths alone keeps the run's canvas: its strategy
   returns `--diffusion-height` / `--diffusion-width`, as the `*_num_frames` built-ins do,
   and that canvas is then neither checked, written nor labeled; any other fails. A
   custom train-pair converter must provide `resolution` and `num_frames` on each pair

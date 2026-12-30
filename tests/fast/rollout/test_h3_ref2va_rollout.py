@@ -134,6 +134,7 @@ def test_reference_rows_of_the_response_reach_the_cond_kwargs():
 def _rollout_args(**overrides):
     values = dict(
         diffusion_task="ref2va",
+        video_fps=24,
         loss_type="policy_loss",
         sglang_model_variant="ref2va",
         sglang_model_subfolder=None,

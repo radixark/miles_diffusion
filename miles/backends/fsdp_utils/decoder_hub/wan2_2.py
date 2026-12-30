@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 @register_trainer_decoder("wan2_2")
 class Wan2_2TrainerDecoder(TrainerMediaDecoder):
-    """Wan2.2 AutoencoderKLWan decoder with tiling enabled and CPU-resident offload."""
+    """Wan2.2 AutoencoderKLWan decoder with CPU-resident offload."""
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
@@ -38,8 +38,6 @@ class Wan2_2TrainerDecoder(TrainerMediaDecoder):
             subfolder="vae",
             torch_dtype=torch.float32,
         )
-        if hasattr(vae, "enable_tiling"):
-            vae.enable_tiling()
         vae.eval()
         self._vae = vae
         z_dim = int(vae.config.z_dim)

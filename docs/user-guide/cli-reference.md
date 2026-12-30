@@ -140,7 +140,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--train-backend` | enum | `fsdp` | Only value. |
 | `--fsdp-master-dtype` | enum | `fp32` | `fp32` / `bf16` / `fp16`. Load, shard, and optimizer-state precision. |
 | `--fsdp-reduce-dtype` | enum | `fp32` | `bf16` matches flow_grpo's all-bf16 policy but adds cross-rank add-noise. |
-| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
+| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a PEFT LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
 | `--diffusion-forward-dtype` | enum | `bf16` | `bf16` / `fp16` / `fp32`. |
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
@@ -194,9 +194,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-num-steps` | int | `10` | |
 | `--diffusion-flow-shift` | float | – | Generation-schedule shift, sent to the engine. |
 | `--rollout-microgroup-size` | int | `1` | |
-| `--diffusion-fps` | float | – | Video only. Also the fps logged and saved media play at (8 when unset); H3 drops it from the request, so set it to 24 there. |
+| `--video-fps` (alias `--diffusion-fps`) | float | family's fps | Video only. The fps the video renders at, fractional rates included; defaults to the family's (LTX 24, Wan2.2 16, H3 24). Sent to the engine as given, and the fps rewards read the video by and saved media play at. H3's engine renders only at 24, so any other value is an error there. |
 | `--diffusion-output-num-frames` | int | `1` | Rollout frame count; SFT target media must already have it. An H3 rollout renders at 24 fps for 4 to 15 s; the request names it by duration, frames / 24. |
-| `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR and the OpenAI-API reward round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
+| `--rollout-video-dtype` | enum | `keep` | `keep` / `uint8`: dtype of the decoded video in rollout and eval responses. `uint8` quantizes engine-side by truncation (×255, then clamp), cutting the response ~4x (with `--use-output-store`, the stored output). That matches the PickScore reward path; HPS, OCR, the OpenAI-API, VideoAlign, DeSync and ImageBind rewards round instead, so keep `keep` for them and for any consumer that needs the float tensor. |
 | `--diffusion-guidance-scale` | float | `4.0` | |
 | `--diffusion-guidance-scale-2` | float | – | Wan2.2 low-noise expert; **required** when training it. |
 | `--diffusion-true-cfg-scale` | float | – | |
@@ -320,7 +320,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `openai_api` / `custom_api` / `none`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms), or per-view mappings under `--stream-mode separate` (`visual=pickscore,audio=0.7*clap+0.3*audiobox`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type`; ignored when `--custom-rm-path` is set. |
+| `--rm-type` | str | – | Single built-in reward (`pickscore` / `hps` / `hpsv3` / `geneval` / `ocr` / `clap` / `dover` / `audiobox` / `videoalign` / `desync` / `imagebind` / `openai_api` / `custom_api` / `none`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps` for monitor-only components, `1.0*pickscore-0.2*ocr` for penalty terms), or per-view mappings under `--stream-mode separate` (`visual=pickscore,audio=0.7*clap+0.3*audiobox`). `none` returns constant 0 and skips decoding training rollouts when no active scorer reads media. Overridable per sample via `metadata.rm_type`; ignored when `--custom-rm-path` is set. |
 | `--custom-api-rm-config` | str | – | Required for `--rm-type custom_api`: a YAML file or inline `base64:<payload>` with `actor_class`, `actor_kwargs`, `max_concurrency`. A flat mapping configures the default OpenAI-compatible image actor. |
 | `--openai-api-rm-config` | str | – | Required for `--rm-type openai_api`; same format as `--custom-api-rm-config`. |
 | `--group-rm` | flag | off | Score a whole prompt group at once. |
@@ -369,6 +369,23 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--audiobox-batch-size` | int | `8` | Samples per actor call; their 10 s windows are stacked into one forward. |
 | `--audiobox-checkpoint-path` | str | – | `facebook/audiobox-aesthetics` repo id or a local dir; unset downloads the HF repo. |
 | `--audiobox-score-type` | enum | `pq` | `pq` / `pc` / `ce` / `cu`: the aesthetic axis GRPO trains on. |
+| `--videoalign-num-workers` | int | `1` | |
+| `--videoalign-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--videoalign-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--videoalign-batch-size` | int | `4` | Videos per actor call, embedded in one forward. |
+| `--videoalign-model-path` | str | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor for `--rm-type videoalign`. |
+| `--videoalign-checkpoint-path` | str | – | Local VideoReward `model.pth`; unset downloads it from `KwaiVGI/VideoReward`. |
+| `--videoalign-score-type` | enum | `overall` | `overall` / `vq` / `mq` / `ta`: the score GRPO trains on; `overall` is the sum of the normalized heads. |
+| `--desync-num-workers` | int | `1` | |
+| `--desync-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--desync-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--desync-batch-size` | int | `8` | Samples per actor call. |
+| `--desync-checkpoint-path` | str | – | Local `synchformer_state_dict.pth`; unset downloads it from `hkchengrex/MMAudio`. |
+| `--imagebind-num-workers` | int | `1` | |
+| `--imagebind-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
+| `--imagebind-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
+| `--imagebind-batch-size` | int | `8` | Samples per actor call, embedded in one forward. |
+| `--imagebind-checkpoint-path` | str | – | Local `imagebind_huge.pth`; unset downloads the official checkpoint. |
 | `--ocr-num-workers` | int | `4` | |
 | `--rollout-parser-num-workers` | int | `1` | Ray actors deserializing rollout responses. Raise when trajectory tensors are large. |
 | `--rollout-fetch-in-parser` | flag | off | Parser actors pick the least-loaded engine through the miles router, then fetch and parse its response in place, skipping the router's data plane and the manager's event loop. Requires `--use-miles-router` and at least as many parser workers as concurrency slots. |
@@ -395,7 +412,8 @@ Every one takes a dotted path.
 | `--lora-rank` / `--lora-alpha` | int | `64` / `64` | |
 | `--lora-adapter-path` | str+ | – | PEFT adapter directories the actor continues from, one per `--update-weight-target-module` entry, in order; `--lora-rank` / `--lora-alpha` must match their configs. |
 | `--lora-target-modules` | str+ | – | Defaults per model family. |
-| `--lora-init-weights` | str | `gaussian` | `kaiming-uniform` maps to PEFT's default; other PEFT schemes pass through. |
+| `--lora-init-weights` | str | `gaussian` | `kaiming-uniform` maps to PEFT's default; other PEFT schemes pass through. Native LoRA takes `gaussian` or `kaiming-uniform` only. |
+| `--lora-forward` | str | `unmerged` | Native LoRA only. `unmerged` adds each adapter's low-rank update to its module's output; `merged` runs on the weight with the adapter merged in, the weight the sync sends the rollout, at the cost of a merge per weight per forward and the merged weight kept for the backward; needs `--gradient-checkpointing`. |
 | `--lora-ipc-weight-sync` | flag | off | Push only `lora_A`/`lora_B` over CUDA IPC and let the rollout merge them (`weight_update_mode=lora_merge`); without it, the trainer merges LoRA into the base weights and pushes full weights. Requires `--use-lora`, and `--colocate` whenever weights are synced (not under `--train-only` / `--debug-rollout-only`). Without `--colocate`, LoRA always pushes `lora_A`/`lora_B` over NCCL for the rollout to merge. |
 
 ### EMA

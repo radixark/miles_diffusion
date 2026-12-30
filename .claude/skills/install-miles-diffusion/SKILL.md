@@ -107,8 +107,8 @@ export NCCL_NVLS_ENABLE=0        # partial-node containers have no IMEX multicas
 python3 scripts/run_diffusion_grpo_sd3_ocr_sglang.py --cuda-visible-devices 0,1
 ```
 
-Without `NCCL_NVLS_ENABLE=0`, `execute_train` enables NVLink SHARP whenever it sees NVLink and
-NCCL dies in `FSDPTrainRayActor.init` with `Failed to bind NVLink SHARP (NVLS) Multicast memory`.
+`execute_train` passes `NCCL_NVLS_ENABLE` through and never sets it. Do not export `1` here: it disables
+NCCL's fallback, which then dies with `Failed to bind NVLink SHARP (NVLS) Multicast memory`.
 On a fresh HF cache the SD3.5 download pulls both `model.safetensors` and `model.fp16.safetensors`
 for the CLIP encoders; sglang's fast loader refuses the duplicate tensor names, logs a traceback
 and falls back to the native loader. The run continues.

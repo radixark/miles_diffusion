@@ -226,8 +226,6 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         f"--diffusion-output-num-frames {args.num_frames} "
         "--diffusion-flow-shift 12.0 "
         "--diffusion-audio-flow-shift 3.0 "
-        # H3 drops fps from the request; this sets the playback rate of the logged and saved media.
-        "--diffusion-fps 24 "
     )
 
     eval_args = (

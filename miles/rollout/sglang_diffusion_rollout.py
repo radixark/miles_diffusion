@@ -6,7 +6,7 @@ import operator
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, ClassVar
 
 import msgspec
 import numpy as np
@@ -89,8 +89,8 @@ def build_rollout_sampling_params(
     if args.diffusion_output_num_frames is not None:
         sampling_params["num_frames"] = int(args.diffusion_output_num_frames)
 
-    if args.diffusion_fps is not None:
-        sampling_params["fps"] = int(args.diffusion_fps)
+    if args.video_fps is not None:
+        sampling_params["fps"] = args.video_fps
 
     extra_sampling_params = dict(extra_sampling_params or {})
     extra_sampling_params["quality"] = args.diffusion_quality
@@ -122,6 +122,23 @@ def build_rollout_generate_payload(
 
 class GenerateState(metaclass=SingletonMeta):
     """Global state for sglang-diffusion image rollout."""
+
+    _trainer_rollout_runtime: ClassVar[Any] = None
+
+    @classmethod
+    def set_trainer_rollout_runtime(cls, runtime: Any) -> None:
+        """Bind FSDP actor handles and engine sleep/wake hooks inside the RolloutManager process."""
+        cls._trainer_rollout_runtime = runtime
+
+    @classmethod
+    def require_trainer_rollout_runtime(cls) -> Any:
+        runtime = cls._trainer_rollout_runtime
+        if runtime is None or not runtime.actors:
+            raise RuntimeError(
+                "Trainer rollout runtime was not initialized on RolloutManager; "
+                "ensure create_training_models registers actor handles before generate/eval"
+            )
+        return runtime
 
     def __init__(self, args: Namespace) -> None:
         self.args = args
@@ -218,13 +235,53 @@ def check_extra_stream_sde_args(args: Namespace, samples: list[Sample]) -> None:
                 )
 
 
+async def fetch_and_parse_microgroup(
+    args: Namespace,
+    state: GenerateState,
+    microgroup: list[Sample],
+    payload: dict[str, Any],
+) -> list[Sample]:
+    """POST ``payload`` to the SGLang router and parse the response through the Ray parser pool."""
+    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/rollout/generate"
+    st = hooks.StageTimer()
+    if args.rollout_fetch_in_parser:
+        with st.stage("generate"):
+            router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+            i = state.next_parser_idx()
+            queued = state.parser_inflight[i]
+            state.parser_inflight[i] += 1
+            parser, pending = state.response_parsers[i], microgroup
+            try:
+                microgroup = await asyncio.to_thread(
+                    lambda: ray.get(parser.fetch_and_apply.remote(pending, router_url, payload))
+                )
+            finally:
+                state.parser_inflight[i] -= 1
+    else:
+        with st.stage("generate"):
+            raw = await post(url, payload, raw=True)
+        with st.stage("deserialize"):
+            i = state.next_parser_idx()
+            queued = state.parser_inflight[i]
+            state.parser_inflight[i] += 1
+            # .remote() copies the ~1GB body into plasma in the calling thread; keep it off the event loop
+            parser, pending = state.response_parsers[i], microgroup
+            try:
+                microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
+            finally:
+                state.parser_inflight[i] -= 1
+    for sample in microgroup:
+        sample.parser_max_queue_depth = float(queued)
+    st.attach(microgroup)
+    return microgroup
+
+
 async def generate_microgroup(
     args: Namespace, microgroup: list[Sample], sampling_params: dict[str, Any], *, evaluation: bool = False
 ) -> list[Sample]:
     """Generate using traditional SGLang router with token-based workflow"""
 
     state = GenerateState(args)
-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/rollout/generate"
 
     # Prepare payload for sglang-diffusion server
     # SGL-D TODO: support seed list for multiple samples in one request
@@ -256,37 +313,7 @@ async def generate_microgroup(
     payload = build_rollout_generate_payload(
         sampling_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup)
     )
-
-    st = hooks.StageTimer()
-    if args.rollout_fetch_in_parser:
-        with st.stage("generate"):
-            router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-            i = state.next_parser_idx()
-            queued = state.parser_inflight[i]
-            state.parser_inflight[i] += 1
-            parser, pending = state.response_parsers[i], microgroup
-            try:
-                microgroup = await asyncio.to_thread(
-                    lambda: ray.get(parser.fetch_and_apply.remote(pending, router_url, payload))
-                )
-            finally:
-                state.parser_inflight[i] -= 1
-    else:
-        with st.stage("generate"):
-            raw = await post(url, payload, raw=True)
-        with st.stage("deserialize"):
-            i = state.next_parser_idx()
-            queued = state.parser_inflight[i]
-            state.parser_inflight[i] += 1
-            # .remote() copies the ~1GB body into plasma in the calling thread; keep it off the event loop
-            parser, pending = state.response_parsers[i], microgroup
-            try:
-                microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
-            finally:
-                state.parser_inflight[i] -= 1
-    for sample in microgroup:
-        sample.parser_max_queue_depth = float(queued)
-    st.attach(microgroup)
+    microgroup = await fetch_and_parse_microgroup(args, state, microgroup, payload)
     if not evaluation:
         check_extra_stream_sde_args(args, microgroup)
 
@@ -380,6 +407,7 @@ async def generate_and_rm_microgroup(
                 microgroup = await generate_microgroup(args, microgroup, sampling_params, evaluation=evaluation)
     # Before any reward releases the decoded media; an engine that skips the decode leaves nothing to check.
     check_generated_num_frames(microgroup, state.train_pipeline_config_cls)
+    label_generated_video_fps(microgroup, args.video_fps, state.train_pipeline_config_cls)
 
     # for the rm that need the whole group, we will not do the rm here
     if args.group_rm:
@@ -462,6 +490,24 @@ def check_generated_num_frames(microgroup: list[Sample], train_pipeline_config_c
                 f"rollout returned {rendered} frames for a {sample.num_frames}-frame request, which renders "
                 f"{expected} (prompt {str(sample.prompt)[:60]!r}); the shape strategy and the engine disagree"
             )
+
+
+def label_generated_video_fps(
+    microgroup: list[Sample], video_fps: float | None, train_pipeline_config_cls: type
+) -> None:
+    """Give each generated video the fps it plays at, which rewards that read it by time and saved media use."""
+    for sample in microgroup:
+        if sample.generated_output is None:
+            continue
+        num_frames = generated_output_num_frames(sample.generated_output.shape)
+        if num_frames == 1:
+            continue
+        if video_fps is None:
+            raise ValueError(
+                f"rollout returned a {num_frames}-frame video, but its fps is unknown: "
+                f"{train_pipeline_config_cls.__name__} declares no default_video_fps and --video-fps is unset"
+            )
+        sample.video_fps = video_fps
 
 
 async def generate_and_rm_group(

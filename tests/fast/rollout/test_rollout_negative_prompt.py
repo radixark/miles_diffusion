@@ -26,7 +26,7 @@ def _args(**overrides):
         diffusion_guidance_scale_2=None,
         diffusion_true_cfg_scale=None,
         diffusion_output_num_frames=None,
-        diffusion_fps=None,
+        video_fps=None,
         primary_stream="visual",
         diffusion_sde_type={"visual": "sde"},
         diffusion_noise_level={"visual": 0.7},
@@ -52,6 +52,12 @@ def test_the_forwards_extra_streams_are_requested_for_training_rollouts_only():
     asked = _args(forward_extra_streams=["audio"])
     assert build_rollout_sampling_params(asked)["rollout_extra_streams"] == ["audio"]
     assert "rollout_extra_streams" not in build_rollout_sampling_params(asked, evaluation=True)
+
+
+def test_the_request_sends_the_fps_the_family_renders_at():
+    """The engine and the rewards that read video by time must see one fps, args.video_fps."""
+    assert "fps" not in build_rollout_sampling_params(_args())
+    assert build_rollout_sampling_params(_args(video_fps=12.5))["fps"] == 12.5
 
 
 def test_the_primary_streams_settings_are_the_top_level_and_others_are_overrides():

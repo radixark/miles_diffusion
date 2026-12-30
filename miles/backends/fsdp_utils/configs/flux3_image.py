@@ -12,6 +12,7 @@ from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_
 @register_train_pipeline_config("flux3_image")
 class Flux3ImageTrainPipelineConfig(TrainPipelineConfig):
     tasks = ("t2i",)
+    supports_batched_forward = False
     hf_ckpt_name_patterns = ("flux-3-image-klein-base",)
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.flux3_image"
@@ -31,7 +32,9 @@ class Flux3ImageTrainPipelineConfig(TrainPipelineConfig):
         if cfg_scale is None:
             cfg_scale = args.diffusion_guidance_scale
         # Unpatched, the engine runs the whole CFG pair even at a scale of 1.
-        if cfg_scale <= 1.0 and "flux3_image" not in args.rollout_patch_groups:
+        from miles.utils.arguments import rollout_skips_dit
+
+        if cfg_scale <= 1.0 and not rollout_skips_dit(args) and "flux3_image" not in args.rollout_patch_groups:
             raise ValueError("flux3_image CFG off (a CFG scale <= 1) needs --rollout-patch-group flux3_image")
 
     def process_timestep_as_input(self, timesteps: torch.Tensor) -> torch.Tensor:

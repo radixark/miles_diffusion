@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import os
+from typing import Literal
 
 import torch
 from miles.utils.types import CondKwargs
@@ -92,16 +93,23 @@ class TrainPipelineConfig(abc.ABC):
     # The streams the trained forward reads besides the primary one; the engine rolls them out next to it.
     forward_extra_streams: tuple[str, ...] = ()
     lora_target_modules: list[str] = ["to_q", "to_k", "to_v", "to_out.0"]
+    # "peft" wraps the model with PEFT; "native" adapts its nn.Linear and GroupedLinear modules (models/native_lora.py).
+    lora_implementation: Literal["peft", "native"] = "peft"
     optimizer_state_allowed_missing: list[str] = []
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
     hf_ckpt_name_patterns: tuple[str, ...] = ()
     supports_cfg_training: bool = True
+    # False for families whose forward accepts only a single sample per call (e.g. packed-sequence H3 or unmasked FLUX.3).
+    supports_batched_forward: bool = True
     # Opt-in: train forward must take each sample's grid from rollout cond rather than global height/width.
     supports_mixed_resolution: bool = False
     # Required height/width pixel multiple for mixed-resolution rollouts (e.g. 16 for 8x VAE x 2x2 patch).
     resolution_granularity: int | None = None
     # Opt-in: train forward must take each sample's frame count from its rollout, not --diffusion-output-num-frames.
     supports_mixed_num_frames: bool = False
+    # The fps the engine renders a video at when the request names none (its sampling params' default), not
+    # necessarily whole (MAGI-2 previews at 12.5); None for a family without video. --video-fps overrides it.
+    default_video_fps: float | None = None
     # Opt-in: the --fsdp-attention-backend values on which model_backend_path implements enable_attention_output_cache.
     attention_output_cache_backends: tuple[str, ...] = ()
     # Mirrors serial sgl-d serving; not valid when the rollout engine runs --enable-cfg-parallel (branches split per rank, different combine formula).
@@ -123,6 +131,11 @@ class TrainPipelineConfig(abc.ABC):
     @classmethod
     def rollout_encode_uses_vae(cls, args) -> bool:
         """Whether SGLang's encode-only stage needs a VAE loaded (reference-media / image-conditioned tasks)."""
+        if args.diffusion_task is None:
+            raise ValueError(
+                f"--rollout-denoise-backend trainer requires --diffusion-task to determine whether SGLang "
+                f"0-step encoding needs a VAE ({cls.__name__} declares no tasks)"
+            )
         return args.diffusion_task not in ("t2i", "t2v", "t2va")
 
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract

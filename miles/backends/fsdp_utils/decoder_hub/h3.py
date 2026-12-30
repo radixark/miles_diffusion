@@ -22,9 +22,23 @@ _H3_VIDEO_PATCH_SIZE = (1, 2, 2)
 _H3_AUDIO_CHANNELS = 2
 
 
-def _ensure_sglang_server_args(ckpt_dir: str) -> None:
-    """Initialize SGLang global ServerArgs once from the local checkpoint without hitting HF Hub."""
+def _resolve_h3_pipeline_config(ckpt_dir: str, hf_checkpoint: str):
+    """Resolve the variant-specific H3 PipelineConfig via SGLang's registry without hitting HF Hub."""
     from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import MiniMaxH3PipelineConfig
+    from sglang.multimodal_gen.registry import get_model_info, get_non_diffusers_pipeline_name
+
+    for candidate in dict.fromkeys((hf_checkpoint, ckpt_dir)):
+        if not candidate:
+            continue
+        if get_non_diffusers_pipeline_name(candidate) is not None or os.path.isdir(candidate):
+            info = get_model_info(candidate, backend="sglang")
+            if info is not None and info.pipeline_config_cls is not None:
+                return info.pipeline_config_cls()
+    return MiniMaxH3PipelineConfig()
+
+
+def _ensure_sglang_server_args(ckpt_dir: str, hf_checkpoint: str):
+    """Initialize SGLang global ServerArgs once from the local checkpoint and return its PipelineConfig."""
     from sglang.multimodal_gen.runtime.server_args.server_args import (
         ServerArgs,
         get_global_server_args,
@@ -32,16 +46,18 @@ def _ensure_sglang_server_args(ckpt_dir: str) -> None:
     )
 
     try:
-        get_global_server_args()
+        return get_global_server_args().pipeline_config
     except ValueError:
+        pipeline_config = _resolve_h3_pipeline_config(ckpt_dir, hf_checkpoint)
         subfolder = "FL2VA" if os.path.isdir(os.path.join(ckpt_dir, "FL2VA")) else None
         set_global_server_args(
             ServerArgs(
                 model_path=ckpt_dir,
                 model_subfolder=subfolder,
-                pipeline_config=MiniMaxH3PipelineConfig(),
+                pipeline_config=pipeline_config,
             )
         )
+        return pipeline_config
 
 
 def _resolve_h3_checkpoint_dir(hf_checkpoint: str) -> str:
@@ -79,7 +95,6 @@ def _load_h3_video_vae_on_cpu(ckpt_dir: str):
     from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    _ensure_sglang_server_args(ckpt_dir)
     vae_dir = _resolve_component_dir(ckpt_dir, "video_vae")
     with open(os.path.join(vae_dir, "config.json")) as f:
         vae_json = json.load(f)
@@ -133,6 +148,7 @@ class H3TrainerDecoder(TrainerMediaDecoder):
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         self._ckpt_dir: str | None = None
+        self._trim_audio_to_video: bool = False
         self._video_vae = None
         self._video_arch = None
         self._audio_vae = None
@@ -142,6 +158,8 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         if self._ckpt_dir is None:
             self._ckpt_dir = _resolve_h3_checkpoint_dir(self.args.hf_checkpoint)
         if self._video_vae is None:
+            pipeline_config = _ensure_sglang_server_args(self._ckpt_dir, self.args.hf_checkpoint)
+            self._trim_audio_to_video = bool(pipeline_config.trim_audio_to_video)
             logger.info("Loading MiniMax H3 video VAE on CPU for trainer-side rollout decoding")
             self._video_vae, self._video_arch = _load_h3_video_vae_on_cpu(self._ckpt_dir)
         if need_audio and self._audio_vae is None:
@@ -214,7 +232,13 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         # [1, C, F, H, W] -> [C, F, H, W] float32 in [0, 1] on CPU.
         return frames[0].to(dtype=torch.float32).contiguous().cpu()
 
-    def _decode_audio(self, audio_rows: torch.Tensor, *, device: torch.device) -> tuple[torch.Tensor, int]:
+    def _decode_audio(
+        self,
+        audio_rows: torch.Tensor,
+        *,
+        device: torch.device,
+        num_frames: int | None = None,
+    ) -> tuple[torch.Tensor, int]:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
             minimax_h3_unpack_audio_tokens,
         )
@@ -238,7 +262,12 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         with _deterministic_audio_decode_context():
             waveform = self._audio_vae.decode(audio_decode_latent)
         waveform = _canonical_output_audio_waveform(waveform, batch_size=1)
-        return waveform[0].to(dtype=torch.float32).contiguous().cpu(), int(self._audio_vae.sample_rate)
+        sample_rate = int(self._audio_vae.sample_rate)
+        if self._trim_audio_to_video and num_frames and self.args.video_fps:
+            num_samples = round(int(num_frames) / float(self.args.video_fps) * sample_rate)
+            if 0 < num_samples < int(waveform.shape[-1]):
+                waveform = waveform[..., :num_samples].contiguous()
+        return waveform[0].to(dtype=torch.float32).contiguous().cpu(), sample_rate
 
     def decode_one(
         self,
@@ -259,5 +288,9 @@ class H3TrainerDecoder(TrainerMediaDecoder):
         audio = None
         sample_rate = None
         if decode_audio and "audio" in final_latents:
-            audio, sample_rate = self._decode_audio(final_latents["audio"], device=device)
+            audio, sample_rate = self._decode_audio(
+                final_latents["audio"],
+                device=device,
+                num_frames=int(visual.shape[1]),
+            )
         return DecodedMedia(visual=visual, audio=audio, audio_sample_rate=sample_rate)
