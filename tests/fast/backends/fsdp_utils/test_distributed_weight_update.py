@@ -209,6 +209,7 @@ def test_frozen_parameters_take_the_forward_dtype_only_where_the_forward_alone_r
         fsdp_frozen_params_in_forward_dtype=True,
         fsdp_master_dtype="fp32",
         use_lora=False,
+        lora_implementation="peft",
         lora_ipc_weight_sync=False,
         colocate=True,
         train_only=False,

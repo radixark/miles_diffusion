@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from itertools import chain
@@ -76,13 +77,18 @@ def holds_on_every_rank(condition: bool, *, what: str) -> bool:
     return all(conditions)
 
 
+def _base_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """The state dict without LoRA adapters, which no checkpoint file holds."""
+    return {name: tensor for name, tensor in model.state_dict().items() if not _is_lora_param_name(name)}
+
+
 def _state_mismatch(model: torch.nn.Module, files: list[Path]) -> str | None:
     """Why the files cannot hold the model's state dict: a tensor of it missing from the files or saved with another
     shape, or a buffer outside the state dict that the constructor left on meta (no file holds it). The files may
     hold tensors the model does not have."""
     from safetensors import safe_open
 
-    state = model.state_dict()
+    state = _base_state(model)
     on_meta = [name for name, buffer in model.named_buffers() if name not in state and buffer.is_meta]
     if on_meta:
         return f"buffers outside the state dict are on meta and in no file: {on_meta}"
@@ -100,7 +106,8 @@ def _state_mismatch(model: torch.nn.Module, files: list[Path]) -> str | None:
 def load_safetensors_to_fsdp(model: torch.nn.Module, files: list[Path], *, cpu_offload: bool) -> None:
     """Materialize FSDP2 shards by reading each rank's own slice of every parameter from the files.
 
-    A buffer outside the state dict is in no file: it keeps the value the constructor computed on this rank.
+    A buffer outside the state dict is in no file: it keeps the value the constructor computed on this rank. Nor is a
+    LoRA adapter: it comes out without values.
     """
     # Every rank raises or none does: a rank raising alone would leave the others in the collective read.
     mismatches = [None] * dist.get_world_size()
@@ -120,7 +127,7 @@ def load_safetensors_to_fsdp(model: torch.nn.Module, files: list[Path], *, cpu_o
     with tempfile.TemporaryDirectory() as folder:
         for file in files:
             os.symlink(file.resolve(), Path(folder) / file.name)
-        dcp.load(model.state_dict(), storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4))
+        dcp.load(_base_state(model), storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4))
     if cpu_offload:
         # CPUOffloadPolicy manages params only; buffers must live on GPU for forward.
         for buffer in model.buffers():
@@ -438,5 +445,10 @@ def save(actor: Any, iteration: int) -> None:
         tracker_file = base_dir / "latest_checkpointed_iteration.txt"
         tracker_file.write_text(str(step_id))
         logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
+        if actor.args.save_total_limit is not None:
+            # By time, not by step: the directory may hold later steps of an earlier run.
+            by_time = sorted(base_dir.glob("iter_*"), key=lambda path: path.stat().st_mtime)
+            for old_dir in by_time[: -actor.args.save_total_limit]:
+                shutil.rmtree(old_dir)
 
     dist.barrier()

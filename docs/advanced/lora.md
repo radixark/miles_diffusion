@@ -1,6 +1,6 @@
 ---
 title: LoRA Training and Weight Sync
-description: PEFT LoRA on FSDP diffusion actors and weight sync to sglang-diffusion rollout engines over CUDA IPC or NCCL.
+description: PEFT or native LoRA on FSDP diffusion actors and weight sync to sglang-diffusion rollout engines over CUDA IPC or NCCL.
 ---
 Miles-diffusion trains LoRA adapters on the FSDP actor and syncs them to
 sglang-diffusion rollout engines each iteration. The rollout engine has no PEFT
@@ -33,7 +33,7 @@ training), leave out `--lora-ipc-weight-sync`: LoRA always pushes only
 
 | Flag | Purpose |
 |---|---|
-| `--use-lora` | Enable PEFT LoRA on the FSDP actor |
+| `--use-lora` | Enable LoRA on the FSDP actor: PEFT, or native when the family's `TrainPipelineConfig` says so |
 | `--lora-ipc-weight-sync` | Push only `lora_A`/`lora_B` over CUDA IPC; rollout merges locally (requires `--colocate`) |
 | `--lora-rank` | LoRA rank (recipe-specific; often 32 or 64) |
 | `--lora-alpha` | LoRA alpha (typically 2× rank) |
@@ -88,6 +88,25 @@ W_merged = W_base + (B @ A) * scaling
 
 on the fly, strips PEFT key prefixes, and pushes standard weight names that
 sglang-d expects (e.g. `transformer_blocks.0.attn.to_q.weight`).
+
+### Native LoRA
+
+A family whose `TrainPipelineConfig` sets `lora_implementation = "native"` trains
+LoRA without PEFT (`miles/backends/fsdp_utils/models/native_lora.py`), behind
+PEFT's interface: `get_native_lora_model(model, LoraConfig)` as `get_peft_model`,
+adapters named `<module>.lora_A.weight` / `<module>.lora_B.weight` as in PEFT's
+saved adapters, and `model.disable_adapter()`. Every plain `nn.Linear` or `GroupedLinear` (one weight
+per group of rows, as experts or modalities) that `--lora-target-modules` names
+gets an adapter, stacked over the groups for a `GroupedLinear`. With `--lora-forward unmerged`
+(the default) the forward adds the low-rank update to the module's output. With `--lora-forward merged`
+it runs on the weight with the adapter merged in, the weight the sync sends the rollout; this costs a merge
+per weight per forward and keeps each merged weight for the backward, so it needs `--gradient-checkpointing`,
+and it refuses a target the family's parallel plan keeps in another dtype than the forward's. Every rank
+reads its own shards of the base, and the adapters are split with the weights they adapt, experts included.
+It syncs by train-side merge only, in float32 rounded once, `--update-weight-buffer-size` of temporaries at
+a time, so it needs `--colocate` without `--lora-ipc-weight-sync`; it reads no PEFT adapter and initializes
+with `gaussian` or `kaiming-uniform`. On a `GroupedLinear`, `--lora-rank` is a multiple of 8. With
+`--expert-parallel-size` above 1, it is also a multiple of `--expert-fsdp-size`, whatever the targets.
 
 ### NCCL sync (no `--colocate`)
 
@@ -155,7 +174,8 @@ for `LoRA weight sync` lines and Ray worker stderr under
 | `miles/backends/training_utils/weight_update/hf_weight_iterator/` | `HfWeightIteratorBase` and bucketing (atomic groups, size-bounded packing), as in miles |
 | `miles/backends/training_utils/weight_update/hf_weight_iterator/atomic_groups.py` | Per-family atomic groups for weights and adapters (today: LoRA adapters the rollout fuses into one layer) |
 | `miles/backends/fsdp_utils/actor.py` | Updater selection |
-| `miles/backends/fsdp_utils/model_loader.py` | LoRA apply via PEFT (`apply_lora`, `load_lora_adapter`) |
+| `miles/backends/fsdp_utils/model_loader.py` | LoRA apply via PEFT (`apply_lora`, `load_lora_adapter`) or natively (`get_native_lora_model`, `init_adapters`) |
+| `miles/backends/fsdp_utils/models/native_lora.py` | Native LoRA on `nn.Linear` and `GroupedLinear` (`models/grouped_linear.py`): adapters, init, merge |
 | `miles/backends/sglang_diffusion_utils/sglang_diffusion_engine.py` | HTTP `update_weights_from_tensor` (IPC) / `update_weights_from_distributed` (NCCL) to rollout |
 | `miles/utils/arguments.py` | `rollout_merges_lora(args)` and LoRA weight-sync validation |
 | `miles/ray/rollout.py` | Engine env vars (`SGLANG_DIFFUSION_LORA_MERGE_FP32`) |

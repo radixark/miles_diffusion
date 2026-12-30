@@ -220,7 +220,13 @@ def make_actor(path, *, use_ema=True, use_lora=False, keep_previous=False):
         micro_step=6,
         train_pipeline_config=SimpleNamespace(optimizer_state_allowed_missing=[]),
         args=SimpleNamespace(
-            save=str(path), load=str(path), ckpt_step=None, use_lora=use_lora, no_save_optim=True, no_load_optim=True
+            save=str(path),
+            load=str(path),
+            ckpt_step=None,
+            use_lora=use_lora,
+            no_save_optim=True,
+            no_load_optim=True,
+            save_total_limit=None,
         ),
     )
 
@@ -256,6 +262,19 @@ def test_checkpoint_restores_ema_without_adam_and_continues_schedule(tmp_path, c
     expected = get_optimizer_state_dict(actor.model, actor.ema_optimizer)
     for name, state in expected["state"].items():
         torch.testing.assert_close(actual["state"][name]["ema"], state["ema"])
+
+
+def test_save_total_limit_keeps_the_newest_checkpoints(tmp_path, cpu_checkpoint):
+    actor = make_actor(tmp_path, use_ema=False)
+    # The last one is of a run started over in the same directory.
+    for iteration in (19, 20):
+        checkpoint.save(actor, iteration=iteration)
+    actor.args.save_total_limit = 2
+    checkpoint.save(actor, iteration=1)
+    assert sorted(path.name for path in tmp_path.glob("iter_*")) == ["iter_0000002", "iter_0000021"]
+    checkpoint.save(actor, iteration=2)
+    assert sorted(path.name for path in tmp_path.glob("iter_*")) == ["iter_0000002", "iter_0000003"]
+    assert checkpoint.load(make_actor(tmp_path, use_ema=False)) is not None
 
 
 def test_legacy_checkpoint_seeds_ema_from_loaded_actor(tmp_path, cpu_checkpoint, caplog):

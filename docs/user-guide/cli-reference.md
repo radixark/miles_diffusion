@@ -141,7 +141,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--train-backend` | enum | `fsdp` | Only value. |
 | `--fsdp-master-dtype` | enum | `fp32` | `fp32` / `bf16` / `fp16`. Load, shard, and optimizer-state precision. |
 | `--fsdp-reduce-dtype` | enum | `fp32` | `bf16` matches flow_grpo's all-bf16 policy but adds cross-rank add-noise. |
-| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
+| `--fsdp-frozen-params-in-forward-dtype` | flag | off | Store frozen parameters (a LoRA model's base, the teacher and reference models) in the dtype the forward reads them in, cast once at load: the same forward values, half the shard memory under an fp32 master and a bf16 forward. Trainable parameters keep `--fsdp-master-dtype`, which must be `fp32`. Not with a PEFT LoRA weight sync that pushes merged weights (`--colocate` without `--lora-ipc-weight-sync`). |
 | `--diffusion-forward-dtype` | enum | `bf16` | `bf16` / `fp16` / `fp32`. |
 | `--fsdp-cpu-offload` | flag | off | Offloads params, grads, optimizer state; the optimizer then runs on CPU. |
 | `--fsdp-cpu-backend` | str | `gloo` | CPU process group for the above. |
@@ -396,7 +396,8 @@ Every one takes a dotted path.
 | `--lora-rank` / `--lora-alpha` | int | `64` / `64` | |
 | `--lora-adapter-path` | str+ | – | PEFT adapter directories the actor continues from, one per `--update-weight-target-module` entry, in order; `--lora-rank` / `--lora-alpha` must match their configs. |
 | `--lora-target-modules` | str+ | – | Defaults per model family. |
-| `--lora-init-weights` | str | `gaussian` | `kaiming-uniform` maps to PEFT's default; other PEFT schemes pass through. |
+| `--lora-init-weights` | str | `gaussian` | `kaiming-uniform` maps to PEFT's default; other PEFT schemes pass through. Native LoRA takes `gaussian` or `kaiming-uniform` only. |
+| `--lora-forward` | str | `unmerged` | Native LoRA only. `unmerged` adds each adapter's low-rank update to its module's output; `merged` runs on the weight with the adapter merged in, the weight the sync sends the rollout, at the cost of a merge per weight per forward and the merged weight kept for the backward; needs `--gradient-checkpointing`. |
 | `--lora-ipc-weight-sync` | flag | off | Push only `lora_A`/`lora_B` over CUDA IPC and let the rollout merge them (`weight_update_mode=lora_merge`); without it, the trainer merges LoRA into the base weights and pushes full weights. Requires `--use-lora`, and `--colocate` whenever weights are synced (not under `--train-only` / `--debug-rollout-only`). Without `--colocate`, LoRA always pushes `lora_A`/`lora_B` over NCCL for the rollout to merge. |
 
 ### EMA
@@ -416,6 +417,7 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--save` | str | – | |
 | `--save-interval` | int | – | Requires `--save`. |
+| `--save-total-limit` | int | – | Keeps only the newest N checkpoints of `--save`, newest by modification time, deleting older ones after each save. Default: all. |
 | `--no-save-optim` | flag | off | Skips AdamW and LR-scheduler state; `--load` still resumes the model, EMA, and RNG with a fresh optimizer. |
 | `--load` | str | – | |
 | `--ckpt-step` | int | – | Defaults to `latest_checkpointed_iteration.txt`. |
@@ -428,7 +430,8 @@ Every one takes a dotted path.
 |---|---|---|---|
 | `--use-wandb` | flag | off | |
 | `--wandb-project` | str | – | |
-| `--wandb-group` / `--wandb-run-id` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-group` / `--wandb-team` / `--wandb-host` / `--wandb-key` | str | – | |
+| `--wandb-run-id` | str | – | Logs to the W&B run with this id, resuming it if it exists, so a job restarted from a checkpoint keeps one run. Default: a new run. |
 | `--wandb-mode` | enum | – | `online` / `offline` / `disabled`. Overrides `WANDB_MODE`. |
 | `--wandb-dir` | str | – | Defaults to `./wandb`. |
 | `--disable-wandb-random-suffix` | flag | off | Run names include a random suffix by default; pass this flag to disable it. |

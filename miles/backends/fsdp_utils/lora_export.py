@@ -1,9 +1,9 @@
 """Convert a PEFT LoRA DCP checkpoint into one loader-ready safetensors file.
 
 Renames ``model_state.model.base_model.model.<m>.lora_{A,B}.default.weight`` (the
-PEFT DCP layout every miles LoRA run saves) to ``transformer.<m>.lora_{A,B}.weight``,
+PEFT DCP layout every PEFT LoRA run saves) to ``transformer.<m>.lora_{A,B}.weight``,
 plus an ``adapter_config.json`` sidecar so loaders pick up lora_alpha. Multi-DiT
-families are not handled yet and fail the layout check loudly.
+families and native LoRA checkpoints are not handled and fail the layout check loudly.
 """
 
 from __future__ import annotations
