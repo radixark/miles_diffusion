@@ -4,11 +4,8 @@ from contextlib import contextmanager
 
 import torch
 from torch.distributed.fsdp import FSDPModule
-from torch.distributed.tensor import DTensor
 
-
-def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+from .dtensor import to_local
 
 
 def reshard_model(model: torch.nn.Module) -> None:
@@ -66,13 +63,11 @@ class EMAOptimizer(torch.optim.Optimizer):
                 if optimizer_step <= group["flat_steps"]
                 else min((optimizer_step - group["flat_steps"]) * group["uprate"], group["uphold"])
             )
-            ema_tensors = [_local_tensor(self.state[parameter]["ema"]) for parameter in group["params"]]
+            ema_tensors = [to_local(self.state[parameter]["ema"]) for parameter in group["params"]]
             if self.keep_previous:
-                previous_tensors = [
-                    _local_tensor(self.state[parameter]["previous_ema"]) for parameter in group["params"]
-                ]
+                previous_tensors = [to_local(self.state[parameter]["previous_ema"]) for parameter in group["params"]]
                 torch._foreach_copy_(previous_tensors, ema_tensors)
-            actor_tensors = [_local_tensor(parameter.detach()) for parameter in group["params"]]
+            actor_tensors = [to_local(parameter.detach()) for parameter in group["params"]]
             torch._foreach_lerp_(ema_tensors, actor_tensors, 1.0 - decay)
 
     @contextmanager
@@ -100,8 +95,8 @@ class EMAOptimizer(torch.optim.Optimizer):
     def _swap_with_actor(self, ema_weights: dict[torch.nn.Parameter, torch.Tensor]) -> None:
         # EMA shares the actor's device, so its own storage holds the actor weights while they are swapped out.
         for parameter, ema_weight in ema_weights.items():
-            actor_tensor = _local_tensor(parameter)
-            ema_tensor = _local_tensor(ema_weight)
+            actor_tensor = to_local(parameter)
+            ema_tensor = to_local(ema_weight)
             actor_copy = actor_tensor.clone()
             actor_tensor.copy_(ema_tensor)
             ema_tensor.copy_(actor_copy)

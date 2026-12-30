@@ -66,7 +66,7 @@ def execute(args: ScriptArgs, data_dir: str) -> None:
         f"{stream_args}"
         "--diffusion-num-steps 24 "
         "--diffusion-output-num-frames 57 "
-        "--diffusion-fps 24 "
+        "--video-fps 24 "
         "--diffusion-guidance-scale 1.0 "
         "--diffusion-noise-level 0.8 "
         "--diffusion-height 512 "

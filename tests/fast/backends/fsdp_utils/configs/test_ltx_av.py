@@ -91,7 +91,7 @@ def _config(with_audio: bool) -> LTXTrainPipelineConfig | LTXAVTrainPipelineConf
     config = (LTXAVTrainPipelineConfig if with_audio else LTXTrainPipelineConfig)()
     config.configure(
         Namespace(
-            diffusion_height=HEIGHT, diffusion_width=WIDTH, diffusion_output_num_frames=NUM_FRAMES, diffusion_fps=FPS
+            diffusion_height=HEIGHT, diffusion_width=WIDTH, diffusion_output_num_frames=NUM_FRAMES, video_fps=FPS
         )
     )
     return config
@@ -316,6 +316,7 @@ class TestValidateArgs:
             sglang_tp_size=tp_size,
             sglang_sp_degree=sp_degree,
             sglang_enable_cfg_parallel=cfg_parallel,
+            rollout_denoise_backend="engine",
         )
 
     @pytest.mark.parametrize(

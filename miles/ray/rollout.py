@@ -121,7 +121,6 @@ class RolloutManager:
         self.nodes_per_engine = max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
         self.rollout_id = -1
-        self._engines_offloaded = False
         self._media_threads: list[threading.Thread] = []
         self._metric_checker = MetricChecker.maybe_create(args)
         self._health_monitor = None
@@ -278,38 +277,30 @@ class RolloutManager:
         self.data_source.load(rollout_id)
 
     def offload(self):
-        if self._engines_offloaded:
-            return []
         self.health_monitoring_pause()
         with timer("rollout_offload"):
-            result = ray.get(
+            return ray.get(
                 [engine.release_memory_occupation.remote() for engine in self.rollout_engines if engine is not None]
             )
-        self._engines_offloaded = True
-        return result
 
     def onload(self, tags: list[str] | None = None):
-        if not self._engines_offloaded:
-            return []
         with timer("rollout_onload"):
-            result = ray.get(
+            return ray.get(
                 [
                     engine.resume_memory_occupation.remote(tags=tags)
                     for engine in self.rollout_engines
                     if engine is not None
                 ]
             )
-        self._engines_offloaded = False
-        return result
 
-    def set_trainer_rollout_actors(self, actors: list[Any], *, dp_size: int, sp_size: int) -> None:
-        from miles.rollout.trainer_diffusion_rollout import TrainerRolloutRuntime, set_trainer_rollout_runtime
+    def set_trainer_rollout_actors(self, actors: list[Any]) -> None:
+        from miles.rollout.sglang_diffusion_rollout import GenerateState
+        from miles.rollout.trainer_diffusion_rollout import TrainerRolloutRuntime
 
-        set_trainer_rollout_runtime(
+        GenerateState.set_trainer_rollout_runtime(
             TrainerRolloutRuntime(
                 actors=actors,
-                dp_size=dp_size,
-                sp_size=sp_size,
+                dp_size=self.train_parallel_config["dp_size"],
                 offload_engines=self.offload,
                 onload_engines=self.onload_weights,
             )
@@ -541,7 +532,6 @@ class RolloutManager:
 
         import wandb
 
-        fps = self.args.diffusion_fps or 8
         with tempfile.TemporaryDirectory() as tmpdir:
             media_dir = save_dir or tmpdir
             os.makedirs(media_dir, exist_ok=True)
@@ -556,14 +546,14 @@ class RolloutManager:
                     reward = s.reward[reward_key] if reward_key else s.reward
                     caption = f"{str(s.prompt)[:160]} | reward={reward}"
                     stem = os.path.join(media_dir, f"{media_key.replace('/', '_')}_{sample_index}")
-                    path = write_sample_media(s, stem, fps=fps)
+                    path = write_sample_media(s, stem)
                     index_rows.append(
                         {"file": os.path.basename(path), "prompt": s.prompt, "seed": s.seed, "reward": reward}
                     )
                     if sample_index >= max_images:
                         continue
                     if path.endswith(".mp4"):
-                        media.append(wandb.Video(path, caption=caption, format="mp4", fps=fps))
+                        media.append(wandb.Video(path, caption=caption, format="mp4", fps=s.video_fps))
                     else:
                         media.append(wandb.Image(path, caption=caption))
                 if media:
@@ -580,8 +570,9 @@ class RolloutManager:
         self.train_parallel_config = config
 
 
-def write_sample_media(sample: Sample, stem: str, *, fps: float) -> str:
-    """Write ``sample.generated_output`` as ``stem.mp4`` (with its audio track, if any) or ``stem.png``."""
+def write_sample_media(sample: Sample, stem: str) -> str:
+    """Write ``sample.generated_output`` as ``stem.mp4`` at its ``video_fps`` (with its audio track, if any) or
+    ``stem.png``."""
     import imageio
 
     # generated_output is [C, F, H, W]; rescale to uint8 once.
@@ -596,7 +587,7 @@ def write_sample_media(sample: Sample, stem: str, *, fps: float) -> str:
     path = f"{stem}.mp4"
     frames = [arr[:, f, :, :].transpose(1, 2, 0) for f in range(arr.shape[1])]
     video_path = path if sample.generated_audio is None else f"{stem}.video.mp4"
-    imageio.mimsave(video_path, frames, fps=fps, codec="libx264", format="FFMPEG")
+    imageio.mimsave(video_path, frames, fps=sample.video_fps, codec="libx264", format="FFMPEG")
     if sample.generated_audio is not None:
         _mux_audio(video_path, sample.generated_audio, sample.audio_sample_rate, path)
         Path(video_path).unlink()
