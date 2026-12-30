@@ -108,6 +108,9 @@ class TinyBackend:
     def safetensors_files(self, component, *, checkpoint_path):
         return self.files
 
+    def checkpoint_name(self, name):
+        return name
+
     def fsdp_parallel_plan(self, model):
         return FSDPParallelPlan(no_split_modules=("TinyBlock",))
 

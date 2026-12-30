@@ -33,6 +33,7 @@ ART_STREAM_VIEW_METRIC_KEYS: tuple[str, ...] = (
     "art_guided_frac",
     "art_masked_frac",
     "art_step_kl",
+    "art_reference_mse",
 )
 
 
@@ -152,7 +153,8 @@ def art_loss_formula(
     write_old_log_prob: bool = False,
     old_log_prob_from_new: bool = False,
 ) -> torch.Tensor | None:
-    """``sigma * mean((v_old - G(c) - v_new)^2)`` per pair and `StreamView`, zero when trust-region masked."""
+    """``sigma * mean((v_old - G(c) - v_new)^2)`` per pair and `StreamView`, zero when trust-region masked, plus
+    ``--diffusion-art-reference-mse-beta * mean((v_new - v_ref)^2)`` for every pair."""
     args = ctx.args
     supervised_streams = args.fsdp_supervised_streams
     stream_views = args.stream_views
@@ -174,6 +176,9 @@ def art_loss_formula(
     next_sigmas_by_stream = prepared.extras["next_sigmas"]
     bsz = len(batch)
     forward_streams = (args.primary_stream, *args.forward_extra_streams)
+    reference_mse_beta = args.diffusion_art_reference_mse_beta
+    if reference_mse_beta > 0 and ref_pred is None:
+        raise ValueError("--diffusion-art-reference-mse-beta needs a reference forward: --ref-mode lora_base or ref")
 
     total_loss_sum: torch.Tensor | None = None
     for view in stream_views:
@@ -205,22 +210,18 @@ def art_loss_formula(
             masked = has_guidance & moves_outward & (kl >= args.diffusion_art_mask_threshold)
         pair_loss = view.scale_and_reduce_mean(residual.square(), sigmas_by_stream, velocity_by_stream)
         view_loss_sum = torch.where(has_guidance & ~masked, pair_loss, 0.0).sum()
+        totals = {"art_guided_frac": has_guidance.sum(), "art_masked_frac": masked.sum(), "art_step_kl": kl.sum()}
+        if reference_mse_beta > 0:
+            # Also for a masked pair: the anchor to the reference model holds wherever the policy term does not.
+            reference = view.cat_tensor({stream_name: ref_pred[stream_name].float() for stream_name in view.streams})
+            reference_mse = (velocity - reference).square().flatten(1).mean(dim=1)
+            view_loss_sum = view_loss_sum + reference_mse_beta * reference_mse.sum()
+            totals["art_reference_mse"] = reference_mse.detach().sum()
         weighted_loss = view.weight_loss(view_loss_sum)
         total_loss_sum = weighted_loss if total_loss_sum is None else total_loss_sum + weighted_loss
 
         with torch.no_grad():
-            emit_stream_view_means(
-                metrics,
-                stream_views,
-                view,
-                {
-                    "art_guided_frac": has_guidance.sum(),
-                    "art_masked_frac": masked.sum(),
-                    "art_step_kl": kl.sum(),
-                },
-                count=bsz,
-                view_loss_total=view_loss_sum,
-            )
+            emit_stream_view_means(metrics, stream_views, view, totals, count=bsz, view_loss_total=view_loss_sum)
 
     assert total_loss_sum is not None
     with torch.no_grad():

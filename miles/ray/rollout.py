@@ -278,9 +278,14 @@ class RolloutManager:
 
     def offload(self):
         self.health_monitoring_pause()
+        drop_weights = self.args.update_weight_target_modules if self.args.offload_rollout_drop_weights else None
         with timer("rollout_offload"):
             return ray.get(
-                [engine.release_memory_occupation.remote() for engine in self.rollout_engines if engine is not None]
+                [
+                    engine.release_memory_occupation.remote(drop_weights)
+                    for engine in self.rollout_engines
+                    if engine is not None
+                ]
             )
 
     def onload(self, tags: list[str] | None = None):

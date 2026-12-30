@@ -117,6 +117,7 @@ def test_art_flash_sparse_high_noise_guidance_and_loss_parity():
         n_samples_per_prompt=2,
         num_steps_per_rollout=1,
         diffusion_art_mask_threshold=1e-5,
+        diffusion_art_reference_mse_beta=0.0,
     )
     raw = {"visual": [0.2, 0.8], "audio": [0.9, 0.1]}
     adv = {"visual": [-1.0, 1.0], "audio": [1.0, -1.0]}
