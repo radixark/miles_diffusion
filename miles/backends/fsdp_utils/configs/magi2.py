@@ -46,6 +46,15 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     rollout_audio_flow_shift = 3.0
 
     @classmethod
+    def rollout_encode_uses_vae(cls, args: Namespace) -> bool:
+        if args.diffusion_task != "t2va":
+            raise ValueError(
+                "MAGI-2 trainer rollout currently supports --diffusion-task t2va only "
+                f"(MAGI-2 VAEs do not support --vae-load-mode encoder_only), got {args.diffusion_task!r}"
+            )
+        return False
+
+    @classmethod
     def validate_args(cls, args: Namespace) -> None:
         # Every check below governs FSDP training; a --debug-rollout-only run builds no trainer.
         if args.debug_rollout_only:

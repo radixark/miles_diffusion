@@ -278,5 +278,99 @@ def test_non_expert_lora_targets_exclude_moe_experts():
     assert adapted_targets == set(NON_EXPERT_LORA_TARGETS)
 
 
+def test_magi2_trainer_rollout_requires_t2va_and_single_sample_batch():
+    """Trainer rollout on MAGI-2 enforces single-sample forwards and --diffusion-task t2va."""
+    from miles.utils.arguments import resolve_trainer_rollout_args
+
+    def _args(**overrides) -> Namespace:
+        base = dict(
+            rollout_denoise_backend="trainer",
+            rollout_trainer_micro_batch_size=1,
+            train_only=False,
+            debug_rollout_only=False,
+            custom_generate_function_path=None,
+            rollout_function_path="miles.rollout.sglang_diffusion_rollout.generate_rollout",
+            rollout_patch_groups=[],
+            sglang_enable_cfg_parallel=False,
+            diffusion_task="t2va",
+        )
+        return Namespace(**(base | overrides))
+
+    ok = _args()
+    resolve_trainer_rollout_args(ok, Magi2TrainPipelineConfig)
+    assert ok.rollout_vae_load_mode == "none"
+
+    with pytest.raises(ValueError, match="supports_batched_forward=False"):
+        resolve_trainer_rollout_args(_args(rollout_trainer_micro_batch_size=2), Magi2TrainPipelineConfig)
+    for bad_task in (None, "ref2va"):
+        with pytest.raises(ValueError, match="--diffusion-task t2va"):
+            resolve_trainer_rollout_args(_args(diffusion_task=bad_task), Magi2TrainPipelineConfig)
+
+
+def test_magi2_trainer_rollout_denoise_dual_stream_dmd2():
+    """run_trainer_rollout_denoise steps MAGI-2's dual-stream packed sequence with exact x0 output."""
+    from miles.backends.fsdp_utils.trainer_rollout import TrainerRolloutTask, run_trainer_rollout_denoise
+    from miles.utils.types import DenoisingEnv
+
+    config = Magi2TrainPipelineConfig()
+    config.configure(Namespace(sequence_parallel_size=1))
+    latents, cond = _latents(), _cond()
+
+    t = torch.linspace(1.0, 0.0, 5, dtype=torch.float32)
+    video_sigmas = 7.0 * t / (1.0 + 6.0 * t)
+    audio_sigmas = 3.0 * t / (1.0 + 2.0 * t)
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=7,
+        initial_latents={"visual": latents["visual"][0], "audio": latents["audio"][0]},
+        uncut_sigmas={"visual": video_sigmas, "audio": audio_sigmas},
+        uncut_timesteps={"visual": video_sigmas[:-1] * 1000.0, "audio": audio_sigmas[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(magi2_packed_sequence=cond)),
+        stop_step_index=2,
+        return_step_indices=[2, 3],
+    )
+    args = Namespace(
+        primary_stream="visual",
+        diffusion_guidance_scale=1.0,
+        diffusion_guidance_scale_2=None,
+        diffusion_true_cfg_scale=None,
+        diffusion_sde_type={"visual": "ode", "audio": "ode"},
+        diffusion_noise_level={"visual": 0.0, "audio": 0.0},
+        diffusion_log_prob_no_const={"visual": True, "audio": True},
+        diffusion_debug_mode=False,
+        diffusion_generator_device="cpu",
+        rollout_trainer_micro_batch_size=1,
+    )
+
+    class _HalfVelocity(torch.nn.Module):
+        def forward(self, **inputs):
+            return inputs["latents"] * 0.5
+
+    (result,) = run_trainer_rollout_denoise(
+        local_tasks=[task],
+        fallback_task=None,
+        args=args,
+        models={"transformer": _HalfVelocity()},
+        train_pipeline_config=config,
+        sde_backends={},
+        compute_noise_pred_fn=lambda model, batch_in: config.compute_noise_pred(
+            model=model,
+            latents_input=batch_in.latents,
+            timesteps_input=batch_in.timesteps_for_model,
+            pos_cond=batch_in.pos_cond,
+        ),
+        device=torch.device("cpu"),
+        distributed=False,
+    )
+    assert set(result.streams) == {"visual", "audio"}
+    for stream_name, uncut in (("visual", video_sigmas), ("audio", audio_sigmas)):
+        traj = result.streams[stream_name].dit_trajectory
+        assert traj.latents.shape[0] == 2
+        assert traj.latent_step_indices.tolist() == [2, 3]
+        assert torch.allclose(traj.sigmas, torch.cat([uncut[:3], uncut[-1:]]))
+        x_stop, x_final = traj.latents[0], traj.latents[1]
+        torch.testing.assert_close(x_final, x_stop - uncut[2] * (0.5 * x_stop), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
