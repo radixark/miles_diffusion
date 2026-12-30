@@ -174,6 +174,8 @@ def test_a_samples_references_become_the_requests_groups_in_order():
 
 
 ACCEPTED = dict(
+    video_fps=25,
+    diffusion_output_num_frames=None,
     loss_type="policy_loss",
     micro_batch_size=1,
     use_lora=False,
@@ -196,12 +198,30 @@ ACCEPTED = dict(
         (dict(loss_type="sft_loss", fsdp_flow_shift={"visual": 7.0}), "--fsdp-flow-shift"),
         (dict(fsdp_attention_backend=None), "_flash_3 or _flash_4"),
         (dict(ulysses_degree=2, ring_algorithm="rotate"), "--ring-algorithm gather"),
+        (dict(video_fps=24), "25 or 12.5 fps"),
+        (dict(diffusion_output_num_frames=125), r"4n\+2 frames at 25 fps"),
+        (dict(video_fps=12.5, diffusion_output_num_frames=126), r"4n\+1 frames at 12.5 fps"),
     ],
 )
 def test_refused_arguments(refused, message):
     Magi2TrainPipelineConfig.validate_args(Namespace(**ACCEPTED))
     with pytest.raises(ValueError, match=message):
         Magi2TrainPipelineConfig.validate_args(Namespace(**ACCEPTED | refused))
+
+
+@pytest.mark.parametrize("fps, num_frames", [(25, 126), (25, 130), (12.5, 61), (12.5, 65)])
+def test_both_frame_rates_take_their_frame_counts(fps, num_frames):
+    args = Namespace(**ACCEPTED | dict(video_fps=fps, diffusion_output_num_frames=num_frames))
+    Magi2TrainPipelineConfig.validate_args(args)
+
+
+@pytest.mark.parametrize("fps", [25, 12.5])
+def test_the_request_names_its_frame_rate_as_target_fps(fps):
+    """The engine refuses a MAGI-2 Base request fps other than 25; target.fps selects the rate."""
+    sampling_params, extra_sampling_params = {"fps": fps, "num_frames": 61}, {"quality": "exact"}
+    Magi2TrainPipelineConfig.apply_rollout_sampling_params(Namespace(), sampling_params, extra_sampling_params)
+    assert sampling_params == {"num_frames": 61}
+    assert extra_sampling_params == {"quality": "exact", "target": {"fps": fps}}
 
 
 if __name__ == "__main__":

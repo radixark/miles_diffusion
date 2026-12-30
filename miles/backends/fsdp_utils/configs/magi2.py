@@ -42,6 +42,15 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        # The causal VAE decodes 4n+1 frames, and at 25 fps repeats the last one.
+        if args.video_fps not in (25, 12.5):
+            raise ValueError(f"MAGI-2 Base renders at 25 or 12.5 fps, not --video-fps {args.video_fps:g}")
+        tail, frames = int(args.video_fps == 25), args.diffusion_output_num_frames
+        if frames is not None and (frames <= tail or (frames - tail - 1) % 4):
+            raise ValueError(
+                f"MAGI-2 Base renders 4n+{1 + tail} frames at {args.video_fps:g} fps, "
+                f"not --diffusion-output-num-frames {frames}"
+            )
         if args.loss_type not in ("policy_loss", "sft_loss", "art", "custom_loss"):
             raise ValueError(
                 f"MAGI-2 trains with --loss-type policy_loss, sft_loss, art or custom_loss, not {args.loss_type}"
@@ -59,6 +68,14 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             )
         if 0 < args.ulysses_degree < args.sequence_parallel_size and args.ring_algorithm != "gather":
             raise ValueError("MAGI-2 runs a ring stage only with --ring-algorithm gather")
+
+    @classmethod
+    def apply_rollout_sampling_params(
+        cls, args: Namespace, sampling_params: dict, extra_sampling_params: dict
+    ) -> None:
+        # The engine takes MAGI-2 Base's frame rate as target.fps, and refuses a request fps other than 25.
+        if (fps := sampling_params.pop("fps", None)) is not None:
+            extra_sampling_params["target"] = {"fps": fps}
 
     @classmethod
     def rollout_sample_params(cls, args: Namespace, sample) -> dict:
