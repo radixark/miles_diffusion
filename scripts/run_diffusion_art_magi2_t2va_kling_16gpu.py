@@ -1,37 +1,35 @@
-"""MAGI-2 Base Ref2VA multi-stream DiffusionART (Kling AV reward setup) on 2x8 H200 GPUs with trainer rollout.
+"""MAGI-2 Base T2VA multi-stream DiffusionART (Kling AV reward setup) on 2x8 H200 GPUs with trainer rollout.
 
-Replaces DOVER++ with PickScore so the video stream is guided by R_video = z(VideoAlign) + z(PickScore) and the audio
-stream by R_audio = z(AudioBox PQ) + z(DeSync) + z(ImageBind), each item z-scored within its prompt group
-(--rm-item-normalization group_zscore) under --stream-mode separate.
+Both streams roll out deterministically (ODE) on the trainer (--rollout-denoise-backend trainer) and train as separate
+StreamViews (--stream-mode separate):
+  - R_video = z(VideoAlign) + z(PickScore)
+  - R_audio = z(AudioBox PQ) + z(DeSync) + z(ImageBind)
+with per-prompt-group item z-scoring (--rm-item-normalization group_zscore).
 
-Key design choices for 16x H200:
-  - Trainer-side FSDP rollout (--rollout-denoise-backend trainer): SGLang skips the 480B DiT and TurboVAE decoder,
-    running only Qwen3.5-27B + Wan2.2/EAR encoders; FSDP denoises with EP=16 and decodes via Magi2TrainerDecoder.
-  - Non-expert LoRA only: W_gate_up and W_down (MoE routed experts) are excluded from --lora-target-modules.
+Key settings for 16x H200:
+  - Trainer-side FSDP rollout: SGLang skips the 480B DiT and all VAEs (--skip-dit-load --vae-load-mode none), running
+    only Qwen3.5-27B text encoding; FSDP denoises with EP=16 and decodes via Magi2TrainerDecoder (TurboVAE + EAR-VAE).
+  - Non-expert LoRA only: MoE routed experts (W_gate_up, W_down) are excluded from --lora-target-modules.
   - Strong reference anchoring: --diffusion-art-reference-mse-beta 0.1 with --ref-mode lora_base.
-  - 360p 16:9 canvas (640x352), 126 frames @ 25 fps (5.04 s, fits DeSync's 4.8 s window).
+  - 360p 16:9 canvas (640x352), 126 frames @ 25 fps (5.04 s, fits DeSync's 4.8 s window), VidProM T2VA prompts.
 
 Usage on the head node of a 2-node Ray cluster:
-    MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/run_diffusion_art_magi2_ref2va_kling_16gpu.py \
-        --hf-checkpoint <shared>/MAGI-2 \
-        --data-dir <shared>/datasets \
-        --output-dir <shared>/runs
+    MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/run_diffusion_art_magi2_t2va_kling_16gpu.py \
+        --hf-checkpoint /scratch/MAGI-2 \
+        --data-dir /personal/magi2-kling-data \
+        --output-dir /scratch/magi2-kling-runs
 """
 
-import json
 import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 import typer
+from h3_vidprom_prompts import DEMO_PROMPTS, NUM_EVAL_TEST_PROMPTS, prepare_vidprom_prompts
 
 import miles.utils.external_utils.command_utils as U
-from miles.utils.http_utils import get_host_info
 
-DATASET = "zxhhhhhh/MultiRef-Compass"
-DATASET_REVISION = "fd20c0ce439399d8dd0e2fbd6fff9ab0cdda9b7d"
-CONVERTER = Path(__file__).parent / "h3_multiref_compass" / "convert_multiref_compass.py"
 WANDB_PROJECT = "miles-diffusion-art"
 
 # Every MAGI-2 projection EXCEPT the MoE routed experts (W_gate_up, W_down).
@@ -47,13 +45,12 @@ REWARD_POOLS = ("videoalign", "pickscore", "audiobox", "desync", "imagebind")
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
-    hf_checkpoint: str = "/cluster-storage/models/MAGI-2"
+    hf_checkpoint: str = "/scratch/MAGI-2"
     num_rollout: int = 80
     rollout_batch_size: int = 16
     n_samples_per_prompt: int = 8
     num_steps_per_rollout: int = 2
     eval_interval: int = 5
-    eval_size: int = 16
     save_interval: int = 5
     lr: float = 1e-4
     lora_rank: int = 32
@@ -67,51 +64,26 @@ class ScriptArgs(U.ExecuteTrainConfig):
     width: int = 640
     height: int = 352
     num_frames: int = 126
-    image_references_only: bool = True
-    data_dir: str = "/root/datasets"
+    data_dir: str = "/personal/magi2-kling-data"
     run_name: str | None = None
     load: str | None = None
     extra_args: str = ""
 
 
-def _has_only_image_references(row: str) -> bool:
-    return all(condition["type"] == "image" for condition in json.loads(row)["conditions"])
+def prepare(args: ScriptArgs) -> str:
+    """Download and build the pinned VidProM T2VA prompt split."""
+    return prepare_vidprom_prompts(args.data_dir)
 
 
-def prepare(args: ScriptArgs) -> Path:
-    """Download MultiRef-Compass and convert it for MAGI-2; returns the rows folder."""
-    dataset_dir = U.hf_download_dataset(DATASET, data_dir=args.data_dir, revision=DATASET_REVISION)
-    rows_dir = Path(dataset_dir) / "magi2_ref2va"
-    U.exec_command(
-        f"python3 {shlex.quote(str(CONVERTER))} {shlex.quote(dataset_dir)} {shlex.quote(str(rows_dir))} magi2"
+def execute(args: ScriptArgs, prompt_dir: str) -> None:
+    run_name = (
+        args.run_name
+        or f"magi2_t2va_kling_360p_ep{args.expert_parallel_size}_sp{args.sequence_parallel_size}_{U.create_run_id()}"
     )
-    return rows_dir
-
-
-def _train_rows(rows_dir: Path, image_references_only: bool) -> Path:
-    if not image_references_only:
-        return rows_dir / "train.jsonl"
-    train_data = rows_dir / "train_image_references.jsonl"
-    with open(rows_dir / "train.jsonl") as f:
-        lines = [line for line in f if _has_only_image_references(line)]
-    train_data.write_text("".join(lines))
-    return train_data
-
-
-def _eval_slice(rows_dir: Path, eval_size: int, image_references_only: bool) -> Path:
-    eval_data = rows_dir / f"val_{eval_size}.jsonl"
-    with open(rows_dir / "eval.jsonl") as f:
-        lines = [line for line in f if not image_references_only or _has_only_image_references(line)][:eval_size]
-    eval_data.write_text("".join(lines))
-    return eval_data
-
-
-def execute(args: ScriptArgs, rows_dir: Path) -> None:
-    run_name = args.run_name or f"magi2_ref2va_kling_360p_ep{args.expert_parallel_size}_sp{args.sequence_parallel_size}_{U.create_run_id()}"
     num_gpus = args.num_nodes * args.num_gpus_per_node
 
     ckpt_args = (
-        f"--hf-checkpoint {shlex.quote(args.hf_checkpoint)} --diffusion-task ref2va "
+        f"--hf-checkpoint {shlex.quote(args.hf_checkpoint)} --diffusion-task t2va "
         "--hf-checkpoint-component transformer=base --diffusion-model-family magi2 "
         "--update-weight-target-module transformer "
         f"--save {shlex.quote(f'{args.output_dir}/{run_name}/ckpt')} "
@@ -126,7 +98,7 @@ def execute(args: ScriptArgs, rows_dir: Path) -> None:
         "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
         "--rollout-denoise-backend trainer "
         "--rollout-trainer-micro-batch-size 1 "
-        f"--prompt-data {shlex.quote(str(_train_rows(rows_dir, args.image_references_only)))} "
+        f"--prompt-data {shlex.quote(f'{prompt_dir}/train.jsonl')} "
         "--input-key input "
         "--rollout-shuffle "
         f"--rollout-batch-size {args.rollout_batch_size} "
@@ -144,7 +116,7 @@ def execute(args: ScriptArgs, rows_dir: Path) -> None:
     if args.eval_interval:
         eval_args = (
             f"--eval-interval {args.eval_interval} "
-            f"--eval-prompt-data ref2va_val {shlex.quote(str(_eval_slice(rows_dir, args.eval_size, args.image_references_only)))} "
+            f"--eval-prompt-data vidprom_eval {shlex.quote(f'{prompt_dir}/eval_media.jsonl')} "
             "--n-samples-per-eval-prompt 1 "
             "--diffusion-eval-num-steps 16 "
             f"--save-eval-media-dir {shlex.quote(f'{args.output_dir}/{run_name}/eval_media')} "
@@ -195,7 +167,7 @@ def execute(args: ScriptArgs, rows_dir: Path) -> None:
         run_id=run_name,
         project=WANDB_PROJECT,
         wandb_run_id=run_name,
-        wandb_log_num_images=4,
+        wandb_log_num_images=min(8, NUM_EVAL_TEST_PROMPTS + len(DEMO_PROMPTS)),
         wandb_log_image_interval=5,
     )
     if os.environ.get("WANDB_API_KEY"):
@@ -211,7 +183,6 @@ def execute(args: ScriptArgs, rows_dir: Path) -> None:
         f"--rollout-num-gpus {num_gpus} "
         f"--rollout-num-gpus-per-engine {args.rollout_num_gpus_per_engine} "
         f"--sglang-tp-size 1 --sglang-sp-degree {args.rollout_num_gpus_per_engine} "
-        f"--use-output-store --output-store-mooncake-master {get_host_info()[1]}:50071 "
         "--rollout-video-dtype uint8 "
         "--rollout-health-check-interval 60 "
         "--miles-router-health-check-failure-threshold 30 "
