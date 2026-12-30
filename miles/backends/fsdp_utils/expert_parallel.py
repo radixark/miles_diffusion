@@ -37,6 +37,28 @@ class StackedExperts(nn.Module):
         return to_local(parameter)
 
 
+_DEDICATED_EP_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
+
+
+def _dedicated_ep_group(ep_mesh: DeviceMesh) -> dist.ProcessGroup:
+    """Return a dedicated ProcessGroup for EP all-to-all so it never shares default_pg with FSDP/broadcast."""
+    my_ranks = tuple(dist.get_process_group_ranks(ep_mesh.get_group()))
+    group = _DEDICATED_EP_GROUPS.get(my_ranks)
+    if group is not None:
+        return group
+    ep_size = len(my_ranks)
+    world_size = dist.get_world_size()
+    # Every rank must call dist.new_group in the same order for all EP groups.
+    for start in range(0, world_size, ep_size):
+        ranks = tuple(range(start, start + ep_size))
+        pg = dist.new_group(ranks=list(ranks))
+        if ranks == my_ranks:
+            group = pg
+    assert group is not None
+    _DEDICATED_EP_GROUPS[my_ranks] = group
+    return group
+
+
 def split_experts(experts: StackedExperts, ep_mesh: DeviceMesh) -> None:
     """Keep this rank's share of the experts: every parameter becomes a DTensor sharded over ``ep_mesh``."""
     if experts.num_experts % ep_mesh.size():
@@ -53,7 +75,7 @@ def split_experts(experts: StackedExperts, ep_mesh: DeviceMesh) -> None:
             share = parameter.detach().chunk(ep_mesh.size())[ep_mesh.get_local_rank()].clone()
             share = DTensor.from_local(share, ep_mesh, [Shard(0)])
             setattr(module, name, nn.Parameter(share, requires_grad=parameter.requires_grad))
-    experts.ep_group = ep_mesh.get_group()
+    experts.ep_group = _dedicated_ep_group(ep_mesh)
 
 
 def run_experts(
