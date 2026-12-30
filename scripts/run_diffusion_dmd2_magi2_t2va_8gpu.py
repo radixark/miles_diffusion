@@ -1,4 +1,4 @@
-"""MAGI-2 T2VA 4-step DMD2 distillation with LoRA and pDMD at 720p (5 s, 25 fps): one node of 8 colocated GPUs.
+"""MAGI-2 T2VA 4-step DMD2 distillation with LoRA and pDMD at 720p (5 s, 25 fps).
 
 Data-free T2VA distillation from MAGI-2 Base (16 steps, unguided, shifts 7.0 / 3.0) to a 4-step student:
   * LoRA student and critic (default rank 32, alpha 64) over frozen bf16 bases; the critic shares its frozen base as
@@ -8,9 +8,15 @@ Data-free T2VA distillation from MAGI-2 Base (16 steps, unguided, shifts 7.0 / 3
   * 1280x720, 126 frames at 25 fps with 44.1 kHz stereo audio; training rollouts skip VAE decode (--rm-type none) and
     eval decodes MP4 clips.
 
+Multi-node (--num-nodes > 1): start the Ray cluster across all nodes first (see docs/user-guide/launch-script.md),
+then submit on the head node with MILES_SCRIPT_EXTERNAL_RAY=1 and a shared --output-dir visible on every node.
+
 Usage:
     python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py --hf-checkpoint /data/MAGI-2/ckpt --data-dir /data/datasets
     python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py --hf-checkpoint /data/MAGI-2/ckpt --reference teacher
+    MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py \\
+        --hf-checkpoint /shared/MAGI-2/ckpt --output-dir /shared/runs --num-nodes 4 --num-gpus 8 \\
+        --attention-backend _flash_3 --non-expert-lora-only --save-total-limit 20 --eval-interval 0
 """
 
 import os
@@ -22,6 +28,7 @@ from pathlib import Path
 import typer
 
 import miles.utils.external_utils.command_utils as U
+from miles.backends.fsdp_utils.configs.magi2 import NON_EXPERT_LORA_TARGETS
 
 WANDB_PROJECT = "miles-diffusion-magi2-dmd2"
 NUM_GPUS = 8
@@ -33,11 +40,16 @@ NUM_EVAL_MEDIA_PROMPTS = 26
 class ScriptArgs(U.ExecuteTrainConfig):
     hf_checkpoint: str = "/root/models/MAGI-2/ckpt"
     data_dir: str = "/root/datasets"
+    # Optional prebuilt T2VA prompt JSONL; skips VidProM download when eval is off.
+    prompt_data: str = ""
+    input_key: str = "input"
+    num_gpus: int = NUM_GPUS
     num_rollout: int = 200
     # Must be divisible by critic_steps_per_rollout: 20 = 5 critic steps x 4 samples + 1 actor step of 4.
     rollout_batch_size: int = 20
     critic_steps_per_rollout: int = 5
     lora_rank: int = 32
+    non_expert_lora_only: bool = False
     lr: float = 1e-4
     critic_lr: float = 1e-4
     # In rollouts; 0 disables eval / checkpoints.
@@ -45,6 +57,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # Prefix of eval_media.jsonl to render (1..26: 16 test + 10 AV demo prompts).
     eval_size: int = NUM_EVAL_MEDIA_PROMPTS
     save_interval: int = 10
+    # Newest N checkpoints to keep; 0 keeps all checkpoints.
+    save_total_limit: int = 2
     # Actor checkpoint directory to resume from; its sibling <load>_critic holds the critic.
     load: str = ""
     # B200/B300 need FlashAttention-4, H200s take _flash_3.
@@ -60,8 +74,28 @@ def _validate_eval_size(eval_size: int) -> None:
         raise ValueError(f"--eval-size must be in 1..{NUM_EVAL_MEDIA_PROMPTS}, got {eval_size}")
 
 
+def _validate_multinode_args(args: ScriptArgs) -> None:
+    if args.num_nodes <= 1:
+        return
+    if not U.get_bool_env_var("MILES_SCRIPT_EXTERNAL_RAY"):
+        raise ValueError(
+            f"--num-nodes {args.num_nodes} requires an existing multi-node Ray cluster "
+            "(see docs/user-guide/launch-script.md); start Ray on every node first, "
+            "then run on the head node with MILES_SCRIPT_EXTERNAL_RAY=1"
+        )
+    if args.save_interval > 0 and (not args.output_dir or args.output_dir == U.ExecuteTrainConfig.output_dir):
+        raise ValueError(
+            f"--num-nodes {args.num_nodes} with --save-interval {args.save_interval} requires an explicit "
+            "--output-dir on shared storage mounted at the same path on every node (or pass --save-interval 0)"
+        )
+
+
 def prepare(args: ScriptArgs) -> str:
-    """Download and split the pinned VidProM prompt list; returns the directory of the jsonl files."""
+    """Prepare the training/eval prompt directory; returns empty string when --prompt-data needs no eval splits."""
+    if args.prompt_data and not args.reference and args.eval_interval <= 0:
+        if not Path(args.prompt_data).is_file():
+            raise FileNotFoundError(f"--prompt-data file not found: {args.prompt_data}")
+        return ""
     _validate_eval_size(args.eval_size)
     U.exec_command(f"{shlex.quote(sys.executable)} {shlex.quote(str(PREPARE_VIDPROM))} {shlex.quote(args.data_dir)}")
     prompt_dir = Path(args.data_dir) / "vidprom-extended/prompts"
@@ -75,6 +109,9 @@ def prepare(args: ScriptArgs) -> str:
 
 def execute(args: ScriptArgs, prompt_dir: str) -> None:
     _validate_eval_size(args.eval_size)
+    _validate_multinode_args(args)
+    if args.save_total_limit < 0:
+        raise ValueError(f"--save-total-limit must be >= 0, got {args.save_total_limit}")
     if args.reference and args.load:
         raise ValueError("--reference renders the base model without training; drop --load")
 
@@ -87,9 +124,10 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         "--diffusion-model-family magi2 --update-weight-target-module transformer "
     )
 
+    prompt_data = args.prompt_data or f"{prompt_dir}/train.jsonl"
     rollout_args = (
         "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
-        f"--prompt-data {prompt_dir}/train.jsonl --input-key input --rollout-shuffle "
+        f"--prompt-data {prompt_data} --input-key {args.input_key} --rollout-shuffle "
         f"--rollout-batch-size {args.rollout_batch_size} --n-samples-per-prompt 1 "
         "--num-steps-per-rollout 1 --rollout-microgroup-size 1 "
         "--rm-type none --rollout-video-dtype uint8 "
@@ -126,11 +164,14 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     # Ray inherits WANDB_API_KEY; keep it off argv so it stays out of logs and run configs.
     wandb_args = wandb_args.replace(f"--wandb-key '{os.environ.get('WANDB_API_KEY')}' ", "")
 
+    # Across multiple nodes, shard each intra-node EP rank's experts via FSDP rather than replicating them.
+    expert_fsdp_args = f"--expert-fsdp-size {args.num_nodes} " if args.num_nodes > 1 else ""
     layout_args = (
-        f"--num-gpus-per-node {NUM_GPUS} --actor-num-gpus-per-node {NUM_GPUS} "
+        f"--actor-num-nodes {args.num_nodes} "
+        f"--num-gpus-per-node {args.num_gpus} --actor-num-gpus-per-node {args.num_gpus} "
         "--colocate --offload-rollout-drop-weights "
-        f"--sequence-parallel-size {NUM_GPUS} --expert-parallel-size {NUM_GPUS} "
-        f"--rollout-num-gpus-per-engine {NUM_GPUS} --sglang-tp-size 1 --sglang-sp-degree {NUM_GPUS} "
+        f"--sequence-parallel-size {args.num_gpus} --expert-parallel-size {args.num_gpus} {expert_fsdp_args}"
+        f"--rollout-num-gpus-per-engine {args.num_gpus} --sglang-tp-size 1 --sglang-sp-degree {args.num_gpus} "
         "--use-miles-router --sglang-server-concurrency 1 "
         "--rollout-health-check-interval 60 --miles-router-health-check-failure-threshold 30 "
     )
@@ -148,7 +189,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     else:
         ckpt_args = model_args
         if args.save_interval > 0:
-            ckpt_args += f"--save {run_dir}/ckpt --save-interval {args.save_interval} --save-total-limit 2 "
+            save_limit_arg = f"--save-total-limit {args.save_total_limit} " if args.save_total_limit > 0 else ""
+            ckpt_args += f"--save {run_dir}/ckpt --save-interval {args.save_interval} {save_limit_arg}"
         if args.load:
             actor_marker = Path(args.load) / "latest_checkpointed_iteration.txt"
             critic_marker = Path(args.load.rstrip("/") + "_critic") / "latest_checkpointed_iteration.txt"
@@ -180,6 +222,8 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
             "--lora-forward merged "
             "--fsdp-frozen-params-in-forward-dtype "
         )
+        if args.non_expert_lora_only:
+            lora_args += f"--lora-target-modules {' '.join(NON_EXPERT_LORA_TARGETS)} "
         optimizer_args = (
             f"--lr {args.lr} --critic-lr {args.critic_lr} --weight-decay 0.01 --clip-grad 1.0 "
             "--seed 42 --rollout-seed 42 "
@@ -190,11 +234,16 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         )
         mode_args = f"{ckpt_args} {dmd2_args} {lora_args} {optimizer_args} {train_backend_args}"
 
+    # torch 2.11 cannot share expandable segments across trainer and engine on some Blackwell systems (_flash_4);
+    # Hopper (_flash_3) keeps expandable segments enabled to reduce 720p MoE allocator fragmentation.
+    expandable_segments = args.attention_backend != "_flash_4"
     U.execute_train(
-        train_args=f"{mode_args} {rollout_args} {diffusion_args} {eval_args} {wandb_args} {layout_args} {args.extra_args}",
-        num_gpus_per_node=NUM_GPUS,
+        train_args=(
+            f"{mode_args} {rollout_args} {diffusion_args} {eval_args} {wandb_args} {layout_args} {args.extra_args}"
+        ),
+        num_gpus_per_node=args.num_gpus,
         config=args,
-        extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"},
+        extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": f"expandable_segments:{expandable_segments}"},
     )
 
 

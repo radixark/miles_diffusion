@@ -234,5 +234,49 @@ def test_debug_rollout_only_skips_trainer_checks():
     )
 
 
+def test_non_expert_lora_targets_exclude_moe_experts():
+    """NON_EXPERT_LORA_TARGETS adapts all 10 non-expert bf16 projections and skips routed MoE experts."""
+    from accelerate import init_empty_weights
+    from peft import LoraConfig
+
+    from miles.backends.fsdp_utils.configs.magi2 import EXPERT_LORA_TARGETS, NON_EXPERT_LORA_TARGETS
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import Magi2Transformer
+    from miles.backends.fsdp_utils.models.native_lora import get_native_lora_model
+
+    assert set(Magi2TrainPipelineConfig.lora_target_modules) == set(NON_EXPERT_LORA_TARGETS) | set(EXPERT_LORA_TARGETS)
+    assert set(NON_EXPERT_LORA_TARGETS).isdisjoint(EXPERT_LORA_TARGETS)
+    with init_empty_weights(include_buffers=False):
+        model = Magi2Transformer(
+            num_layers=2,
+            hidden_size=64,
+            num_heads=4,
+            num_kv_heads=2,
+            head_dim=16,
+            num_streams=2,
+            intermediate_size=64,
+            modality_layers=(0,),
+            moe_layers=(1,),
+            moe_dim=32,
+            num_moe_heads=2,
+            experts_per_head=4,
+            top_k=2,
+            expert_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            modality_expert_intermediate_size=16,
+            text_channels=16,
+        )
+    get_native_lora_model(
+        model,
+        LoraConfig(r=8, lora_alpha=16, target_modules=list(NON_EXPERT_LORA_TARGETS)),
+        dtype=torch.float32,
+        merged_forward=True,
+    )
+    lora_param_names = [name for name, _ in model.named_parameters() if ".lora_" in name]
+    assert lora_param_names
+    assert not any(".moe_mlp." in name for name in lora_param_names)
+    adapted_targets = {name.rsplit(".", 3)[-3] for name in lora_param_names}
+    assert adapted_targets == set(NON_EXPERT_LORA_TARGETS)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
