@@ -130,7 +130,7 @@ def test_magi2_t2va_dmd2_distills_both_streams_at_720p_5s_with_pdmd(monkeypatch,
         reference=reference,
     )
     assert args.forward_extra_streams == ["audio"]
-    assert (args.diffusion_width, args.diffusion_height, args.diffusion_output_num_frames, args.diffusion_fps) == (
+    assert (args.diffusion_width, args.diffusion_height, args.diffusion_output_num_frames, args.video_fps) == (
         1280,
         720,
         126,
