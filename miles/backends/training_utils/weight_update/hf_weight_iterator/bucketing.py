@@ -49,6 +49,7 @@ def assemble_atomic_update_groups(
         assert len(matches) <= 1, f"Unit {[n for n, _ in unit]} matches multiple atomic group suffixes"
         if not matches:
             yield unit
+            del unit
             continue
         group, suffix_idx, suffix, name = matches[0]
         matched_group_keys.add(group.key)
@@ -56,9 +57,11 @@ def assemble_atomic_update_groups(
         slots = pending.setdefault((prefix, group.key), [None] * len(group.suffixes))
         assert slots[suffix_idx] is None, f"Duplicate member in atomic update group: {name}"
         slots[suffix_idx] = unit
+        del unit
         if None not in slots:
-            yield [named for slot in slots for named in slot]
             del pending[(prefix, group.key)]
+            yield [named for slot in slots for named in slot]
+        del slots
 
     assert not pending, f"Incomplete atomic update groups at end of stream: {sorted(pending)}"
     for group in atomic_update_groups:
@@ -71,7 +74,11 @@ def pack_units_by_size(
     hf_param_units: Iterable[list[tuple[str, torch.Tensor]]],
     max_bytes: int,
 ) -> Iterator[list[tuple[str, torch.Tensor]]]:
-    """Pack units into buckets <= max_bytes, never splitting a unit."""
+    """Pack units into buckets <= max_bytes, never splitting a unit.
+
+    A unit of max_bytes or more is a bucket of its own, sent before the next unit is made; no bucket or unit is held
+    here while the next is made, so that the tensors of one are freed first.
+    """
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
     for unit in hf_param_units:
@@ -82,5 +89,10 @@ def pack_units_by_size(
             bucket_size = 0
         bucket.extend(unit)
         bucket_size += unit_size
+        del unit
+        if bucket_size >= max_bytes:
+            yield bucket
+            bucket = []
+            bucket_size = 0
     if bucket:
         yield bucket
