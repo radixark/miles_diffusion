@@ -10,7 +10,7 @@ and validated as train_diffusion.py does.
     MiniMax H3 Ref2VA SFT             the DiT is read from the checkpoint's transformer_ref component
     MiniMax H3 Ref2VA Flow-GRPO       video trained, scored by a colocated DOVER++; audio rolled out as ode
     MAGI-2 Ref2VA DiffusionART-Flash  video trained, scored by a colocated DOVER++; audio rolled out as ode
-    MAGI-2 T2VA DMD2 LoRA (pDMD)      both streams distilled at 720p, 5 s, shifts 5.0 / 2.142857, TTUR 5
+    MAGI-2 T2VA/Ref2VA DMD2 LoRA      both streams distilled at 720p, 5 s, shifts 5.0 / 2.142857, TTUR 5
     LTX-2.3 --audio (family ltx_av)   both streams trained
     LTX-2.3         (family ltx)      one stream, nothing to name
 """
@@ -206,4 +206,59 @@ def test_magi2_t2va_dmd2_trainer_rollout_parses(monkeypatch):
             "run_diffusion_dmd2_magi2_t2va_8gpu",
             execute_args=("/prompts",),
             rollout_denoise_backend="invalid",
+        )
+
+
+def test_magi2_ref2va_dmd2_trainer_rollout_parses(monkeypatch):
+    """Ref2VA trainer-rollout mode resolves encoder_only VAE loading, 4x8 H200 expert FSDP, and rejects bad configs."""
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("",),
+        num_nodes=4,
+        num_gpus=8,
+        attention_backend="_flash_3",
+        diffusion_task="ref2va",
+        rollout_denoise_backend="trainer",
+        non_expert_lora_only=True,
+        width=896,
+        height=512,
+        prompt_data="/data/ref2va/magi2_ref2va/train.jsonl",
+        input_key="prompt",
+        eval_interval=0,
+    )
+    assert args.diffusion_task == "ref2va"
+    assert args.rollout_denoise_backend == "trainer"
+    assert args.rollout_vae_load_mode == "encoder_only"
+    assert args.offload_rollout_drop_weights is False
+    assert args.expert_fsdp_size == 4
+    assert (args.diffusion_width, args.diffusion_height) == (896, 512)
+    assert args.rm_type == "none"
+    assert args.eval_interval is None
+
+    with pytest.raises(ValueError, match="--diffusion-task must be"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("",),
+            diffusion_task="i2v",
+            prompt_data="/data/ref2va.jsonl",
+            eval_interval=0,
+        )
+    with pytest.raises(ValueError, match="requires --prompt-data"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("",),
+            diffusion_task="ref2va",
+            eval_interval=0,
+        )
+    with pytest.raises(ValueError, match="pass --eval-interval 0"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("",),
+            diffusion_task="ref2va",
+            prompt_data="/data/ref2va.jsonl",
+            eval_interval=10,
         )
