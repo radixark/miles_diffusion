@@ -98,9 +98,9 @@ class TrainerMediaDecoder(ABC):
             return []
         any_audio = any(task.decode_audio for task, _ in items)
         self.load_on_cpu(need_audio=any_audio)
-        self.move_to(device, include_audio=any_audio)
         outputs: list[tuple[DecodedMedia, float]] = []
         try:
+            self.move_to(device, include_audio=any_audio)
             with torch.no_grad():
                 for task, final_latents in items:
                     t0 = time.perf_counter()
