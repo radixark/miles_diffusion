@@ -177,3 +177,33 @@ def test_magi2_t2va_dmd2_non_expert_lora_and_multinode_parse(monkeypatch):
     assert set(args.lora_target_modules).isdisjoint(EXPERT_LORA_TARGETS)
     assert args.prompt_data == "/data/ref2va_t2va_train.jsonl"
     assert args.input_key == "prompt"
+
+
+def test_magi2_t2va_dmd2_trainer_rollout_parses(monkeypatch):
+    """Trainer rollout mode switches to --diffusion-task t2va, drops --offload-rollout-drop-weights, and skips VAEs."""
+    args = _trainer_args(
+        monkeypatch,
+        "run_diffusion_dmd2_magi2_t2va_8gpu",
+        execute_args=("",),
+        num_nodes=4,
+        num_gpus=8,
+        attention_backend="_flash_3",
+        rollout_denoise_backend="trainer",
+        non_expert_lora_only=True,
+        prompt_data="/data/ref2va_t2va_train.jsonl",
+        input_key="prompt",
+        eval_interval=0,
+    )
+    assert args.rollout_denoise_backend == "trainer"
+    assert args.rollout_vae_load_mode == "none"
+    assert args.diffusion_task == "t2va"
+    assert args.offload_rollout_drop_weights is False
+    assert args.expert_fsdp_size == 4
+
+    with pytest.raises(ValueError, match="--rollout-denoise-backend must be"):
+        _trainer_args(
+            monkeypatch,
+            "run_diffusion_dmd2_magi2_t2va_8gpu",
+            execute_args=("/prompts",),
+            rollout_denoise_backend="invalid",
+        )

@@ -44,6 +44,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     critic_steps_per_rollout: int = 5
     lora_rank: int = 32
     non_expert_lora_only: bool = False
+    # "engine" (sglang DiT) or "trainer" (0-step sglang encode + FSDP trainer denoising).
+    rollout_denoise_backend: str = "engine"
     lr: float = 1e-4
     critic_lr: float = 1e-4
     # In rollouts; 0 disables eval / checkpoints.
@@ -92,10 +94,17 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
     run_name = args.run_name or f"magi2_t2va_dmd2_{tag}_{U.create_run_id()}"
     run_dir = f"{args.output_dir}/{run_name}"
 
+    if args.rollout_denoise_backend not in ("engine", "trainer"):
+        raise ValueError(
+            f"--rollout-denoise-backend must be 'engine' or 'trainer', got {args.rollout_denoise_backend!r}"
+        )
+    use_trainer_rollout = args.rollout_denoise_backend == "trainer"
     model_args = (
         f"--hf-checkpoint {args.hf_checkpoint} --hf-checkpoint-component transformer=base "
         "--diffusion-model-family magi2 --update-weight-target-module transformer "
     )
+    if use_trainer_rollout:
+        model_args += "--diffusion-task t2va --rollout-denoise-backend trainer "
 
     prompt_data = args.prompt_data or f"{prompt_dir}/train.jsonl"
     rollout_args = (
@@ -139,10 +148,11 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
 
     # Across multiple nodes, shard each intra-node EP rank's experts via FSDP rather than replicating them.
     expert_fsdp_args = f"--expert-fsdp-size {args.num_nodes} " if args.num_nodes > 1 else ""
+    offload_flag = "" if use_trainer_rollout else "--offload-rollout-drop-weights "
     layout_args = (
         f"--actor-num-nodes {args.num_nodes} "
         f"--num-gpus-per-node {args.num_gpus} --actor-num-gpus-per-node {args.num_gpus} "
-        "--colocate --offload-rollout-drop-weights "
+        f"--colocate {offload_flag}"
         f"--sequence-parallel-size {args.num_gpus} --expert-parallel-size {args.num_gpus} {expert_fsdp_args}"
         f"--rollout-num-gpus-per-engine {args.num_gpus} --sglang-tp-size 1 --sglang-sp-degree {args.num_gpus} "
         "--use-miles-router --sglang-server-concurrency 1 "
