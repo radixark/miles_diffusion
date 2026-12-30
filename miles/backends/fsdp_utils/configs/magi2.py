@@ -20,6 +20,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.magi2"
     supports_cfg_training = False
+    default_video_fps = 25
     forward_extra_streams = ("audio",)
     lora_implementation = "native"
     # every projection that runs in bf16, the experts' included

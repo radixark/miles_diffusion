@@ -35,6 +35,50 @@ def tensor_dtype(name: str, master_dtype: torch.dtype) -> torch.dtype:
     return torch.float32 if fp32 else master_dtype
 
 
+def _parse_magi2_config(raw: dict) -> dict:
+    """Translate a released HuggingFace ``config.json`` into ``Magi2Transformer`` kwargs.
+
+    Flat ``Magi2Transformer`` kwargs (such as those written by dummy test checkpoints) pass through unchanged.
+    """
+    if not raw or not any(key in raw for key in ("num_heads_q", "num_heads_kv", "moe_config", "mhc_config")):
+        return raw
+    if raw.get("use_multimodal_rope") is False:
+        raise ValueError("Magi2Transformer requires use_multimodal_rope=True")
+
+    moe = raw.get("moe_config") or {}
+    mhc = raw.get("mhc_config") or {}
+    key_map = (
+        ("num_layers", raw, "num_layers"),
+        ("hidden_size", raw, "hidden_size"),
+        ("num_heads", raw, "num_heads_q"),
+        ("num_kv_heads", raw, "num_heads_kv"),
+        ("head_dim", raw, "head_dim"),
+        ("num_streams", mhc, "num_stream"),
+        ("intermediate_size", raw, "intermediate_size"),
+        ("modality_layers", raw, "mm_layers"),
+        ("moe_layers", moe, "moe_layers"),
+        ("moe_dim", moe, "split_merge_intermediate_size"),
+        ("num_moe_heads", moe, "num_heads"),
+        ("experts_per_head", moe, "num_experts"),
+        ("top_k", moe, "top_k"),
+        ("route_scale", moe, "route_scale"),
+        ("expert_intermediate_size", moe, "expert_intermediate_size"),
+        ("shared_expert_intermediate_size", moe, "shared_expert_intermediate_size"),
+        ("modality_expert_intermediate_size", moe, "modality_specific_expert_intermediate_size"),
+        ("video_channels", raw, "video_in_channels"),
+        ("audio_channels", raw, "audio_in_channels"),
+        ("text_channels", raw, "text_in_channels"),
+    )
+    parsed = {}
+    for target_key, source, source_key in key_map:
+        if source_key in source:
+            value = source[source_key]
+            if target_key in ("modality_layers", "moe_layers"):
+                value = tuple(value)
+            parsed[target_key] = value
+    return parsed
+
+
 def load_component(
     component: str,
     *,
@@ -44,10 +88,11 @@ def load_component(
 ) -> Magi2Transformer:
     """The transformer of ``component``, with the checkpoint's weights or without any (parameters left on meta).
 
-    A ``config.json`` in the folder gives ``Magi2Transformer``'s arguments; without one it has the released sizes.
+    A ``config.json`` in the folder gives either the released HuggingFace schema or flat ``Magi2Transformer``
+    arguments; without one it uses the released sizes.
     """
     config_file = Path(checkpoint_path) / component / "config.json"
-    config = json.loads(config_file.read_text()) if config_file.is_file() else {}
+    config = _parse_magi2_config(json.loads(config_file.read_text())) if config_file.is_file() else {}
     # No initialization: the weights come from the files, here or in the per-rank read.
     with init_empty_weights(include_buffers=False):
         model = Magi2Transformer(**config)
