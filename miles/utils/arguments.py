@@ -1755,7 +1755,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Reward model specification: a single built-in reward (pickscore / hps / hpsv3 / geneval / ocr / "
-                    "clap / dover / audiobox / videoalign / desync / custom_api / openai_api / none), a real-weighted linear combination "
+                    "clap / dover / audiobox / videoalign / desync / imagebind / custom_api / openai_api / none), a real-weighted linear combination "
                     "(e.g. '0.6*pickscore+0.4*clap', '1.0*pickscore+0.0*hps' for monitor-only components, "
                     "'1.0*pickscore-0.2*ocr' for penalty terms), or per-view assignments under --stream-mode "
                     "separate (e.g. 'visual=pickscore,audio=0.7*clap+0.3*audiobox'). 'none' returns constant 0 and "
@@ -2148,6 +2148,38 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Optional local synchformer_state_dict.pth; otherwise download it from hkchengrex/MMAudio.",
+            )
+
+            parser.add_argument(
+                "--imagebind-num-workers",
+                type=int,
+                default=1,
+                help="Number of Ray ImageBind actors used when --rm-type imagebind.",
+            )
+            parser.add_argument(
+                "--imagebind-num-gpus-per-worker",
+                type=float,
+                default=1.0,
+                help="GPU resources per ImageBind actor when the reward is not colocated. "
+                "Use a fractional value below 1.0 to share a GPU with other reward models.",
+            )
+            parser.add_argument(
+                "--imagebind-reward-colocate",
+                action="store_true",
+                default=False,
+                help="Seat ImageBind actors on the rollout GPUs, one per placement-group bundle. Requires --colocate.",
+            )
+            parser.add_argument(
+                "--imagebind-batch-size",
+                type=int,
+                default=8,
+                help="Samples scored per ImageBind actor call, embedded in one forward.",
+            )
+            parser.add_argument(
+                "--imagebind-checkpoint-path",
+                type=str,
+                default=None,
+                help="Optional local imagebind_huge.pth; otherwise download the official checkpoint.",
             )
 
             parser.add_argument(
@@ -3402,6 +3434,14 @@ def miles_validate_args(args):
         raise ValueError(f"--desync-batch-size must be positive, got {args.desync_batch_size}")
     if args.desync_num_gpus_per_worker < 0:
         raise ValueError(f"--desync-num-gpus-per-worker must be non-negative, got {args.desync_num_gpus_per_worker}")
+    if args.imagebind_num_workers <= 0:
+        raise ValueError(f"--imagebind-num-workers must be positive, got {args.imagebind_num_workers}")
+    if args.imagebind_batch_size <= 0:
+        raise ValueError(f"--imagebind-batch-size must be positive, got {args.imagebind_batch_size}")
+    if args.imagebind_num_gpus_per_worker < 0:
+        raise ValueError(
+            f"--imagebind-num-gpus-per-worker must be non-negative, got {args.imagebind_num_gpus_per_worker}"
+        )
 
     colocated_reward_workers = {
         name: getattr(args, f"{name}_num_workers")

@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `imagebind`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -310,6 +310,36 @@ at least 4.8 s, i.e. at least 116 frames at 24 fps. The LTX-2.3 recipe (57 frame
 | `--desync-checkpoint-path` | None | Local `synchformer_state_dict.pth` |
 | `--desync-reward-colocate` | False | Seat the `--desync-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
+### ImageBind (`--rm-type imagebind`)
+
+Implementation: `miles/rollout/rm_hub/imagebind.py`, on the `imagebind` package from the fork av-benchmark uses
+(`hkchengrex/ImageBind`), which the Docker image installs.
+
+The reward is the cosine similarity between [ImageBind](https://github.com/facebookresearch/ImageBind)'s embedding
+of the video and its embedding of the audio of a joint audio-video generation (LTX-2.3 `ltx_av`, MiniMax H3 `t2va`).
+It uses ImageBind's own preprocessing, so it is not [av-benchmark](https://github.com/hkchengrex/av-benchmark)'s
+IB-score, which samples the video at 0.5 fps and needs at least 4 s; this one scores any length.
+
+- Checkpoint: `--imagebind-checkpoint-path` (optional; defaults to the official `imagebind_huge.pth`).
+  ImageBind's code and weights are licensed CC BY-NC-SA 4.0 (non-commercial).
+- Model: ImageBind-Huge, running in fp32
+
+Scoring follows the official ImageBind loaders, with the rollout's tensors in place of decoded files: the video is
+cut into five evenly spaced 2 s clips, two frames each, scaled to a 224 short side and taken as three spatial crops;
+the waveform is resampled to 16 kHz and cut into three 2 s clips of 128-bin log-mel filterbanks. Each embedding is
+the mean over its clips. The reward is the cosine, in [−1, 1].
+
+ImageBind needs `visual`, `audio` and the video's frame rate (the family's, or `--video-fps`). It
+does not read the prompt.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--imagebind-num-workers` | 1 | Ray actor count |
+| `--imagebind-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--imagebind-batch-size` | 8 | Samples embedded per actor call |
+| `--imagebind-checkpoint-path` | None | Local `imagebind_huge.pth` |
+| `--imagebind-reward-colocate` | False | Seat the `--imagebind-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
 ### DOVER (`--rm-type dover`)
 
 Implementation: `miles/rollout/rm_hub/dover.py`.
@@ -416,7 +446,7 @@ built on first use.
 directly; `--custom-rm-args` is an opaque string the framework hands to that function
 through `args`, so the function owns its own config grammar. The shipped example
 `miles/rollout/rm_hub/weighted_mixture_rm.py` reads `name=weight,name=weight`, with names
-from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `custom_api`, `openai_api`:
+from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `imagebind`, `custom_api`, `openai_api`:
 
 ```bash
 --custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
@@ -431,13 +461,13 @@ The example returns a dict per sample (`{"hps": ..., "pickscore": ..., "weighted
 `rollout/reward/<name>_mean` panel, so the components stay visible while the sum is optimized.
 
 Weights apply to raw scores (HPSv2.1 ≈ 0.25–0.35, HPSv3 μ unbounded and roughly −10 to +16,
-PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale, VideoAlign normalized heads around 0 (overall their sum), DeSync ∈ [−2, 0],
+PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale, VideoAlign normalized heads around 0 (overall their sum), DeSync ∈ [−2, 0], ImageBind cosine ∈ [−1, 1],
 default OpenAI API rubric ∈ [0, 4]), so pick them with the
 scales in mind. A zero weight keeps a reward as a monitor only, e.g.
 `--custom-rm-args "hpsv3=1.0,hps=0,pickscore=0" --reward-key hpsv3` trains on HPSv3 and plots the
 other two to catch reward hacking. Colocated pools share one slot ledger, so several rewards
 can colocate without overlapping. Rewards receive each sample's `GeneratedMedia` (see § 3), and every reward actor
-quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `audio` instead, and DeSync scores both.
+quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `audio` instead, and DeSync and ImageBind score both.
 
 A shipped recipe uses it: `scripts/run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` trains SD3.5 on
 0.8 OCR + 0.2 PickScore with `--rollout-shuffle`; see [SD3](../models/sd3/sd3.md) § 5.4 for the
