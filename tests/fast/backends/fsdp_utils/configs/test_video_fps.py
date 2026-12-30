@@ -17,6 +17,7 @@ import torch
 
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.ltx import LTXAVTrainPipelineConfig, LTXTrainPipelineConfig
+from miles.backends.fsdp_utils.configs.magi2 import Magi2TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.wan2_2 import Wan2_2TrainPipelineConfig
 from miles.rollout.sglang_diffusion_rollout import label_generated_video_fps
@@ -30,6 +31,7 @@ from miles.utils.types import Sample
         (LTXAVTrainPipelineConfig, 24),
         (Wan2_2TrainPipelineConfig, 16),
         (H3TrainPipelineConfig, 24),
+        (Magi2TrainPipelineConfig, 25),
         (TrainPipelineConfig, None),
     ],
 )
