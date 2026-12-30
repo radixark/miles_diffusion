@@ -17,7 +17,21 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
 from torch.distributed.checkpoint.stateful import Stateful
 
+from miles.utils.distributed_utils import init_gloo_group
+
 logger = logging.getLogger(__name__)
+
+
+def _cpu_process_group() -> dist.ProcessGroup | None:
+    """Return a Gloo process group for CPU-side metadata coordination and checkpoint barriers.
+
+    Routing DCP planning, object collectives, and storage barriers over Gloo avoids unnecessary GPU staging on NCCL
+    ``default_pg``, prevents NCCL watchdog contention during slow filesystem I/O (such as checkpoint pruning), and
+    avoids pre-connecting star P2P links on ``default_pg``.
+    """
+    if not dist.is_initialized() or dist.get_backend() in ("gloo", "fake"):
+        return None
+    return init_gloo_group()
 
 
 def sync_model_dtypes(model: torch.nn.Module) -> None:
@@ -26,7 +40,7 @@ def sync_model_dtypes(model: torch.nn.Module) -> None:
     tensors = list(chain(model.parameters(), model.buffers()))
     dtypes = [tensor.dtype for tensor in tensors] if rank == 0 else None
     objects = [dtypes]
-    dist.broadcast_object_list(objects, src=0)
+    dist.broadcast_object_list(objects, src=0, group=_cpu_process_group())
     if rank != 0:
         for tensor, dtype in zip(tensors, objects[0], strict=True):
             tensor.data = tensor.data.to(dtype)
@@ -72,7 +86,7 @@ def broadcast_full_state_to_fsdp(
 def holds_on_every_rank(condition: bool, *, what: str) -> bool:
     """Whether ``condition`` holds on every rank; ranks that answer differently all raise, naming ``what`` holds where."""
     conditions = [None] * dist.get_world_size()
-    dist.all_gather_object(conditions, condition)
+    dist.all_gather_object(conditions, condition, group=_cpu_process_group())
     if any(conditions) and not all(conditions):
         raise ValueError(f"{what} on ranks {[rank for rank, held in enumerate(conditions) if held]} only")
     return all(conditions)
@@ -117,7 +131,7 @@ def load_safetensors_to_fsdp(
     """
     # Every rank raises or none does: a rank raising alone would leave the others in the collective read.
     mismatches = [None] * dist.get_world_size()
-    dist.all_gather_object(mismatches, _state_mismatch(model, files, checkpoint_name))
+    dist.all_gather_object(mismatches, _state_mismatch(model, files, checkpoint_name), group=_cpu_process_group())
     if any(mismatches):
         found = "; ".join(f"rank {rank}: {why}" for rank, why in enumerate(mismatches) if why)
         raise ValueError(f"{[str(file) for file in files]} do not hold the model's state dict ({found})")
@@ -134,7 +148,11 @@ def load_safetensors_to_fsdp(
         for file in files:
             os.symlink(file.resolve(), Path(folder) / file.name)
         state = {checkpoint_name(name): tensor for name, tensor in _base_state(model).items()}
-        dcp.load(state, storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4))
+        dcp.load(
+            state,
+            storage_reader=dcp.HuggingFaceStorageReader(folder, thread_count=4),
+            process_group=_cpu_process_group(),
+        )
     if cpu_offload:
         # CPUOffloadPolicy manages params only; buffers must live on GPU for forward.
         for buffer in model.buffers():
@@ -293,7 +311,7 @@ def load(actor: Any) -> dict[str, Any] | None:
     state_dict = {"model_state": model_state}
 
     try:
-        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
+        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir), process_group=_cpu_process_group())
         logger.info(f"[FSDP] Loaded model from {model_dir}")
     except Exception as e:
         logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
@@ -308,7 +326,7 @@ def load(actor: Any) -> dict[str, Any] | None:
                 for state in actor.ema_optimizer.state.values():
                     del state["previous_ema"]
             ema_state = OptimizerState(actor.model, actor.ema_optimizer)
-            dcp.load({"ema_state": ema_state}, checkpoint_id=str(ema_dir))
+            dcp.load({"ema_state": ema_state}, checkpoint_id=str(ema_dir), process_group=_cpu_process_group())
             logger.info(f"[FSDP] Loaded EMA from {ema_dir}")
             if restarts_previous:
                 actor.ema_optimizer.reset_previous()
@@ -333,7 +351,7 @@ def load(actor: Any) -> dict[str, Any] | None:
         optimizer_state = OptimizerState(actor.model, actor.optimizer, allowed_missing, saved_param_names)
         optim_state_dict = {state_key: optimizer_state}
         try:
-            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
+            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir), process_group=_cpu_process_group())
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
@@ -346,7 +364,11 @@ def load(actor: Any) -> dict[str, Any] | None:
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
         try:
-            dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+            dcp.load(
+                state_dict=lr_scheduler_state_dict,
+                checkpoint_id=str(lr_scheduler_dir),
+                process_group=_cpu_process_group(),
+            )
             logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
@@ -369,7 +391,7 @@ def load(actor: Any) -> dict[str, Any] | None:
 
 def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None:
     if checkpoint_payload is None:
-        dist.barrier()
+        dist.barrier(group=_cpu_process_group())
         return
 
     if checkpoint_payload.get("rng") is not None and not actor.args.no_load_rng:
@@ -392,7 +414,7 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
             actor.args.start_rollout_id = iteration
 
     torch.cuda.synchronize()
-    dist.barrier()
+    dist.barrier(group=_cpu_process_group())
 
 
 def save(actor: Any, iteration: int) -> None:
@@ -413,25 +435,33 @@ def save(actor: Any, iteration: int) -> None:
         if not actor.args.no_save_optim:
             optimizer_dir.mkdir(parents=True, exist_ok=True)
             lr_scheduler_dir.mkdir(parents=True, exist_ok=True)
-    dist.barrier()
+    dist.barrier(group=_cpu_process_group())
 
     # Save model weights
     lora_only = actor.args.use_lora
     model_state = ModelState(actor.model, lora_only=lora_only)
     state_dict = {"model_state": model_state}
-    dcp.save(state_dict, checkpoint_id=str(model_dir))
+    dcp.save(state_dict, checkpoint_id=str(model_dir), process_group=_cpu_process_group())
 
     if actor.ema_optimizer is not None:
         ema_state = OptimizerState(actor.model, actor.ema_optimizer)
-        dcp.save({"ema_state": ema_state}, checkpoint_id=str(ema_dir))
+        dcp.save({"ema_state": ema_state}, checkpoint_id=str(ema_dir), process_group=_cpu_process_group())
 
     # --no-save-optim drops both the optimizer and the LR scheduler.
     if not actor.args.no_save_optim:
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
-        dcp.save({"optim_state": optimizer_state}, checkpoint_id=str(optimizer_dir))
+        dcp.save(
+            {"optim_state": optimizer_state},
+            checkpoint_id=str(optimizer_dir),
+            process_group=_cpu_process_group(),
+        )
 
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
-        dcp.save({"lr_scheduler_state": lr_scheduler_state}, checkpoint_id=str(lr_scheduler_dir))
+        dcp.save(
+            {"lr_scheduler_state": lr_scheduler_state},
+            checkpoint_id=str(lr_scheduler_dir),
+            process_group=_cpu_process_group(),
+        )
 
     if dist.get_rank() == 0:
         rng_state = {"torch": torch.get_rng_state()}
@@ -458,4 +488,4 @@ def save(actor: Any, iteration: int) -> None:
             for old_dir in by_time[: -actor.args.save_total_limit]:
                 shutil.rmtree(old_dir)
 
-    dist.barrier()
+    dist.barrier(group=_cpu_process_group())

@@ -15,6 +15,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 
 from .dtensor import to_local
+from .parallel import isolate_from_default_group
 
 
 class StackedExperts(nn.Module):
@@ -53,7 +54,7 @@ def split_experts(experts: StackedExperts, ep_mesh: DeviceMesh) -> None:
             share = parameter.detach().chunk(ep_mesh.size())[ep_mesh.get_local_rank()].clone()
             share = DTensor.from_local(share, ep_mesh, [Shard(0)])
             setattr(module, name, nn.Parameter(share, requires_grad=parameter.requires_grad))
-    experts.ep_group = ep_mesh.get_group()
+    experts.ep_group = isolate_from_default_group(ep_mesh.get_group())
 
 
 def run_experts(

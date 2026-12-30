@@ -85,6 +85,8 @@ def test_validate_expert_parallel_args_accepts(dp_replicate_size, ep_size, exper
 def test_mesh_axes():
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    # Keep CPU/Gloo DeviceMesh on dist.group.WORLD so full-world isolation is exercised even on GPU hosts.
+    env["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run(
         [
             sys.executable,

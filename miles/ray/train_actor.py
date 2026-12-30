@@ -76,12 +76,13 @@ class TrainRayActor(RayActor):
         device_id = None
         if torch.cuda.is_available() and "cuda" in str(backend):
             device_id = torch.device(f"cuda:{local_rank}")
+        timeout = timedelta(minutes=args.distributed_timeout_minutes)
         dist.init_process_group(
             backend=backend,
-            timeout=timedelta(minutes=args.distributed_timeout_minutes),
+            timeout=timeout,
             device_id=device_id,
         )
-        init_gloo_group()
+        init_gloo_group(timeout=timeout)
 
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
