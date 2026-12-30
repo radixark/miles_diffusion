@@ -1,0 +1,207 @@
+"""MAGI-2 T2VA 4-step DMD2 distillation with LoRA and pDMD at 720p (5 s, 25 fps): one node of 8 colocated GPUs.
+
+Data-free T2VA distillation from MAGI-2 Base (16 steps, unguided, shifts 7.0 / 3.0) to a 4-step student:
+  * LoRA student and critic (default rank 32, alpha 64) over frozen bf16 bases; the critic shares its frozen base as
+    the teacher (--teacher-from-lora-base);
+  * both video and audio streams are distilled (--fsdp-supervised-streams visual,audio) with pDMD (--dmd2-pdmd),
+    critic x0 loss, TTUR 5 (--dmd2-critic-steps-per-rollout 5), and scoring shifts visual=5.0,audio=2.142857;
+  * 1280x720, 126 frames at 25 fps with 44.1 kHz stereo audio; training rollouts skip VAE decode (--rm-type none) and
+    eval decodes MP4 clips.
+
+Usage:
+    python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py --hf-checkpoint /data/MAGI-2/ckpt --data-dir /data/datasets
+    python3 scripts/run_diffusion_dmd2_magi2_t2va_8gpu.py --hf-checkpoint /data/MAGI-2/ckpt --reference teacher
+"""
+
+import os
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import typer
+
+import miles.utils.external_utils.command_utils as U
+
+WANDB_PROJECT = "miles-diffusion-magi2-dmd2"
+NUM_GPUS = 8
+PREPARE_VIDPROM = Path(__file__).with_name("prepare_vidprom.py")
+NUM_EVAL_MEDIA_PROMPTS = 26
+
+
+@dataclass
+class ScriptArgs(U.ExecuteTrainConfig):
+    hf_checkpoint: str = "/root/models/MAGI-2/ckpt"
+    data_dir: str = "/root/datasets"
+    num_rollout: int = 200
+    # Must be divisible by critic_steps_per_rollout: 20 = 5 critic steps x 4 samples + 1 actor step of 4.
+    rollout_batch_size: int = 20
+    critic_steps_per_rollout: int = 5
+    lora_rank: int = 32
+    lr: float = 1e-4
+    critic_lr: float = 1e-4
+    # In rollouts; 0 disables eval / checkpoints.
+    eval_interval: int = 10
+    # Prefix of eval_media.jsonl to render (1..26: 16 test + 10 AV demo prompts).
+    eval_size: int = NUM_EVAL_MEDIA_PROMPTS
+    save_interval: int = 10
+    # Actor checkpoint directory to resume from; its sibling <load>_critic holds the critic.
+    load: str = ""
+    # B200/B300 need FlashAttention-4, H200s take _flash_3.
+    attention_backend: str = "_flash_4"
+    # "teacher" (16 steps) or "base4" (4 steps): render the eval prompts without training.
+    reference: str = ""
+    run_name: str = ""
+    extra_args: str = ""
+
+
+def _validate_eval_size(eval_size: int) -> None:
+    if not 1 <= eval_size <= NUM_EVAL_MEDIA_PROMPTS:
+        raise ValueError(f"--eval-size must be in 1..{NUM_EVAL_MEDIA_PROMPTS}, got {eval_size}")
+
+
+def prepare(args: ScriptArgs) -> str:
+    """Download and split the pinned VidProM prompt list; returns the directory of the jsonl files."""
+    _validate_eval_size(args.eval_size)
+    U.exec_command(f"{shlex.quote(sys.executable)} {shlex.quote(str(PREPARE_VIDPROM))} {shlex.quote(args.data_dir)}")
+    prompt_dir = Path(args.data_dir) / "vidprom-extended/prompts"
+    if args.eval_size < NUM_EVAL_MEDIA_PROMPTS:
+        with open(prompt_dir / "eval_media.jsonl", encoding="utf-8") as rows:
+            (prompt_dir / f"eval_media_{args.eval_size}.jsonl").write_text(
+                "".join(next(rows) for _ in range(args.eval_size)), encoding="utf-8"
+            )
+    return str(prompt_dir)
+
+
+def execute(args: ScriptArgs, prompt_dir: str) -> None:
+    _validate_eval_size(args.eval_size)
+    if args.reference and args.load:
+        raise ValueError("--reference renders the base model without training; drop --load")
+
+    tag = args.reference or f"lora{args.lora_rank}"
+    run_name = args.run_name or f"magi2_t2va_dmd2_{tag}_{U.create_run_id()}"
+    run_dir = f"{args.output_dir}/{run_name}"
+
+    model_args = (
+        f"--hf-checkpoint {args.hf_checkpoint} --hf-checkpoint-component transformer=base "
+        "--diffusion-model-family magi2 --update-weight-target-module transformer "
+    )
+
+    rollout_args = (
+        "--rollout-function-path miles.rollout.sglang_diffusion_rollout.generate_rollout "
+        f"--prompt-data {prompt_dir}/train.jsonl --input-key input --rollout-shuffle "
+        f"--rollout-batch-size {args.rollout_batch_size} --n-samples-per-prompt 1 "
+        "--num-steps-per-rollout 1 --rollout-microgroup-size 1 "
+        "--rm-type none --rollout-video-dtype uint8 "
+    )
+
+    diffusion_args = (
+        # 720p 16:9, 5 s at 25 fps (4n+2 = 126 frames); 4-step unguided student.
+        "--diffusion-width 1280 --diffusion-height 720 --diffusion-output-num-frames 126 --diffusion-fps 25 "
+        "--diffusion-num-steps 4 --diffusion-guidance-scale 1.0 "
+    )
+
+    eval_file = (
+        f"{prompt_dir}/eval_media.jsonl"
+        if args.eval_size == NUM_EVAL_MEDIA_PROMPTS
+        else f"{prompt_dir}/eval_media_{args.eval_size}.jsonl"
+    )
+    eval_args = ""
+    if args.reference or args.eval_interval > 0:
+        eval_interval = 1 if args.reference else args.eval_interval
+        eval_args = (
+            f"--eval-prompt-data dmd2_media {eval_file} --n-samples-per-eval-prompt 1 "
+            f"--eval-interval {eval_interval} --save-eval-media-dir {run_dir}/eval_media "
+        )
+        if args.load:
+            eval_args += "--skip-eval-before-train "
+
+    wandb_args = U.get_default_wandb_args(
+        __file__,
+        run_id=run_name,
+        project=WANDB_PROJECT,
+        wandb_run_id=run_name,
+        wandb_log_num_images=args.eval_size,
+    )
+    # Ray inherits WANDB_API_KEY; keep it off argv so it stays out of logs and run configs.
+    wandb_args = wandb_args.replace(f"--wandb-key '{os.environ.get('WANDB_API_KEY')}' ", "")
+
+    layout_args = (
+        f"--num-gpus-per-node {NUM_GPUS} --actor-num-gpus-per-node {NUM_GPUS} "
+        "--colocate --offload-rollout-drop-weights "
+        f"--sequence-parallel-size {NUM_GPUS} --expert-parallel-size {NUM_GPUS} "
+        f"--rollout-num-gpus-per-engine {NUM_GPUS} --sglang-tp-size 1 --sglang-sp-degree {NUM_GPUS} "
+        "--use-miles-router --sglang-server-concurrency 1 "
+        "--rollout-health-check-interval 60 --miles-router-health-check-failure-threshold 30 "
+    )
+
+    if args.reference:
+        reference_steps = {"teacher": 16, "base4": 4}
+        if args.reference not in reference_steps:
+            raise ValueError(f"--reference must be teacher or base4, got {args.reference!r}")
+        eval_steps = reference_steps[args.reference]
+        mode_args = (
+            f"{model_args}"
+            "--debug-rollout-only --diffusion-sde-type visual=sde,audio=ode --fsdp-supervised-streams visual "
+            f"--num-rollout 0 --diffusion-eval-num-steps {eval_steps} "
+        )
+    else:
+        ckpt_args = model_args
+        if args.save_interval > 0:
+            ckpt_args += f"--save {run_dir}/ckpt --save-interval {args.save_interval} --save-total-limit 2 "
+        if args.load:
+            actor_marker = Path(args.load) / "latest_checkpointed_iteration.txt"
+            critic_marker = Path(args.load.rstrip("/") + "_critic") / "latest_checkpointed_iteration.txt"
+            if not (actor_marker.is_file() and critic_marker.is_file()):
+                raise FileNotFoundError(
+                    f"--load {args.load} requires both actor ({actor_marker}) and critic ({critic_marker}) checkpoints"
+                )
+            ckpt_args += f"--load {args.load} "
+        elif args.save_interval > 0 and (Path(run_dir) / "ckpt/latest_checkpointed_iteration.txt").is_file():
+            raise FileExistsError(f"{run_dir} holds a run: continue it with --load, or name this one apart")
+
+        dmd2_args = (
+            f"--num-rollout {args.num_rollout} "
+            "--loss-type dmd2 "
+            f"--teacher-load {args.hf_checkpoint} --teacher-from-lora-base "
+            "--dmd2-teacher-guidance-scale 1.0 "
+            f"--dmd2-critic-steps-per-rollout {args.critic_steps_per_rollout} "
+            "--dmd2-score-sigma-range 0.001 0.999 "
+            "--dmd2-critic-loss-space x0 "
+            "--dmd2-pdmd "
+            "--fsdp-flow-shift visual=5.0,audio=2.142857 "
+            "--fsdp-supervised-streams visual,audio "
+            "--diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
+            "--diffusion-sde-type ode "
+        )
+        lora_args = (
+            f"--use-lora --lora-rank {args.lora_rank} --lora-alpha {2 * args.lora_rank} "
+            # The student runs on the merged weights the rollout gets, so both compute alike.
+            "--lora-forward merged "
+            "--fsdp-frozen-params-in-forward-dtype "
+        )
+        optimizer_args = (
+            f"--lr {args.lr} --critic-lr {args.critic_lr} --weight-decay 0.01 --clip-grad 1.0 "
+            "--seed 42 --rollout-seed 42 "
+        )
+        train_backend_args = (
+            "--train-backend fsdp --fsdp-master-dtype fp32 --fsdp-reduce-dtype fp32 --diffusion-forward-dtype bf16 "
+            f"--fsdp-attention-backend {args.attention_backend} --gradient-checkpointing --micro-batch-size 1 "
+        )
+        mode_args = f"{ckpt_args} {dmd2_args} {lora_args} {optimizer_args} {train_backend_args}"
+
+    U.execute_train(
+        train_args=f"{mode_args} {rollout_args} {diffusion_args} {eval_args} {wandb_args} {layout_args} {args.extra_args}",
+        num_gpus_per_node=NUM_GPUS,
+        config=args,
+        extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"},
+    )
+
+
+@U.dataclass_cli
+def main(args: ScriptArgs) -> None:
+    execute(args, prepare(args))
+
+
+if __name__ == "__main__":
+    typer.run(main)
