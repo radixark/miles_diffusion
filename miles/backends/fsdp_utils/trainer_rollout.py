@@ -241,6 +241,7 @@ def _prepare_group_conditioning(
     *,
     train_pipeline_config: Any,
     use_cfg: bool,
+    needs_unguided: bool,
     device: torch.device,
 ) -> tuple[dict | None, dict | None, dict | None, bool]:
     """Collate loop-invariant conditioning once per micro-batch group."""
@@ -258,7 +259,8 @@ def _prepare_group_conditioning(
     cfg_batching = bool(use_cfg and train_pipeline_config.cfg_batching)
     if cfg_batching:
         joint_cond = train_pipeline_config.collate_cond_for_sample_batch(pos_list + neg_list, device)
-        return None, None, joint_cond, True
+        pos_cond = train_pipeline_config.collate_cond_for_sample_batch(pos_list, device) if needs_unguided else None
+        return pos_cond, None, joint_cond, True
     pos_cond = train_pipeline_config.collate_cond_for_sample_batch(pos_list, device)
     neg_cond = train_pipeline_config.collate_cond_for_sample_batch(neg_list, device) if use_cfg else None
     return pos_cond, neg_cond, None, False
@@ -345,12 +347,6 @@ class _GroupDenoiseState:
             None if task.return_step_indices is None else set(task.return_step_indices) for task in tasks
         ]
 
-        # Resolve CFG policy.
-        true_cfg_scale = args.diffusion_true_cfg_scale
-        base_cfg_scale = true_cfg_scale if true_cfg_scale is not None else args.diffusion_guidance_scale
-        self.use_cfg = bool(base_cfg_scale > 1.0)
-        self.true_cfg_scale = true_cfg_scale if self.use_cfg else None
-
         # Precompute step -> component_name routing for multi-DiT lockstep coordination and verify
         # every task in the micro-batch agrees on component and guidance scale at every step.
         step_components_0, step_guidance_0 = _task_step_routing(
@@ -374,8 +370,19 @@ class _GroupDenoiseState:
         self.step_components: list[str] = list(step_components_0)
         self.step_guidance_scales: list[float] = list(step_guidance_0)
 
+        # Resolve per-step CFG policy so multi-DiT families with distinct guidance_scale / guidance_scale_2
+        # enable CFG on exactly the steps whose effective scale exceeds 1.0.
+        true_cfg_scale = args.diffusion_true_cfg_scale
+        self.step_use_cfg: list[bool] = [
+            bool((true_cfg_scale if true_cfg_scale is not None else scale) > 1.0)
+            for scale in self.step_guidance_scales
+        ]
+        self.any_cfg: bool = any(self.step_use_cfg)
+        self.true_cfg_scale: float | None = true_cfg_scale
+
         # Lazily materialize GPU conditioning and latents only when this group starts stepping.
         self._initialized_on_gpu = False
+        self._paused_latents_cpu: dict[str, torch.Tensor] | None = None
         self.pos_cond: dict | None = None
         self.neg_cond: dict | None = None
         self.joint_cond: dict | None = None
@@ -422,27 +429,45 @@ class _GroupDenoiseState:
     def ensure_on_gpu(self) -> None:
         if self._initialized_on_gpu:
             return
-        self.denoise_start_t = time.perf_counter()
+        if self.denoise_start_t is None:
+            self.denoise_start_t = time.perf_counter()
         self.pos_cond, self.neg_cond, self.joint_cond, self.cfg_batching = _prepare_group_conditioning(
             self.tasks,
             train_pipeline_config=self.train_pipeline_config,
-            use_cfg=self.use_cfg,
+            use_cfg=self.any_cfg,
+            needs_unguided=not all(self.step_use_cfg),
             device=self.device,
         )
         for stream_name in self.stream_names:
-            self.current_latents[stream_name] = torch.stack(
-                [task.initial_latents[stream_name] for task in self.tasks], dim=0
-            ).to(device=self.device, dtype=torch.float32)
-            self.generators[stream_name] = _stream_step_generators(
-                self.tasks,
-                stream_name,
-                generator_device=self.args.diffusion_generator_device,
-                cuda_device=self.device,
-            )
+            if self._paused_latents_cpu is not None:
+                self.current_latents[stream_name] = self._paused_latents_cpu[stream_name].to(
+                    device=self.device, dtype=torch.float32
+                )
+            else:
+                self.current_latents[stream_name] = torch.stack(
+                    [task.initial_latents[stream_name] for task in self.tasks], dim=0
+                ).to(device=self.device, dtype=torch.float32)
+            if stream_name not in self.generators:
+                self.generators[stream_name] = _stream_step_generators(
+                    self.tasks,
+                    stream_name,
+                    generator_device=self.args.diffusion_generator_device,
+                    cuda_device=self.device,
+                )
+        self._paused_latents_cpu = None
         self._initialized_on_gpu = True
+
+    def offload_to_cpu(self) -> None:
+        """Offload GPU latents and drop GPU conditioning when pausing at a multi-DiT component boundary."""
+        if not self._initialized_on_gpu:
+            return
+        paused = {s: t.detach().cpu() for s, t in self.current_latents.items()}
+        self.release_gpu_state()
+        self._paused_latents_cpu = paused
 
     def release_gpu_state(self) -> None:
         self.current_latents.clear()
+        self._paused_latents_cpu = None
         self.pos_cond = None
         self.neg_cond = None
         self.joint_cond = None
@@ -451,6 +476,8 @@ class _GroupDenoiseState:
     def build_step_batch(self, step_idx: int) -> PreparedBatch:
         self.ensure_on_gpu()
         comp_name = self.step_components[step_idx]
+        step_use_cfg = self.step_use_cfg[step_idx]
+        step_cfg_batching = bool(step_use_cfg and self.cfg_batching)
         timesteps = {
             stream_name: self.step_timesteps[stream_name][:, step_idx].to(device=self.device, dtype=torch.float32)
             for stream_name in self.stream_names
@@ -466,12 +493,12 @@ class _GroupDenoiseState:
             model=self.models[comp_name],
             component_name=comp_name,
             guidance_scale=self.step_guidance_scales[step_idx],
-            use_cfg=self.use_cfg,
-            cfg_batching=self.cfg_batching,
-            true_cfg_scale=self.true_cfg_scale,
-            pos_cond=self.pos_cond,
-            neg_cond=self.neg_cond,
-            joint_cond=self.joint_cond,
+            use_cfg=step_use_cfg,
+            cfg_batching=step_cfg_batching,
+            true_cfg_scale=self.true_cfg_scale if step_use_cfg else None,
+            pos_cond=None if step_cfg_batching else self.pos_cond,
+            neg_cond=self.neg_cond if (step_use_cfg and not step_cfg_batching) else None,
+            joint_cond=self.joint_cond if step_cfg_batching else None,
             advantage=torch.ones(self.batch_size, device=self.device, dtype=torch.float32),
         )
 
@@ -669,7 +696,7 @@ def run_trainer_rollout_denoise(
     deadlock across variable ``stop_step_index`` or partial dynamic-filter rounds.
     """
     ode_backend = FlowEulerOdeStepBackend()
-    micro_bs = int(getattr(args, "rollout_trainer_micro_batch_size", 1))
+    micro_bs = int(args.rollout_trainer_micro_batch_size)
     grouped_tasks = _group_tasks_for_microbatching(
         local_tasks,
         micro_batch_size=micro_bs,
@@ -722,6 +749,8 @@ def run_trainer_rollout_denoise(
                         pred = compute_noise_pred_fn(step_batch.model, step_batch)
                         state.apply_step_prediction(pred)
                         ran += 1
+                    if not state.done and state._initialized_on_gpu:
+                        state.offload_to_cpu()
 
                 if ran < max_ready:
                     if dummy_source is None:

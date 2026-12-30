@@ -52,6 +52,7 @@ def _args(**overrides):
         custom_prepare_train_batch_path=None,
         custom_loss_function_path=None,
         custom_train_output_function_path=None,
+        rollout_denoise_backend="engine",
     )
     values.update(overrides)
     return Namespace(**values)

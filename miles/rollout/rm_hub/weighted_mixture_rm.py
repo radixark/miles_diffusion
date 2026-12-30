@@ -14,7 +14,8 @@ on. Each named reward scores the whole batch once. Local rewards keep their own 
 (``--<rm>-reward-colocate``, ``--<rm>-num-gpus-per-worker``). Weights apply to raw scores,
 whose scales differ: HPSv2.1 ~0.3, HPSv3 mu unbounded (roughly -10..16), PickScore/26 ~0.85, OCR in [0, 1],
 GenEval at most 1 and below 0 for many extra objects, CLAP cosine in [-1, 1], AudioBox Aesthetics on the human
-1-10 scale, default OpenAI API rubric in [0, 4].
+1-10 scale, VideoAlign normalized heads around 0 (overall their sum), DeSync as minus seconds of offset in [-2, 0],
+ImageBind cosine in [-1, 1], default OpenAI API rubric in [0, 4].
 API rewards use their YAML settings and do not consume local GPU reward slots.
 """
 

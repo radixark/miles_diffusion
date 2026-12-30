@@ -98,6 +98,15 @@ RUN pip install --no-deps args==0.1.0 clint==0.5.1 "hpsv2 @ git+https://github.c
 RUN pip install --no-deps "dover @ git+https://github.com/VQAssessment/DOVER@f1ddc96215bc7fbcf8f315c65d47905f339c3419" && \
     python3 -c "import dover"
 
+# ImageBind for --rm-type imagebind, from the fork av-benchmark uses (runs on torch 2); upstream pins
+# a pytorchvideo that breaks on current torchvision, and its own deps pull cartopy and matplotlib. av and
+# regex, which it also imports, come with the sglang base image.
+RUN pip install --no-deps \
+        "imagebind @ git+https://github.com/hkchengrex/ImageBind.git@9989650c87d393d7e8c144194182cbf124cd03a0" \
+        "pytorchvideo @ git+https://github.com/facebookresearch/pytorchvideo.git@ae9cfc6e62ca49eb9721a7a56e1e13e348ad21dc" && \
+    pip install ftfy==6.3.1 iopath==0.1.10 && \
+    python3 -c "import imagebind.data, imagebind.models.imagebind_model"
+
 # ====================================== Install main package ============================================
 
 # Install miles_diffusion from a pinned ref (like radixark/miles does for miles),

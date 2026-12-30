@@ -21,6 +21,9 @@ BUILTIN_RMS: dict[str, tuple[str, str, str | None]] = {
     "openai_api": (".openai_api", "openai_api_rm", None),
     "dover": (".dover", "dover_rm", "AsyncDOVERPool"),
     "audiobox": (".audiobox", "audiobox_rm", "AsyncAudioboxPool"),
+    "videoalign": (".videoalign", "videoalign_rm", "AsyncVideoAlignPool"),
+    "desync": (".desync", "desync_rm", "AsyncDesyncPool"),
+    "imagebind": (".imagebind", "imagebind_rm", "AsyncImageBindPool"),
 }
 
 BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
@@ -37,6 +40,9 @@ BUILTIN_RM_REQUIRED_MEDIA: dict[str, frozenset[str] | None] = {
     "openai_api": frozenset({"visual"}),
     "dover": frozenset({"visual"}),
     "audiobox": frozenset({"audio"}),
+    "videoalign": frozenset({"visual"}),
+    "desync": frozenset({"visual", "audio"}),
+    "imagebind": frozenset({"visual", "audio"}),
 }
 assert set(BUILTIN_RM_REQUIRED_MEDIA) == set(BUILTIN_RMS)
 

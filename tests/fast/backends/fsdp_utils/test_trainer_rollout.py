@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from miles.backends.fsdp_utils.configs.flux3_image import Flux3ImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.qwen_image import QwenImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.train_pipeline_config import TrainPipelineConfig
@@ -21,6 +22,7 @@ from miles.backends.fsdp_utils.sde_step_backend import CpsSdeStepBackend, FlowSd
 from miles.backends.fsdp_utils.trainer_rollout import (
     TrainerRolloutResult,
     TrainerRolloutTask,
+    _GroupDenoiseState,
     run_trainer_rollout_denoise,
     shard_trainer_rollout_tasks,
     truncate_rollout_schedule,
@@ -385,8 +387,93 @@ def test_dual_dit_phase_routing_wan22_style():
     assert [(c, g) for c, g, _ in called].count(("transformer_2", 0.5)) == 4
 
 
+@pytest.mark.parametrize(
+    ("g1", "g2", "expected_cfg_by_comp"),
+    [
+        (1.0, 3.0, {"transformer": False, "transformer_2": True}),
+        (4.0, 1.0, {"transformer": True, "transformer_2": False}),
+    ],
+)
+def test_dual_dit_per_step_cfg_and_phase_boundary_offload(g1, g2, expected_cfg_by_comp):
+    """Per-step use_cfg follows select_guidance_scale, and paused multi-DiT groups offload GPU state between phases."""
+    uncut = torch.tensor([1.0, 0.75, 0.25, 0.0])
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=17,
+        initial_latents={"visual": torch.ones(2, 4)},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(
+            pos_cond_kwargs=CondKwargs(encoder_hidden_states=[torch.ones(1, 2, 4)]),
+            neg_cond_kwargs=CondKwargs(encoder_hidden_states=[torch.zeros(1, 2, 4)]),
+        ),
+    )
+    seen: list[tuple[str, float, bool, bool]] = []
+
+    def _pred(model, batch_in):
+        del model
+        seen.append(
+            (batch_in.component_name, batch_in.guidance_scale, batch_in.use_cfg, batch_in.neg_cond is not None)
+        )
+        return {"visual": torch.full_like(batch_in.latents["visual"], 0.1)}
+
+    args = _make_args(
+        diffusion_sde_type={"visual": "sde"},
+        diffusion_noise_level={"visual": 0.5},
+        diffusion_log_prob_no_const={"visual": False},
+        diffusion_guidance_scale=g1,
+        diffusion_guidance_scale_2=g2,
+        diffusion_debug_mode=False,
+        rollout_trainer_micro_batch_size=1,
+    )
+    models = {"transformer": torch.nn.Identity(), "transformer_2": torch.nn.Identity()}
+    cfg = _DualDitPipelineConfig()
+    sde_backends = {"visual": FlowSdeStepBackend()}
+    res = run_trainer_rollout_denoise(
+        local_tasks=[task],
+        fallback_task=task,
+        args=args,
+        models=models,
+        train_pipeline_config=cfg,
+        sde_backends=sde_backends,
+        compute_noise_pred_fn=_pred,
+        device=torch.device("cpu"),
+        distributed=False,
+    )
+    assert len(seen) == 3
+    for comp, _scale, use_cfg, has_neg in seen:
+        assert use_cfg is expected_cfg_by_comp[comp]
+        assert has_neg is expected_cfg_by_comp[comp]
+
+    # Verify explicit pause/resume offload releases GPU state at the phase boundary without resetting RNG.
+    state = _GroupDenoiseState(
+        [task],
+        args=args,
+        models=models,
+        train_pipeline_config=cfg,
+        sde_backends=sde_backends,
+        ode_backend=FlowEulerOdeStepBackend(),
+        device=torch.device("cpu"),
+    )
+    while not state.done and state.next_component == "transformer":
+        batch = state.build_step_batch(state.step_idx)
+        state.apply_step_prediction(_pred(batch.model, batch))
+    state.offload_to_cpu()
+    assert state._initialized_on_gpu is False
+    assert state.pos_cond is None and state.neg_cond is None and not state.current_latents
+    while not state.done:
+        batch = state.build_step_batch(state.step_idx)
+        state.apply_step_prediction(_pred(batch.model, batch))
+    paused_res = state.build_results()[0][0]
+    assert torch.equal(
+        paused_res.streams["visual"].dit_trajectory.latents, res[0].streams["visual"].dit_trajectory.latents
+    )
+    assert torch.equal(paused_res.streams["visual"].rollout_log_probs, res[0].streams["visual"].rollout_log_probs)
+
+
 def test_validate_trainer_rollout_args_skip_flags_and_guards():
     def _base(**kw):
+        rm_type = kw.get("rm_type", "none")
         d = dict(
             rollout_denoise_backend="trainer",
             rollout_trainer_micro_batch_size=1,
@@ -395,12 +482,16 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             custom_generate_function_path=None,
             rollout_function_path="miles.rollout.sglang_diffusion_rollout.generate_rollout",
             eval_function_path=None,
+            rollout_patch_groups=[],
+            sglang_enable_cfg_parallel=False,
             diffusion_task="t2va",
             diffusion_model_family="h3",
-            rm_type="none",
+            rm_type=rm_type,
+            reward_weights_by_stream_view={"joint": {rm_type: 1.0}} if rm_type else {"joint": {}},
             custom_rm_path=None,
             eval_interval=None,
             use_lora=True,
+            lora_implementation="peft",
             lora_ipc_weight_sync=False,
             colocate=True,
             fsdp_frozen_params_in_forward_dtype=True,
@@ -414,7 +505,6 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     # T2VA skips DiT and entire VAE, and permits LoRA + frozen_params_in_forward_dtype without IPC sync.
     t2va = _base(diffusion_task="t2va")
     validate_trainer_rollout_args(t2va, H3TrainPipelineConfig)
-    assert t2va.rollout_skips_dit is True
     assert t2va.rollout_vae_load_mode == "none"
     assert rollout_skips_dit(t2va) is True
     assert rollout_vae_load_mode(t2va) == "none"
@@ -424,31 +514,35 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     # Ref2VA skips DiT and VAE decoder only (keeps VAE encoder on SGLang for reference-media encode).
     ref2va = _base(diffusion_task="ref2va")
     validate_trainer_rollout_args(ref2va, H3TrainPipelineConfig)
-    assert ref2va.rollout_skips_dit is True
+    assert rollout_skips_dit(ref2va) is True
     assert ref2va.rollout_vae_load_mode == "encoder_only"
     assert rollout_vae_load_mode(ref2va) == "encoder_only"
 
     # Reference-media tasks on any family request encoder_only; SGLang rejects unsupported VAEs at startup.
     generic_ref = _base(diffusion_task="i2i")
     validate_trainer_rollout_args(generic_ref, TrainPipelineConfig)
-    assert generic_ref.rollout_skips_dit is True
+    assert rollout_skips_dit(generic_ref) is True
     assert generic_ref.rollout_vae_load_mode == "encoder_only"
+
+    # Missing diffusion_task fails loudly instead of silently requesting encoder_only.
+    with pytest.raises(ValueError, match="--diffusion-task"):
+        validate_trainer_rollout_args(_base(diffusion_task=None), TrainPipelineConfig)
 
     # Qwen-Image T2I, Wan2.2 T2V, and H3 T2VA skip both DiT and VAE on SGLang and support reward / eval decode.
     qwen = _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore", eval_interval=1)
     validate_trainer_rollout_args(qwen, QwenImageTrainPipelineConfig)
-    assert qwen.rollout_skips_dit is True
+    assert rollout_skips_dit(qwen) is True
     assert qwen.rollout_vae_load_mode == "none"
     wan = _base(diffusion_task="t2v", diffusion_model_family="wan2_2", rm_type="pickscore")
     validate_trainer_rollout_args(wan, Wan2_2TrainPipelineConfig)
     assert wan.rollout_vae_load_mode == "none"
     h3_grpo = _base(diffusion_task="t2va", diffusion_model_family="h3", rm_type="dover", eval_interval=1)
     validate_trainer_rollout_args(h3_grpo, H3TrainPipelineConfig)
-    assert h3_grpo.rollout_skips_dit is True
+    assert rollout_skips_dit(h3_grpo) is True
     assert h3_grpo.rollout_vae_load_mode == "none"
     engine = _base(rollout_denoise_backend="engine")
     validate_trainer_rollout_args(engine, H3TrainPipelineConfig)
-    assert engine.rollout_skips_dit is False
+    assert rollout_skips_dit(engine) is False
     assert engine.rollout_vae_load_mode == "full"
 
     # SGLang engine arg builder forwards --vae-load-mode when non-full.
@@ -462,7 +556,6 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             rollout_num_gpus_per_engine=1,
             sglang_tp_size=1,
             sglang_sp_degree=1,
-            sglang_enable_cfg_parallel=False,
             use_output_store=False,
             lora_target_modules=[],
         )
@@ -492,6 +585,23 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     with pytest.raises(ValueError, match="trainer-side VAE decoder"):
         validate_trainer_rollout_args(_base(diffusion_model_family="sd3", eval_interval=1), H3TrainPipelineConfig)
 
+    # Single-sample families (H3, FLUX.3) reject rollout_trainer_micro_batch_size > 1 via supports_batched_forward.
+    for family_cfg, task_name in ((H3TrainPipelineConfig, "t2va"), (Flux3ImageTrainPipelineConfig, "t2i")):
+        with pytest.raises(ValueError, match="supports_batched_forward=False"):
+            validate_trainer_rollout_args(
+                _base(diffusion_task=task_name, rollout_trainer_micro_batch_size=2), family_cfg
+            )
+    Flux3ImageTrainPipelineConfig.validate_args(
+        Namespace(
+            micro_batch_size=1,
+            loss_type="policy_loss",
+            diffusion_guidance_scale=1.0,
+            diffusion_true_cfg_scale=None,
+            rollout_patch_groups=[],
+            rollout_denoise_backend="trainer",
+        )
+    )
+
     # Invalid combinations fail fast at startup.
     with pytest.raises(ValueError, match="--train-only"):
         validate_trainer_rollout_args(_base(train_only=True), H3TrainPipelineConfig)
@@ -506,6 +616,10 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             _base(eval_interval=1, eval_function_path="miles.rollout.sft_rollout.generate_rollout"),
             H3TrainPipelineConfig,
         )
+    with pytest.raises(ValueError, match="--rollout-patch-group"):
+        validate_trainer_rollout_args(_base(rollout_patch_groups=["qwen_image"]), QwenImageTrainPipelineConfig)
+    with pytest.raises(ValueError, match="--sglang-enable-cfg-parallel"):
+        validate_trainer_rollout_args(_base(sglang_enable_cfg_parallel=True), H3TrainPipelineConfig)
 
 
 def test_async_training_rejects_trainer_rollout():
@@ -522,46 +636,54 @@ def test_async_training_rejects_trainer_rollout():
         train_diffusion_async.train(args)
 
 
-def test_rollout_manager_offload_onload_are_idempotent(monkeypatch):
+def test_rollout_manager_registers_trainer_runtime_from_train_parallel_config():
     from miles.ray import rollout as rollout_mod
-
-    rpc_calls: list[str] = []
-
-    class _FakeRemote:
-        def __init__(self, label: str):
-            self.label = label
-
-        def remote(self, *args, **kwargs):
-            del args, kwargs
-            rpc_calls.append(self.label)
-            return self.label
-
-    fake_engine = SimpleNamespace(
-        release_memory_occupation=_FakeRemote("release"),
-        resume_memory_occupation=_FakeRemote("resume"),
-    )
-    monkeypatch.setattr(rollout_mod.ray, "get", lambda items: list(items))
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
 
     mgr_cls = rollout_mod.RolloutManager.__ray_metadata__.modified_class
     mgr = object.__new__(mgr_cls)
-    mgr._engines_offloaded = False
-    mgr._health_monitor = None
-    mgr.all_rollout_engines = [fake_engine]
-    mgr.nodes_per_engine = 1
+    mgr.train_parallel_config = {"dp_size": 4}
 
-    mgr.onload()  # already onloaded -> no-op
-    assert rpc_calls == []
-    mgr.offload()
-    mgr.offload()  # second offload -> no-op
-    assert rpc_calls == ["release"]
-    mgr.onload()
-    mgr.onload()  # second onload -> no-op
-    assert rpc_calls == ["release", "resume"]
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        actors = [object(), object(), object(), object()]
+        mgr.set_trainer_rollout_actors(actors)
+        runtime = GenerateState.require_trainer_rollout_runtime()
+        assert runtime.actors is actors
+        assert runtime.dp_size == 4
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+
+def test_score_groups_labels_generated_video_fps(monkeypatch):
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+
+    async def _fake_rm(args, group):
+        del args
+        return [0.5 for _ in group]
+
+    monkeypatch.setattr(tdr, "batched_async_rm", _fake_rm)
+    video_sample = Sample(index=0, prompt="v", generated_output=torch.zeros(3, 8, 16, 16))
+    image_sample = Sample(index=1, prompt="i", generated_output=torch.zeros(3, 1, 16, 16))
+    state = SimpleNamespace(train_pipeline_config_cls=H3TrainPipelineConfig)
+    args = Namespace(
+        group_rm=False,
+        video_fps=24.0,
+        save_debug_rollout_data=None,
+        save_eval_media_dir=None,
+        wandb_log_num_images=0,
+    )
+    asyncio.run(tdr._score_groups(args, state, [[video_sample, image_sample]], evaluation=False))
+    assert video_sample.video_fps == 24.0
+    assert image_sample.video_fps is None
 
 
 def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
     """fallback_box keeps the ObjectRef wrapped in Box so Ray does not dereference it before rollout_denoise."""
     from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
     from miles.utils.ray_utils import Box
     from miles.utils.types import DiTTrajectory, Sample
 
@@ -596,13 +718,12 @@ def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
 
     monkeypatch.setattr(tdr.ray, "put", _fake_put)
     monkeypatch.setattr(tdr.ray, "get", _fake_get)
-    prev_runtime = tdr._RUNTIME
+    prev_runtime = GenerateState._trainer_rollout_runtime
     try:
-        tdr.set_trainer_rollout_runtime(
+        GenerateState.set_trainer_rollout_runtime(
             tdr.TrainerRolloutRuntime(
                 actors=[_FakeActor(0), _FakeActor(1)],
                 dp_size=2,
-                sp_size=1,
                 offload_engines=lambda: None,
                 onload_engines=lambda: None,
             )
@@ -637,7 +758,7 @@ def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
         )
         assert len(captured_calls) == 2
     finally:
-        tdr._RUNTIME = prev_runtime
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
 
 
 def test_decoder_hub_registry_and_batch_offload_lifecycle():
@@ -914,6 +1035,7 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
     import asyncio
 
     from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
     from miles.utils.eval_config import EvalDatasetConfig
 
     events: list[tuple] = []
@@ -962,7 +1084,15 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
 
     fail_dispatch = [False]
     fake_state = _FakeState()
-    monkeypatch.setattr(tdr, "GenerateState", lambda args: fake_state)
+
+    class _FakeGenerateState:
+        require_trainer_rollout_runtime = staticmethod(GenerateState.require_trainer_rollout_runtime)
+
+        def __new__(cls, args):
+            del args
+            return fake_state
+
+    monkeypatch.setattr(tdr, "GenerateState", _FakeGenerateState)
     monkeypatch.setattr(tdr, "DiffusionDataset", _FakeDataset)
     monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda args, *, evaluation: {"eval": evaluation})
     monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
@@ -979,13 +1109,12 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
         eval_reward_key="dover",
         eval_datasets=[EvalDatasetConfig(name="ds0", path="/tmp/ds0.jsonl", n_samples_per_eval_prompt=2)],
     )
-    prev_runtime = tdr._RUNTIME
+    prev_runtime = GenerateState._trainer_rollout_runtime
     try:
-        tdr.set_trainer_rollout_runtime(
+        GenerateState.set_trainer_rollout_runtime(
             tdr.TrainerRolloutRuntime(
                 actors=[object()],
                 dp_size=1,
-                sp_size=1,
                 offload_engines=lambda: events.append(("offload",)),
                 onload_engines=lambda: events.append(("onload",)),
             )
@@ -1005,7 +1134,7 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
             asyncio.run(tdr.eval_rollout_async(args, rollout_id=1))
         assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
     finally:
-        tdr._RUNTIME = prev_runtime
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
 
 
 def test_needs_decoded_audio_routing_and_inline_media_release():

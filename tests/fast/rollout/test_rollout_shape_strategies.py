@@ -585,6 +585,7 @@ async def test_a_training_group_draws_its_shape_and_eval_does_not(monkeypatch):
         n_samples_per_prompt=2,
         rollout_seed=7,
         rollout_microgroup_size=1,
+        video_fps=24,
     )
     run_shape = {"height": 768, "width": 1344, "num_frames": 120}
 

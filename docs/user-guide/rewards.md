@@ -13,7 +13,7 @@ For `--custom-rm-path`, `--custom-reward-post-process-path`, and other
 
 | Stage | Flag | Role |
 |---|---|---|
-| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
+| Reward type | `--rm-type` | Selects a built-in scorer (`pickscore`, `hps`, `hpsv3`, `geneval`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `imagebind`, `openai_api`, `custom_api`), a real-weighted linear combination (`0.6*pickscore+0.4*clap`, `1.0*pickscore+0.0*hps`, `1.0*pickscore-0.2*ocr`), per-view mappings (`visual=pickscore,audio=clap`) under `--stream-mode separate`, or `none` for a constant 0 when no active scorer reads media (which skips decoding training rollouts); ignored when `--custom-rm-path` is set |
 | API reward config | `--openai-api-rm-config`, `--custom-api-rm-config` | YAML file or inline `base64:<payload>` for the two API rewards |
 | Per-sample override | `metadata.rm_type` in JSONL | Overrides `--rm-type` for that sample |
 | Custom reward / norm | see [Customization](customization.md) | `--custom-rm-path`, `--custom-reward-post-process-path` |
@@ -277,6 +277,69 @@ Example from `scripts/run_diffusion_grpo_ltx23_av_audiobox_8gpu.py` (LTX-2.3 AV,
 --audiobox-batch-size 8 --audiobox-reward-colocate
 ```
 
+### DeSync (`--rm-type desync`)
+
+Implementation: `miles/rollout/rm_hub/desync.py`, with the model vendored under
+`miles/rollout/rm_hub/_synchformer/`.
+
+DeSync is the audio-video synchronization metric of [av-benchmark](https://github.com/hkchengrex/av-benchmark):
+[Synchformer](https://github.com/v-iashin/Synchformer) classifies the offset between the soundtrack and the
+picture of a joint audio-video generation (LTX-2.3 `ltx_av`, MiniMax H3 `t2va`) on a grid from −2 s to +2 s in
+0.2 s steps, and DeSync is the mean |offset| in seconds.
+
+- Checkpoint: `--desync-checkpoint-path` (optional; defaults to `ext_weights/synchformer_state_dict.pth` from
+  `hkchengrex/MMAudio`). The weights and the vendored Motionformer files are CC BY-NC 4.0 (non-commercial); see
+  `_synchformer/NOTICE`.
+- Model: Synchformer (AudioSet), running in fp32
+
+Scoring: the video is resampled to 25 fps as ffmpeg's `fps=25` filter does, resized to 224 and center-cropped;
+the waveform is resampled to 16 kHz mono and turned into log-mel segments. Both streams are cut into 0.32 s
+segments, and Synchformer reads 14 of them (4.8 s) at a time. The clip is covered by evenly spaced 4.8 s windows
+and their |offset| is averaged; up to 9.6 s these are av-benchmark's first and last 4.8 s, so the score equals its
+DeSync. The reward is −DeSync, in [−2, 0], higher is better.
+
+DeSync needs `visual`, `audio`, the video's frame rate (the family's, or `--video-fps`) and a clip of
+at least 4.8 s, i.e. at least 116 frames at 24 fps. The LTX-2.3 recipe (57 frames, 2.4 s) and the H3 GRPO recipe
+(107 rendered frames, 4.46 s) are too short for it; a shorter clip is an error. It does not read the prompt.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--desync-num-workers` | 1 | Ray actor count |
+| `--desync-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--desync-batch-size` | 8 | Samples scored per actor call |
+| `--desync-checkpoint-path` | None | Local `synchformer_state_dict.pth` |
+| `--desync-reward-colocate` | False | Seat the `--desync-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
+### ImageBind (`--rm-type imagebind`)
+
+Implementation: `miles/rollout/rm_hub/imagebind.py`, on the `imagebind` package from the fork av-benchmark uses
+(`hkchengrex/ImageBind`), which the Docker image installs.
+
+The reward is the cosine similarity between [ImageBind](https://github.com/facebookresearch/ImageBind)'s embedding
+of the video and its embedding of the audio of a joint audio-video generation (LTX-2.3 `ltx_av`, MiniMax H3 `t2va`).
+It uses ImageBind's own preprocessing, so it is not [av-benchmark](https://github.com/hkchengrex/av-benchmark)'s
+IB-score, which samples the video at 0.5 fps and needs at least 4 s; this one scores any length.
+
+- Checkpoint: `--imagebind-checkpoint-path` (optional; defaults to the official `imagebind_huge.pth`).
+  ImageBind's code and weights are licensed CC BY-NC-SA 4.0 (non-commercial).
+- Model: ImageBind-Huge, running in fp32
+
+Scoring follows the official ImageBind loaders, with the rollout's tensors in place of decoded files: the video is
+cut into five evenly spaced 2 s clips, two frames each, scaled to a 224 short side and taken as three spatial crops;
+the waveform is resampled to 16 kHz and cut into three 2 s clips of 128-bin log-mel filterbanks. Each embedding is
+the mean over its clips. The reward is the cosine, in [−1, 1].
+
+ImageBind needs `visual`, `audio` and the video's frame rate (the family's, or `--video-fps`). It
+does not read the prompt.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--imagebind-num-workers` | 1 | Ray actor count |
+| `--imagebind-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--imagebind-batch-size` | 8 | Samples embedded per actor call |
+| `--imagebind-checkpoint-path` | None | Local `imagebind_huge.pth` |
+| `--imagebind-reward-colocate` | False | Seat the `--imagebind-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+
 ### DOVER (`--rm-type dover`)
 
 Implementation: `miles/rollout/rm_hub/dover.py`.
@@ -327,6 +390,42 @@ Example:
 --dover-reward-colocate
 ```
 
+### VideoAlign (`--rm-type videoalign`)
+
+Implementation: `miles/rollout/rm_hub/videoalign.py`.
+
+[VideoAlign](https://github.com/KwaiVGI/VideoAlign) (VideoReward) scores a generated video against its prompt with
+Qwen2-VL-2B-Instruct fine-tuned as a preference model, on three heads:
+
+- `vq` Visual Quality — static quality of the frames
+- `mq` Motion Quality — stability and naturalness of the motion
+- `ta` Text Alignment — how well the video matches the prompt
+
+- Checkpoint: `--videoalign-checkpoint-path` (optional; defaults to `KwaiVGI/VideoReward`'s `model.pth`)
+- Model: Qwen2-VL-2B-Instruct (`--videoalign-model-path`) plus a linear head read at three reward tokens, in bf16
+
+Scoring follows the official inference: frames at 2 fps of the video (at least 4), each resized to at most 200704
+pixels, a fixed rubric containing the prompt, and each head normalized with the checkpoint's mean and std. The 2 fps
+are counted on the fps the model renders at: the family's (LTX 24, Wan2.2 16, H3 24) unless `--video-fps` overrides it. It returns
+one float per sample: `--videoalign-score-type` selects a head or `overall`, their sum (the default), which GRPO
+trains on.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--videoalign-num-workers` | 1 | Ray actor count |
+| `--videoalign-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
+| `--videoalign-batch-size` | 4 | Videos scored per actor call |
+| `--videoalign-checkpoint-path` | None | Local VideoReward `model.pth` |
+| `--videoalign-model-path` | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor, repo id or local dir |
+| `--videoalign-reward-colocate` | False | Seat the `--videoalign-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
+| `--videoalign-score-type` | overall | `overall` / `vq` / `mq` / `ta`: the score returned as the reward |
+
+Example (MiniMax H3 t2va, trained on text alignment):
+
+```bash
+--rm-type videoalign --videoalign-score-type ta --videoalign-reward-colocate
+```
+
 ### Reward placement
 
 Every GPU reward pool is placed one of two ways:
@@ -347,7 +446,7 @@ built on first use.
 directly; `--custom-rm-args` is an opaque string the framework hands to that function
 through `args`, so the function owns its own config grammar. The shipped example
 `miles/rollout/rm_hub/weighted_mixture_rm.py` reads `name=weight,name=weight`, with names
-from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `custom_api`, `openai_api`:
+from `hps`, `hpsv3`, `geneval`, `pickscore`, `ocr`, `clap`, `dover`, `audiobox`, `videoalign`, `desync`, `imagebind`, `custom_api`, `openai_api`:
 
 ```bash
 --custom-rm-path miles.rollout.rm_hub.weighted_mixture_rm.weighted_mixture_rm \
@@ -362,13 +461,13 @@ The example returns a dict per sample (`{"hps": ..., "pickscore": ..., "weighted
 `rollout/reward/<name>_mean` panel, so the components stay visible while the sum is optimized.
 
 Weights apply to raw scores (HPSv2.1 ≈ 0.25–0.35, HPSv3 μ unbounded and roughly −10 to +16,
-PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale,
+PickScore/26 ≈ 0.8–0.9, GenEval ≤ 1 and below 0 for many extra objects, OCR and DOVER ∈ [0, 1], CLAP cosine ∈ [−1, 1], AudioBox Aesthetics on the human 1–10 scale, VideoAlign normalized heads around 0 (overall their sum), DeSync ∈ [−2, 0], ImageBind cosine ∈ [−1, 1],
 default OpenAI API rubric ∈ [0, 4]), so pick them with the
 scales in mind. A zero weight keeps a reward as a monitor only, e.g.
 `--custom-rm-args "hpsv3=1.0,hps=0,pickscore=0" --reward-key hpsv3` trains on HPSv3 and plots the
 other two to catch reward hacking. Colocated pools share one slot ledger, so several rewards
 can colocate without overlapping. Rewards receive each sample's `GeneratedMedia` (see § 3), and every reward actor
-quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `audio` instead.
+quantises its `visual` to uint8 on its own terms; CLAP and AudioBox score its `audio` instead, and DeSync and ImageBind score both.
 
 A shipped recipe uses it: `scripts/run_diffusion_grpo_sd3_ocr_pickscore_sglang.py` trains SD3.5 on
 0.8 OCR + 0.2 PickScore with `--rollout-shuffle`; see [SD3](../models/sd3/sd3.md) § 5.4 for the

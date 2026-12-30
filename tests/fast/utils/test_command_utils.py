@@ -37,6 +37,24 @@ def test_count_mismatch_is_rejected():
         _cvd_export(config, num_gpus_per_node=5)
 
 
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_nvls_setting_is_passed_through_and_never_forced(monkeypatch, value):
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    monkeypatch.setenv("MILES_SCRIPT_ENABLE_RAY_SUBMIT", "1")
+    if value is None:
+        monkeypatch.delenv("NCCL_NVLS_ENABLE", raising=False)
+    else:
+        monkeypatch.setenv("NCCL_NVLS_ENABLE", value)
+    executed = []
+    monkeypatch.setattr(commands, "exec_command", lambda command, **kwargs: executed.append(command))
+
+    commands.execute_train(train_args="", num_gpus_per_node=1)
+
+    submit = next(command for command in executed if "ray job submit" in command)
+    runtime_env = next(t for t in shlex.split(submit) if t.startswith("--runtime-env-json="))
+    assert json.loads(runtime_env.split("=", 1)[1])["env_vars"].get("NCCL_NVLS_ENABLE") == value
+
+
 @pytest.mark.parametrize("redact_env_vars", [(), ("TEST_RM_KEY",)])
 @pytest.mark.parametrize("submit_fails", [False, True])
 def test_submit_logs_only_selected_env_values_redacted(monkeypatch, capsys, redact_env_vars, submit_fails):
@@ -44,7 +62,6 @@ def test_submit_logs_only_selected_env_values_redacted(monkeypatch, capsys, reda
     monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
     monkeypatch.setenv("MILES_SCRIPT_ENABLE_RAY_SUBMIT", "1")
     monkeypatch.setenv("NCCL_DEBUG", "INFO")
-    monkeypatch.setattr(commands, "check_has_nvlink", lambda: False)
     submitted_envs = []
 
     def read_env(command):

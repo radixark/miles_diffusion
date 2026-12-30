@@ -491,6 +491,7 @@ def _sft_args(**overrides):
         **(
             {
                 "diffusion_task": "ref2va",
+                "video_fps": 24,
                 "loss_type": "sft_loss",
                 "train_only": True,
                 "hf_checkpoint_components": {"transformer": "transformer_ref"},
@@ -543,6 +544,7 @@ def test_dmd2_critic_shifts_pair_the_two_clocks_as_the_rollout_does(critic_shift
     args = Namespace(
         loss_type="dmd2",
         diffusion_task="t2va",
+        video_fps=24,
         hf_checkpoint_components={"transformer": "transformer"},
         micro_batch_size=1,
         ulysses_degree=0,

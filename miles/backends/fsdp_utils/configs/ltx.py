@@ -15,6 +15,8 @@ class _LTXForwardConfig(TrainPipelineConfig):
     """The unguided ltx_core velocity forward of LTX-2.3, shared by the video-only and the audio-video family."""
 
     tasks = ("t2v",)
+    # sgl-d LTX2SamplingParams (LTX-2.3 keeps it)
+    default_video_fps = 24
     supports_cfg_training = False
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.ltx"
@@ -27,7 +29,7 @@ class _LTXForwardConfig(TrainPipelineConfig):
         self._height = args.diffusion_height
         self._width = args.diffusion_width
         self._num_frames = args.diffusion_output_num_frames
-        self._fps = args.diffusion_fps
+        self._fps = args.video_fps
 
     lora_target_modules = [
         "to_q",
@@ -198,8 +200,10 @@ class LTXTrainPipelineConfig(_LTXForwardConfig):
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
+        from miles.utils.arguments import rollout_skips_dit
+
         # Patch group ltx turns the engine's audio-video cross-attention off, which the video-only forward needs.
-        if "ltx" not in args.rollout_patch_groups:
+        if not rollout_skips_dit(args) and "ltx" not in args.rollout_patch_groups:
             raise ValueError(
                 "LTX video-only training needs --rollout-patch-group ltx: the engine's audio-video cross-attention "
                 f"must match the training forward; got {args.rollout_patch_groups}. The joint audio-video model is the "

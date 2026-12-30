@@ -42,13 +42,14 @@ from miles.rollout.sglang_diffusion_rollout import (
     build_rollout_generate_payload,
     build_rollout_sampling_params,
     check_generated_num_frames,
+    fetch_and_parse_microgroup,
+    label_generated_video_fps,
     release_eval_sample_media,
     release_generated_outputs,
 )
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
 from miles.utils.hash_utils import stable_hash
-from miles.utils.http_utils import post
 from miles.utils.misc import load_function
 from miles.utils.output_store import record_dropped_samples, store_refs_of
 from miles.utils.ray_utils import Box
@@ -56,7 +57,7 @@ from miles.utils.tracking_utils import logs_rollout_media
 from miles.utils.trainer_config import compute_trainer_configs
 from miles.utils.types import Sample
 
-__all__ = ["TrainerRolloutRuntime", "generate_rollout", "set_trainer_rollout_runtime"]
+__all__ = ["TrainerRolloutRuntime", "generate_rollout"]
 
 logger = logging.getLogger(__name__)
 
@@ -67,27 +68,8 @@ class TrainerRolloutRuntime:
 
     actors: list[Any]
     dp_size: int
-    sp_size: int
     offload_engines: Callable[[], Any]
     onload_engines: Callable[[], Any]
-
-
-_RUNTIME: TrainerRolloutRuntime | None = None
-
-
-def set_trainer_rollout_runtime(runtime: TrainerRolloutRuntime) -> None:
-    """Bind the FSDP actor handles and engine sleep/wake hooks inside the RolloutManager process."""
-    global _RUNTIME
-    _RUNTIME = runtime
-
-
-def _require_runtime() -> TrainerRolloutRuntime:
-    if _RUNTIME is None or not _RUNTIME.actors:
-        raise RuntimeError(
-            "Trainer rollout runtime was not initialized on RolloutManager; "
-            "ensure create_training_models registers actor handles before generate/eval"
-        )
-    return _RUNTIME
 
 
 def _sample_rm_names(args: Namespace, sample: Sample | None) -> set[str]:
@@ -136,10 +118,9 @@ def _has_colocated_rm(args: Namespace) -> bool:
 
 def _build_encode_only_sampling_params(args: Namespace, *, evaluation: bool) -> dict[str, Any]:
     """Build SGLang /rollout/generate static fields for 0-step encode (noise + conditioning + uncut schedule)."""
-    # Always start from rollout=True so SGLang emits initial noise, denoising_env, and uncut schedule even for eval.
-    params = build_rollout_sampling_params(args, evaluation=False)
-    if evaluation and args.diffusion_eval_num_steps is not None:
-        params["num_inference_steps"] = int(args.diffusion_eval_num_steps)
+    # Resolve steps and family apply_rollout_sampling_params for the real evaluation flag first,
+    # then enable 0-step rollout export so SGLang emits initial noise, denoising_env, and uncut schedule.
+    params = build_rollout_sampling_params(args, evaluation=evaluation)
     params.update(
         {
             "rollout": True,
@@ -153,6 +134,8 @@ def _build_encode_only_sampling_params(args: Namespace, *, evaluation: bool) -> 
             "rollout_stop_step_index": -1,
         }
     )
+    if args.use_output_store:
+        params["rollout_return_outputs_via_store"] = True
     if args.forward_extra_streams:
         params["rollout_extra_streams"] = list(args.forward_extra_streams)
         params["rollout_extra_stream_sde_args"] = {
@@ -173,7 +156,6 @@ async def _encode_microgroup_via_sglang(
 ) -> tuple[list[Sample], list[int] | None, list[int] | None, int | None]:
     """Run SGLang 0-step encode for one microgroup and return the trainer's step-strategy controls."""
     state = GenerateState(args)
-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/rollout/generate"
 
     if not evaluation and state.step_strategy_fn is not None:
         sde_indices, return_indices, stop_index = state.step_strategy_fn(
@@ -198,43 +180,16 @@ async def _encode_microgroup_via_sglang(
 
     payload = build_rollout_generate_payload(req_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup))
 
-    st = hooks.StageTimer()
     async with state.semaphore:
         with state.dp_rank_context() as _:
-            if args.rollout_fetch_in_parser:
-                with st.stage("generate"):
-                    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-                    i = state.next_parser_idx()
-                    queued = state.parser_inflight[i]
-                    state.parser_inflight[i] += 1
-                    parser, pending = state.response_parsers[i], microgroup
-                    try:
-                        microgroup = await asyncio.to_thread(
-                            lambda: ray.get(parser.fetch_and_apply.remote(pending, router_url, payload))
-                        )
-                    finally:
-                        state.parser_inflight[i] -= 1
-            else:
-                with st.stage("generate"):
-                    raw = await post(url, payload, raw=True)
-                with st.stage("deserialize"):
-                    i = state.next_parser_idx()
-                    queued = state.parser_inflight[i]
-                    state.parser_inflight[i] += 1
-                    parser, pending = state.response_parsers[i], microgroup
-                    try:
-                        microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
-                    finally:
-                        state.parser_inflight[i] -= 1
+            microgroup = await fetch_and_parse_microgroup(args, state, microgroup, payload)
 
     for idx, sample in enumerate(microgroup):
-        sample.parser_max_queue_depth = float(queued)
         sample.seed = int(encode_sampling_params["seed"]) + idx
         if sde_indices is not None:
             md = sample.train_metadata or {}
             md["sde_step_indices"] = list(sde_indices)
             sample.train_metadata = md
-    st.attach(microgroup)
     return microgroup, sde_indices, return_indices, stop_index
 
 
@@ -386,7 +341,7 @@ def _dispatch_trainer_denoise(
 ) -> None:
     if not controls:
         return
-    runtime = _require_runtime()
+    runtime = GenerateState.require_trainer_rollout_runtime()
     sample_by_index: dict[int, Sample] = {}
     tasks: list[TrainerRolloutTask] = []
     remaining_audio_log_budget = max(0, int(audio_log_budget))
@@ -483,6 +438,7 @@ async def _score_groups(
     """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release media."""
     for group in groups:
         check_generated_num_frames(group, state.train_pipeline_config_cls)
+        label_generated_video_fps(group, args.video_fps, state.train_pipeline_config_cls)
         if args.group_rm and not evaluation:
             rewards = await batched_async_rm(args, group)
             for sample, reward in zip(group, rewards, strict=True):
@@ -513,7 +469,7 @@ async def generate_rollout_async(
 ) -> RolloutFnTrainOutput:
     """Round-level lockstep trainer rollout: Encode (SGLang 0-step) -> Trainer Denoise (+ Decode) -> RM -> Filter."""
     assert args.rollout_global_dataset
-    runtime = _require_runtime()
+    runtime = GenerateState.require_trainer_rollout_runtime()
     state = GenerateState(args)
     state.media_outputs_left = args.wandb_log_num_images if logs_rollout_media(args, rollout_id) else 0
 
@@ -541,19 +497,20 @@ async def generate_rollout_async(
         # Stage 1: SGLang 0-step encode (text / reference conditioning + initial noise + uncut schedule).
         if args.offload_rollout:
             runtime.onload_engines()
-        encoded_pairs = await asyncio.gather(
-            *[_encode_group_via_sglang(args, group, encode_params, evaluation=False) for group in raw_groups]
-        )
+        try:
+            encoded_pairs = await asyncio.gather(
+                *[_encode_group_via_sglang(args, group, encode_params, evaluation=False) for group in raw_groups]
+            )
+        finally:
+            # Free SGLang GPU memory before waking FSDP actor weights under --colocate.
+            if args.offload_rollout:
+                runtime.offload_engines()
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
         round_samples = [ctrl[0] for ctrl in round_controls]
         decode_media = _needs_decoded_media(args, evaluation=False, samples=round_samples)
         # Sleep DiT before waking VAE so peak GPU memory stays max(DiT, VAE) rather than DiT + VAE.
         must_offload_trainer = base_offload_trainer or decode_media
-
-        # Free SGLang GPU memory before waking FSDP actor weights under --colocate.
-        if args.offload_rollout:
-            runtime.offload_engines()
 
         # Stage 2: FSDP trainer lockstep denoise (+ optional VAE decode).
         await asyncio.to_thread(
@@ -605,7 +562,7 @@ async def generate_rollout_async(
 async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalOutput:
     """Online evaluation routed through SGLang 0-step encode + FSDP trainer ODE denoise + decode + RM."""
     assert not args.group_rm, "Group RM is not supported for eval rollout"
-    runtime = _require_runtime()
+    runtime = GenerateState.require_trainer_rollout_runtime()
     state = GenerateState(args)
     encode_params = _build_encode_only_sampling_params(args, evaluation=True)
 
