@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
 from torch.distributed.tensor import Shard
 
 from . import checkpoint
@@ -32,8 +33,8 @@ def load_fsdp_models(
     models = {}
     for module_index, module_name in enumerate(args.update_weight_target_modules):
         component = args.hf_checkpoint_components[module_name]
-        # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
         use_lora = lora_adapter_paths is not None or (trainable and args.use_lora)
+        # Without LoRA every rank reads its own shards from the safetensors files; else rank 0 loads and broadcasts.
         safetensors_files = (
             None if use_lora else model_backend.safetensors_files(component, checkpoint_path=checkpoint_path)
         )
@@ -155,8 +156,6 @@ def model_init_context(*, materialize_weights: bool):
 
 
 def load_lora_adapter(model, adapter_path: str, *, trainable: bool):
-    from peft import PeftConfig, PeftModel, get_peft_model
-
     if dist.get_rank() == 0:
         return PeftModel.from_pretrained(model, adapter_path, is_trainable=trainable, autocast_adapter_dtype=False)
     config = PeftConfig.from_pretrained(adapter_path)
@@ -164,26 +163,27 @@ def load_lora_adapter(model, adapter_path: str, *, trainable: bool):
     return get_peft_model(model, config, low_cpu_mem_usage=True, autocast_adapter_dtype=False)
 
 
-def apply_lora(model: torch.nn.Module, args: Namespace, train_pipeline_config) -> torch.nn.Module:
-    """Apply PEFT LoRA, leaving non-rank0 adapters uninitialized on meta."""
-    from peft import LoraConfig, get_peft_model
-
-    on_meta = dist.get_rank() != 0
-    # Per-model fallback when --lora-target-modules is unset (runtime inference: depends on loaded pipeline).
-    targets = args.lora_target_modules or train_pipeline_config.lora_target_modules
+def lora_config_from_args(args: Namespace, train_pipeline_config):
+    """The ``LoraConfig`` of ``--lora-*``, for PEFT and native LoRA alike."""
     init_lora_weight = args.lora_init_weights
     if init_lora_weight == "kaiming-uniform":
         init_lora_weight = True  # namely kaiming-uniform
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=args.lora_rank,
-            lora_alpha=args.lora_alpha,
-            target_modules=targets,
-            init_lora_weights=False if on_meta else init_lora_weight,
-        ),
-        low_cpu_mem_usage=on_meta,
+    return LoraConfig(
+        r=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        # Per-model fallback when --lora-target-modules is unset (runtime inference: depends on loaded pipeline).
+        target_modules=args.lora_target_modules or train_pipeline_config.lora_target_modules,
+        init_lora_weights=init_lora_weight,
     )
+
+
+def apply_lora(model: torch.nn.Module, args: Namespace, train_pipeline_config) -> torch.nn.Module:
+    """Apply PEFT LoRA, leaving non-rank0 adapters uninitialized on meta."""
+    on_meta = dist.get_rank() != 0
+    config = lora_config_from_args(args, train_pipeline_config)
+    if on_meta:
+        config.init_lora_weights = False
+    model = get_peft_model(model, config, low_cpu_mem_usage=on_meta)
     if dist.get_rank() == 0:
         model.print_trainable_parameters()
     return model
