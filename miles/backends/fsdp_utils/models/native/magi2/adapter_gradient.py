@@ -45,8 +45,10 @@ def project(x, base, a, b, counts):
         or a.dtype not in (torch.bfloat16, torch.float32)
     ):
         raise ValueError("Expected a frozen BF16 base and BF16 or FP32 LoRA factors")
+    from .adapter_merge import merge_attention
+
     with torch.no_grad():
-        merged = base.float().baddbmm_(b.float(), a.float(), alpha=2).bfloat16()
+        merged = merge_attention(base, a, b)
     if len(base) == 1:
         return _Projection.apply(x, merged[0], a[0], b[0])
     # UnbindBackward inserts zero gradients for modes that are absent on this rank.
