@@ -41,7 +41,7 @@ def run_by_head(rows, expert_ids, weights, experts):
     sorted_ids, by_expert = local_ids.flatten().sort(stable=True)
     offsets = torch.searchsorted(sorted_ids, torch.arange(513, device=rows.device))
     by_choice = torch.empty_like(by_expert).scatter_(0, by_expert, torch.arange(len(by_expert), device=rows.device))
-    values = experts(_Expand.apply(received, by_expert, by_choice), offsets.diff())
+    values = experts(received, offsets.diff(), routing=(by_expert // 8, by_choice))
     combined = _WeightedSum.apply(values, scores, by_expert, by_choice)
     returned = _exchange(combined, counts, counts, group)
     return returned.view(8, -1, 2, 512).transpose(0, 1).reshape_as(rows)
@@ -114,16 +114,8 @@ def _reduce_choices(G, ByChoice, DX):
     tl.store(DX + row * 512 + col, acc)
 
 
-class _Expand(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, rows, by_expert, by_choice):
-        ctx.save_for_backward(by_choice)
-        return rows.index_select(0, by_expert // 8)
-
-    @staticmethod
-    def backward(ctx, dy):
-        (by_choice,) = ctx.saved_tensors
-        n = len(by_choice) // 8
-        dx = dy.new_empty(n, 512)
-        _reduce_choices[(n,)](dy.contiguous(), by_choice, dx)
-        return dx, None, None
+def reduce_choices(dy, by_choice):
+    n = len(by_choice) // 8
+    dx = dy.new_empty(n, 512)
+    _reduce_choices[(n,)](dy.contiguous(), by_choice, dx)
+    return dx

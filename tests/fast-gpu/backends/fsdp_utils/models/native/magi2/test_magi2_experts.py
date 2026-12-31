@@ -143,20 +143,15 @@ def test_branch_rms_keeps_bf16_rounding(groups):
 
 
 def test_backward_sums_in_expert_id_order():
-    from miles.backends.fsdp_utils.models.native.magi2.head_parallel import _Expand
+    from miles.backends.fsdp_utils.models.native.magi2.head_parallel import reduce_choices
 
     torch.manual_seed(834)
     n = 896
-    x = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     ids = torch.randint(0, 512, (n, 8), device="cuda").sort(dim=1).values
-    by_expert = ids.flatten().argsort(stable=True)
-    by_choice = by_expert.argsort()
-    out = _Expand.apply(x, by_expert, by_choice)
-    assert torch.equal(out, x.index_select(0, by_expert // 8))
-    grad = torch.randn_like(out)
+    by_choice = ids.flatten().argsort(stable=True).argsort()
+    grad = torch.randn(n * 8, 512, device="cuda", dtype=torch.bfloat16)
     by_id = grad[by_choice].view(n, 8, 512)
-    (actual,) = torch.autograd.grad(out, x, grad)
-    assert torch.equal(actual, sum(by_id.unbind(1)))
+    assert torch.equal(reduce_choices(grad, by_choice), sum(by_id.unbind(1)))
 
 
 @pytest.mark.parametrize("size", [2048, 16384])

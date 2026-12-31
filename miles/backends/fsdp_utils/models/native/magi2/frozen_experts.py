@@ -86,8 +86,12 @@ def retain_once(module, fn, *args):
     return result
 
 
-def frozen_experts(rows, gate_up, down, counts):
-    if torch.is_grad_enabled() and _cache.get() is None:
+def frozen_experts(rows, gate_up, down, counts, *, routing=None):
+    source, by_choice = (None, None) if routing is None else routing
+    n = len(rows) if source is None else len(source)
+    if source is not None and (n != 8 * len(rows) or len(by_choice) != n):
+        raise ValueError("Compact EP8 needs eight assignments per input")
+    if torch.is_grad_enabled() and _cache.get() is None and routing is None:
         raise RuntimeError("Frozen experts require a checkpointed MAGI-2 layer")
     if (
         rows.dtype != torch.bfloat16
@@ -96,20 +100,23 @@ def frozen_experts(rows, gate_up, down, counts):
         or gate_up.shape[1:] != (4096, 512)
         or down.shape[1:] != (512, 2048)
         or len(counts) >= 1024
-        or not 0 < rows.shape[0] < 2**20
+        or not 0 < n < 2**20
     ):
         raise ValueError(
             "Frozen expert cache requires MAGI-2 Base BF16 on CUDA, <1024 local experts and 1..1048575 routed rows per rank"
         )
-    return _ExpertsInputGrad.apply(rows, gate_up, down, counts.cumsum(0).int())
+    return _ExpertsInputGrad.apply(rows, gate_up, down, counts.cumsum(0).int(), source, by_choice)
 
 
 class _ExpertsInputGrad(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate_up, down, offsets):
+    def forward(ctx, x, gate_up, down, offsets, source, by_choice):
         if gate_up.requires_grad or down.requires_grad:
             raise ValueError("Frozen expert cache cannot train expert weights")
-        ctx.save_for_backward(x, gate_up, down, offsets)
+        # Only keep one copy of each head, not a copy per selected expert.
+        ctx.save_for_backward(x, gate_up, down, offsets, source, by_choice)
+        if source is not None:
+            x = x.index_select(0, source)
         result = _cache.get()
         if result is not None and result.output is not None:
             return result.output.view_as(x)
@@ -125,7 +132,9 @@ class _ExpertsInputGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        x, gate_up, down, offsets = ctx.saved_tensors
+        x, gate_up, down, offsets, source, by_choice = ctx.saved_tensors
+        if source is not None:
+            x = x.index_select(0, source)
         z = torch._grouped_mm(x, gate_up.transpose(1, 2), offs=offsets)
         dh = torch._grouped_mm(dy.contiguous(), down, offs=offsets)
         dz = torch.empty_like(z)
@@ -133,7 +142,11 @@ class _ExpertsInputGrad(torch.autograd.Function):
             z, None, dh, dz, 2048, 1024, True, enable_fp_fusion=False, enable_reflect_ftz=False
         )
         dx = torch._grouped_mm(dz, gate_up, offs=offsets)
-        return dx, None, None, None
+        if by_choice is not None:
+            from .head_parallel import reduce_choices
+
+            dx = reduce_choices(dx, by_choice)
+        return dx, None, None, None, None, None
 
 
 class SwiGLU(torch.autograd.Function):

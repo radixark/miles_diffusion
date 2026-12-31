@@ -326,13 +326,17 @@ class Experts(StackedExperts, Adapted):
     def adapter_shapes(self) -> dict[str, tuple[int, int, int]]:
         return {"W_gate_up": tuple(self.W_gate_up.shape), "W_down": tuple(self.W_down.shape)}
 
-    def forward(self, rows: torch.Tensor, rows_per_expert: torch.Tensor) -> torch.Tensor:
+    def forward(self, rows: torch.Tensor, rows_per_expert: torch.Tensor, *, routing=None) -> torch.Tensor:
+        if routing is not None and not self.cache_output:
+            raise ValueError("Compact routing requires frozen expert caching")
         if self.cache_output:
             from .frozen_experts import frozen_experts
 
             if self.lora_scaling is not None:
                 raise ValueError("Frozen expert cache cannot train expert adapters")
-            return frozen_experts(rows, self.held(self.W_gate_up), self.held(self.W_down), rows_per_expert)
+            return frozen_experts(
+                rows, self.held(self.W_gate_up), self.held(self.W_down), rows_per_expert, routing=routing
+            )
 
         adapters = [half for name in ("W_gate_up", "W_down") for half in self.adapter(name) or ()]
         per_call = [
