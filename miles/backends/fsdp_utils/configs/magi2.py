@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 
 import torch
@@ -39,6 +40,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
         "W_down",
     ]
     enable_autocast = False
+    rollout_video_flow_shift = 7.0
+    rollout_audio_flow_shift = 3.0
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
@@ -51,9 +54,12 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
                 f"MAGI-2 Base renders 4n+{1 + tail} frames at {args.video_fps:g} fps, "
                 f"not --diffusion-output-num-frames {frames}"
             )
-        if args.loss_type not in ("policy_loss", "sft_loss", "art", "custom_loss"):
+        # Every check below governs FSDP training; a --debug-rollout-only run builds no trainer.
+        if args.debug_rollout_only:
+            return
+        if args.loss_type not in ("policy_loss", "sft_loss", "dmd2", "art", "custom_loss"):
             raise ValueError(
-                f"MAGI-2 trains with --loss-type policy_loss, sft_loss, art or custom_loss, not {args.loss_type}"
+                f"MAGI-2 trains with --loss-type policy_loss, sft_loss, dmd2, art or custom_loss, not {args.loss_type}"
             )
         if args.micro_batch_size != 1:
             raise ValueError("MAGI-2 packs one sample per forward: pass --micro-batch-size 1")
@@ -61,6 +67,21 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             raise ValueError("MAGI-2 runs with --diffusion-forward-dtype bf16 and --fsdp-master-dtype fp32 only")
         if args.loss_type == "sft_loss" and "audio" not in (args.fsdp_flow_shift or {}):
             raise ValueError("MAGI-2 SFT noises both streams: pass --fsdp-flow-shift visual=...,audio=...")
+        if args.loss_type == "dmd2":
+            rollout_video_shift = (
+                cls.rollout_video_flow_shift if args.diffusion_flow_shift is None else float(args.diffusion_flow_shift)
+            )
+            # 15/7 repeats in decimal; 6-decimal CLI values like 2.142857 agree to ~1e-7.
+            if not math.isclose(
+                args.fsdp_flow_shift["visual"] * cls.rollout_audio_flow_shift,
+                args.fsdp_flow_shift["audio"] * rollout_video_shift,
+                rel_tol=1e-5,
+            ):
+                raise ValueError(
+                    f"MAGI-2 DMD2 needs --fsdp-flow-shift visual : audio = {args.fsdp_flow_shift['visual']} : "
+                    f"{args.fsdp_flow_shift['audio']} to equal the rollout shifts "
+                    f"{rollout_video_shift} : {cls.rollout_audio_flow_shift}"
+                )
         if args.fsdp_attention_backend not in ("_flash_3", "_flash_4"):
             raise ValueError(
                 "MAGI-2 attends with sinks: --fsdp-attention-backend takes _flash_3 or _flash_4, "
