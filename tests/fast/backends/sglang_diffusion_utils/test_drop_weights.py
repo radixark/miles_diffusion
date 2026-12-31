@@ -46,11 +46,12 @@ def test_a_sleep_request_names_the_weights_to_drop(monkeypatch):
     [
         (dict(offload_rollout=False), "--offload-rollout"),
         (dict(use_lora=True, lora_ipc_weight_sync=True), "adapters alone"),
+        (dict(rollout_denoise_backend="trainer"), "--rollout-denoise-backend trainer"),
     ],
 )
 def test_weights_are_dropped_only_where_a_full_sync_follows(overrides, message):
     args = dict(offload_rollout_drop_weights=True, offload_rollout=True, train_only=False, colocate=True)
-    args |= dict(use_lora=True, lora_ipc_weight_sync=False, debug_rollout_only=False)
+    args |= dict(use_lora=True, lora_ipc_weight_sync=False, debug_rollout_only=False, rollout_denoise_backend="engine")
     validate_offload_rollout_drop_weights_args(Namespace(**args))
     # A rollout-only run has turned its sleeps off, and drops nothing.
     validate_offload_rollout_drop_weights_args(

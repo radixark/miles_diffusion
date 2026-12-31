@@ -22,6 +22,8 @@ def _server_args(**overrides):
         train_only=False,
         lora_target_modules=["to_q", "to_k"],
         use_output_store=False,
+        rollout_denoise_backend="engine",
+        rollout_vae_load_mode="full",
     )
     base.update(overrides)
     return Namespace(**base)

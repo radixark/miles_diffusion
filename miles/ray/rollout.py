@@ -298,6 +298,19 @@ class RolloutManager:
                 ]
             )
 
+    def set_trainer_rollout_actors(self, actors: list[Any]) -> None:
+        from miles.rollout.sglang_diffusion_rollout import GenerateState
+        from miles.rollout.trainer_diffusion_rollout import TrainerRolloutRuntime
+
+        GenerateState.set_trainer_rollout_runtime(
+            TrainerRolloutRuntime(
+                actors=actors,
+                dp_size=self.train_parallel_config["dp_size"],
+                offload_engines=self.offload,
+                onload_engines=self.onload_weights,
+            )
+        )
+
     def onload_weights(self):
         self.onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 

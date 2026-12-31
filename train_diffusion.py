@@ -4,7 +4,7 @@ import sys
 import ray
 
 from miles.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
-from miles.utils.arguments import parse_args
+from miles.utils.arguments import parse_args, rollout_skips_dit, uses_trainer_rollout
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.tracking_utils import init_tracking
@@ -30,7 +30,7 @@ def train(args):
     actor_model = train_groups["actor"]
     logger.info("train: training model ready")
 
-    if args.offload_rollout:
+    if args.offload_rollout and not rollout_skips_dit(args):
         ray.get(rollout_manager.onload_weights.remote())
 
     # always update weight first so that sglang has the loaded weights from training.
@@ -51,7 +51,7 @@ def train(args):
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
         logger.info(f"train: rollout {rollout_id} generate done")
 
-        if args.offload_rollout:
+        if args.offload_rollout and not uses_trainer_rollout(args):
             ray.get(rollout_manager.offload.remote())
 
         should_save = should_run_periodic_action(
@@ -76,7 +76,7 @@ def train(args):
         if not args.offload_train:
             for train_group in train_groups.values():
                 train_group.clear_memory()
-        if args.offload_rollout:
+        if args.offload_rollout and not rollout_skips_dit(args):
             ray.get(rollout_manager.onload_weights.remote())
         actor_model.update_weights()
 

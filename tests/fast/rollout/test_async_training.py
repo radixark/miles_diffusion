@@ -280,7 +280,13 @@ def test_empty_and_single_rollout(tmp_path, monkeypatch, count):
     ],
 )
 def test_train_rejects_unsupported_setups(overrides, message):
-    args = Namespace(colocate=False, offload_train=False, offload_rollout=False, loss_type="nft")
+    args = Namespace(
+        colocate=False,
+        offload_train=False,
+        offload_rollout=False,
+        loss_type="nft",
+        rollout_denoise_backend="engine",
+    )
     for key, value in overrides.items():
         setattr(args, key, value)
     with pytest.raises(ValueError, match=message):

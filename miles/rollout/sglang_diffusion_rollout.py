@@ -6,7 +6,7 @@ import operator
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, ClassVar
 
 import msgspec
 import numpy as np
@@ -18,6 +18,7 @@ from miles.dashboard import hooks
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
 from miles.rollout.shape_strategy_hub import RolloutShape
+from miles.utils.arguments import uses_trainer_rollout
 from miles.utils.async_utils import run
 from miles.utils.diffusion_data import Dataset as DiffusionDataset
 from miles.utils.diffusion_rollout_response import (
@@ -122,6 +123,23 @@ def build_rollout_generate_payload(
 class GenerateState(metaclass=SingletonMeta):
     """Global state for sglang-diffusion image rollout."""
 
+    _trainer_rollout_runtime: ClassVar[Any] = None
+
+    @classmethod
+    def set_trainer_rollout_runtime(cls, runtime: Any) -> None:
+        """Bind FSDP actor handles and engine sleep/wake hooks inside the RolloutManager process."""
+        cls._trainer_rollout_runtime = runtime
+
+    @classmethod
+    def require_trainer_rollout_runtime(cls) -> Any:
+        runtime = cls._trainer_rollout_runtime
+        if runtime is None or not runtime.actors:
+            raise RuntimeError(
+                "Trainer rollout runtime was not initialized on RolloutManager; "
+                "ensure create_training_models registers actor handles before generate/eval"
+            )
+        return runtime
+
     def __init__(self, args: Namespace) -> None:
         self.args = args
 
@@ -217,13 +235,53 @@ def check_extra_stream_sde_args(args: Namespace, samples: list[Sample]) -> None:
                 )
 
 
+async def fetch_and_parse_microgroup(
+    args: Namespace,
+    state: GenerateState,
+    microgroup: list[Sample],
+    payload: dict[str, Any],
+) -> list[Sample]:
+    """POST ``payload`` to the SGLang router and parse the response through the Ray parser pool."""
+    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/rollout/generate"
+    st = hooks.StageTimer()
+    if args.rollout_fetch_in_parser:
+        with st.stage("generate"):
+            router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+            i = state.next_parser_idx()
+            queued = state.parser_inflight[i]
+            state.parser_inflight[i] += 1
+            parser, pending = state.response_parsers[i], microgroup
+            try:
+                microgroup = await asyncio.to_thread(
+                    lambda: ray.get(parser.fetch_and_apply.remote(pending, router_url, payload))
+                )
+            finally:
+                state.parser_inflight[i] -= 1
+    else:
+        with st.stage("generate"):
+            raw = await post(url, payload, raw=True)
+        with st.stage("deserialize"):
+            i = state.next_parser_idx()
+            queued = state.parser_inflight[i]
+            state.parser_inflight[i] += 1
+            # .remote() copies the ~1GB body into plasma in the calling thread; keep it off the event loop
+            parser, pending = state.response_parsers[i], microgroup
+            try:
+                microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
+            finally:
+                state.parser_inflight[i] -= 1
+    for sample in microgroup:
+        sample.parser_max_queue_depth = float(queued)
+    st.attach(microgroup)
+    return microgroup
+
+
 async def generate_microgroup(
     args: Namespace, microgroup: list[Sample], sampling_params: dict[str, Any], *, evaluation: bool = False
 ) -> list[Sample]:
     """Generate using traditional SGLang router with token-based workflow"""
 
     state = GenerateState(args)
-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/rollout/generate"
 
     # Prepare payload for sglang-diffusion server
     # SGL-D TODO: support seed list for multiple samples in one request
@@ -255,37 +313,7 @@ async def generate_microgroup(
     payload = build_rollout_generate_payload(
         sampling_params, microgroup[0].prompt, num_outputs_per_prompt=len(microgroup)
     )
-
-    st = hooks.StageTimer()
-    if args.rollout_fetch_in_parser:
-        with st.stage("generate"):
-            router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-            i = state.next_parser_idx()
-            queued = state.parser_inflight[i]
-            state.parser_inflight[i] += 1
-            parser, pending = state.response_parsers[i], microgroup
-            try:
-                microgroup = await asyncio.to_thread(
-                    lambda: ray.get(parser.fetch_and_apply.remote(pending, router_url, payload))
-                )
-            finally:
-                state.parser_inflight[i] -= 1
-    else:
-        with st.stage("generate"):
-            raw = await post(url, payload, raw=True)
-        with st.stage("deserialize"):
-            i = state.next_parser_idx()
-            queued = state.parser_inflight[i]
-            state.parser_inflight[i] += 1
-            # .remote() copies the ~1GB body into plasma in the calling thread; keep it off the event loop
-            parser, pending = state.response_parsers[i], microgroup
-            try:
-                microgroup = await asyncio.to_thread(lambda: ray.get(parser.apply_raw.remote(pending, raw)))
-            finally:
-                state.parser_inflight[i] -= 1
-    for sample in microgroup:
-        sample.parser_max_queue_depth = float(queued)
-    st.attach(microgroup)
+    microgroup = await fetch_and_parse_microgroup(args, state, microgroup, payload)
     if not evaluation:
         check_extra_stream_sde_args(args, microgroup)
 
@@ -748,6 +776,10 @@ def generate_rollout(
         list[list[Sample]]: a list of list of samples generated by the rollout
     """
     assert args.rollout_global_dataset
+    if uses_trainer_rollout(args):
+        from miles.rollout.trainer_diffusion_rollout import generate_rollout as generate_trainer_rollout
+
+        return generate_trainer_rollout(args, rollout_id, data_source, evaluation=evaluation)
     if evaluation:
         output, _ = run(eval_rollout(args, rollout_id))
         return output

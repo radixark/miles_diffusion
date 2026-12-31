@@ -99,6 +99,8 @@ class TrainPipelineConfig(abc.ABC):
     # Case-insensitive substrings matched against the checkpoint name (--hf-checkpoint).
     hf_ckpt_name_patterns: tuple[str, ...] = ()
     supports_cfg_training: bool = True
+    # False for families whose forward accepts only a single sample per call (e.g. packed-sequence H3 or unmasked FLUX.3).
+    supports_batched_forward: bool = True
     # Opt-in: train forward must take each sample's grid from rollout cond rather than global height/width.
     supports_mixed_resolution: bool = False
     # Required height/width pixel multiple for mixed-resolution rollouts (e.g. 16 for 8x VAE x 2x2 patch).
@@ -125,6 +127,16 @@ class TrainPipelineConfig(abc.ABC):
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def validate_args(cls, args) -> None:
         """Family-specific arg validation/defaults; runs once at arg validation."""
+
+    @classmethod
+    def rollout_encode_uses_vae(cls, args) -> bool:
+        """Whether SGLang's encode-only stage needs a VAE loaded (reference-media / image-conditioned tasks)."""
+        if args.diffusion_task is None:
+            raise ValueError(
+                f"--rollout-denoise-backend trainer requires --diffusion-task to determine whether SGLang "
+                f"0-step encoding needs a VAE ({cls.__name__} declares no tasks)"
+            )
+        return args.diffusion_task not in ("t2i", "t2v", "t2va")
 
     @classmethod  # noqa: B027 — optional hook, deliberately non-abstract
     def apply_rollout_sampling_params(

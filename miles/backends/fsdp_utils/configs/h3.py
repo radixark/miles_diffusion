@@ -111,6 +111,7 @@ class H3TrainPipelineConfig(TrainPipelineConfig):
     model_backend_path = "miles.backends.fsdp_utils.model_backend.MilesModelBackend"
     model_package = "miles.backends.fsdp_utils.models.native.h3"
     supports_cfg_training = False
+    supports_batched_forward = False
     # Video and audio rows share one attention sequence, so the forward reads both.
     forward_extra_streams = ("audio",)
     # No loss reaches the audio head when --fsdp-supervised-streams leaves audio out and no --diffusion-kl-beta

@@ -1,16 +1,17 @@
-"""SDE step backend: scores a recorded (x_t -> x_{t+1}) transition for training.
+"""SDE step backend: samples and scores a (x_t -> x_{t+1}) transition.
 
-Layered to mirror sgl-d's ``flow_sde_sampling`` stages, so the dynamics kernel
-can eventually be shared with the rollout engine (SAMPLE mode draws noise
-around the same mean; SCORE mode — this trainer — scores the recorded
-residual):
+Layered to mirror sgl-d's ``flow_sde_sampling`` stages so rollout sampling
+(SAMPLE mode, used by trainer-side rollout) and training scoring (SCORE mode)
+share the exact same dynamics and log-prob math:
 
   - ``prev_sample_mean_and_std``: the deterministic dynamics kernel
   - ``log_prob``: Gaussian scoring of ``prev_sample - prev_mean``
-  - ``sde_step_logprob``: the SCORE-mode composition the trainer calls
+  - ``sample_step``: SAMPLE-mode composition (draws noise around prev_mean and scores it)
+  - ``sde_step_logprob``: SCORE-mode composition the trainer calls
 
-Every transition carries the sigmas the engine stepped with (sigma, next_sigma,
-sigma_max), so scoring needs neither a scheduler nor the timestep values.
+Every transition carries the sigmas the step runs on (sigma, next_sigma,
+sigma_max), so both sampling and scoring need neither a scheduler nor the
+timestep values.
 
 Selected via ``--sde-step-backend-path`` (miles custom-function style); a
 model family with its own dynamics overrides the two layers, not the trainer.
@@ -71,6 +72,46 @@ class SdeStepBackend(abc.ABC):
             - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi)))
         )
         return log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
+
+    def sample_step(
+        self,
+        model_output: torch.Tensor,
+        sample: torch.Tensor,
+        *,
+        noise_level: float,
+        sigmas: torch.Tensor,
+        next_sigmas: torch.Tensor,
+        sigma_max: torch.Tensor,
+        generator: torch.Generator | list[torch.Generator],
+    ) -> tuple[SdeStepOutput, torch.Tensor]:
+        """SAMPLE-mode step: draw variance noise around ``prev_mean`` and score via ``log_prob``.
+
+        Returns ``(SdeStepOutput, variance_noise)`` using the exact same
+        ``prev_sample_mean_and_std`` and ``log_prob`` as SCORE mode.
+        """
+        model_output = model_output.float()
+        sample = sample.float()
+        view = (-1, *([1] * (sample.ndim - 1)))
+        prev_mean, noise_std, std_dev_t = self.prev_sample_mean_and_std(
+            model_output,
+            sample,
+            sigmas.view(view),
+            next_sigmas.view(view),
+            sigma_max=sigma_max.view(view),
+            noise_level=noise_level,
+        )
+        variance_noise = _draw_variance_noise(sample.shape, device=sample.device, generator=generator)
+        prev_sample = prev_mean + variance_noise * noise_std
+        return (
+            SdeStepOutput(
+                prev_sample=prev_sample,
+                log_prob=self.log_prob(prev_sample, prev_mean, noise_std),
+                prev_mean=prev_mean,
+                std_dev_t=std_dev_t,
+                noise_std=noise_std,
+            ),
+            variance_noise,
+        )
 
     def sde_step_logprob(
         self,
@@ -160,3 +201,29 @@ class CpsSdeStepBackend(SdeStepBackend):
         # Drops constants — pairs with rollout_log_prob_no_const=True on the engine side.
         log_prob = -((prev_sample.detach() - prev_mean) ** 2)
         return log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
+
+
+def _draw_variance_noise(
+    shape: torch.Size | tuple[int, ...],
+    *,
+    device: torch.device,
+    generator: torch.Generator | list[torch.Generator],
+) -> torch.Tensor:
+    """Draw standard normal noise of ``shape`` from one generator or one per batch item."""
+    if isinstance(generator, torch.Generator):
+        if generator.device.type == device.type:
+            return torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
+        return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator).to(device)
+    batch_size = shape[0]
+    if len(generator) != batch_size:
+        raise ValueError(f"Expected {batch_size} variance-noise generators, got {len(generator)}")
+    row_shape = (1, *shape[1:])
+    rows = [
+        (
+            torch.randn(row_shape, device=device, dtype=torch.float32, generator=gen)
+            if gen.device.type == device.type
+            else torch.randn(row_shape, device=gen.device, dtype=torch.float32, generator=gen).to(device)
+        )
+        for gen in generator
+    ]
+    return torch.cat(rows, dim=0)
