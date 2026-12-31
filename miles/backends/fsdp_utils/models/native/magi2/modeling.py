@@ -269,6 +269,7 @@ class Experts(StackedExperts, Adapted):
 
     def __init__(self, num_experts: int, head_dim: int, intermediate_size: int):
         super().__init__(num_experts)
+        self.cache_output = False
         self.W_gate_up = nn.Parameter(torch.empty(num_experts, 2 * intermediate_size, head_dim))
         self.W_down = nn.Parameter(torch.empty(num_experts, head_dim, intermediate_size))
 
@@ -276,6 +277,13 @@ class Experts(StackedExperts, Adapted):
         return {"W_gate_up": tuple(self.W_gate_up.shape), "W_down": tuple(self.W_down.shape)}
 
     def forward(self, rows: torch.Tensor, rows_per_expert: torch.Tensor) -> torch.Tensor:
+        if self.cache_output:
+            from .frozen_experts import frozen_experts
+
+            if self.lora_scaling is not None:
+                raise ValueError("Frozen expert cache cannot train expert adapters")
+            return frozen_experts(rows, self.held(self.W_gate_up), self.held(self.W_down), rows_per_expert)
+
         adapters = [half for name in ("W_gate_up", "W_down") for half in self.adapter(name) or ()]
         per_call = [
             x.chunk(CALLS_PER_LAYER)
@@ -450,6 +458,7 @@ class Magi2Transformer(nn.Module):
         self.num_streams = num_streams
         self.num_kv_heads = num_kv_heads
         self.gradient_checkpointing = False
+        self.cache_frozen_experts = False
         width = num_streams * hidden_size
         self.rope = RotaryEmbedding(hidden_size // num_heads // 8)
         self.pre_adapter = PreAdapter(width, video_channels, audio_channels, text_channels)
@@ -509,7 +518,12 @@ class Magi2Transformer(nn.Module):
         streams = hidden[order.to_modality].unflatten(-1, (self.num_streams, -1))
         for layer in self.block.layers:
             if self.gradient_checkpointing and torch.is_grad_enabled():
-                streams = checkpoint(layer, streams, rope, order, num_valid, use_reentrant=False)
+                options = {}
+                if self.cache_frozen_experts:
+                    from .frozen_experts import checkpoint_contexts
+
+                    options["context_fn"] = checkpoint_contexts
+                streams = checkpoint(layer, streams, rope, order, num_valid, use_reentrant=False, **options)
             else:
                 streams = layer(streams, rope, order, num_valid)
         return self.post_adapter(streams.flatten(1)[order.to_sequence], modality)
