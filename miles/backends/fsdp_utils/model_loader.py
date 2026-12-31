@@ -292,23 +292,30 @@ def apply_fsdp2(
     replicate_frozen = getattr(args, "magi2_replicate_frozen", False)
     if replicate_frozen and (cpu_offload or getattr(args, "diffusion_model_family", None) != "magi2" or not experts):
         raise ValueError("Replicating frozen block weights requires MAGI-2 EP without CPU offload")
+    unwrapped_experts = set()
     for module, wrap_map in zip(wraps, param_dtype_maps.wrap_maps, strict=True):
         wrap_kwargs = fsdp_kwargs
         if module in experts:
             # Split right before the wrap: rank 0 may hold real weights, and a split puts its share on the GPU.
             split_experts(module, expert_mesh["ep"])
+            shard_mesh = expert_mesh[expert_mesh.mesh_dim_names[:-1]]
+            if replicate_frozen and shard_mesh.size() == 1 and not any(p.requires_grad for p in module.parameters()):
+                # EP already owns the full local slice. A one-rank FSDP wrapper would
+                # copy that slice to a temporary all-gather buffer on every unshard.
+                unwrapped_experts.update(module.parameters())
+                continue
             # ep has split dim 0, so FSDP shards dim 1, whose size the ranks of expert_fsdp must divide.
             wrap_kwargs = fsdp_kwargs | {
-                "mesh": expert_mesh[expert_mesh.mesh_dim_names[:-1]],
+                "mesh": shard_mesh,
                 "shard_placement_fn": lambda parameter: Shard(1),
             }
         elif replicate_frozen:
-            # The EP modules already own their sharded weights. All remaining frozen block
-            # parameters are read as ordinary local tensors by the per-rank safetensors loader.
+            # Keep EP-only DTensors as well as ordinary local frozen weights out of FSDP.
             local_frozen = {
                 p
                 for p in module.parameters()
-                if not p.requires_grad and not isinstance(p, torch.distributed.tensor.DTensor)
+                if p in unwrapped_experts
+                or (not p.requires_grad and not isinstance(p, torch.distributed.tensor.DTensor))
             }
             wrap_kwargs = fsdp_kwargs | {"ignored_params": local_frozen}
             wrap_map = {
@@ -316,6 +323,8 @@ def apply_fsdp2(
             }
         fully_shard(module, mp_policy=make_mp_policy(wrap_map), **wrap_kwargs)
 
+    if unwrapped_experts:
+        fsdp_kwargs["ignored_params"] = unwrapped_experts
     fully_shard(
         model,
         mp_policy=make_mp_policy(param_dtype_maps.root_map),

@@ -153,6 +153,46 @@ def check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype):
         assert (parameter.grad.full_tensor() - expected.grad).abs().max() < tolerance * scale, label
 
 
+def check_frozen_ep_weights(ep_size):
+    from torch.distributed.fsdp import FSDPModule
+
+    torch.manual_seed(512)
+    reference = nn.Sequential(ToyLayer())
+    reference[0].experts.requires_grad_(False)
+    model = copy.deepcopy(reference)
+    size = dist.get_world_size()
+    meshes = build_fsdp_meshes(
+        "cpu", size, dp_replicate=1, sp_size=1, ep_size=ep_size, expert_fsdp_size=size // ep_size
+    )
+    args = Namespace(
+        diffusion_forward_dtype="fp64",
+        fsdp_reduce_dtype="fp64",
+        magi2_replicate_frozen=True,
+        diffusion_model_family="magi2",
+    )
+    plan = FSDPParallelPlan(no_split_modules=("ToyLayer",))
+    apply_fsdp2(model, plan, mesh=meshes["fsdp"], expert_mesh=meshes["experts"], args=args)
+    assert isinstance(model[0].experts, FSDPModule) == (size != ep_size)
+    for step in range(2):
+        # All ranks use the same input so their average equals the reference gradient.
+        x = make_rank_inputs("uneven", step)[0]
+        y = x.detach().clone().requires_grad_()
+        a = reference(x)
+        b = model(y)
+        torch.testing.assert_close(a, b)
+        a.square().sum().backward()
+        b.square().sum().backward()
+        torch.testing.assert_close(x.grad, y.grad)
+        for (name, p), q in zip(model.named_parameters(), reference.parameters(), strict=True):
+            if "experts" in name:
+                assert p.grad is None
+                torch.testing.assert_close(p.full_tensor(), q)
+            else:
+                torch.testing.assert_close(p.grad.full_tensor(), q.grad)
+        model.zero_grad(set_to_none=True)
+        reference.zero_grad(set_to_none=True)
+
+
 def main():
     dist.init_process_group("gloo")
     torch.set_default_dtype(torch.float64)
@@ -166,6 +206,7 @@ def main():
     check_split_rejects_what_it_cannot_split(world)
     check_split_keeps_meta_and_frozen(world)
     for ep_size in (2, 4):
+        check_frozen_ep_weights(ep_size)
         for no_split_modules in (("ToyLayer",), ("ToyLayer", "ToyExperts"), ("ToyExperts",)):
             for reduce_dtype in ("fp64", "fp32"):
                 check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype)
