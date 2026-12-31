@@ -330,17 +330,19 @@ class MultiHeadMoE(nn.Module):
         self.experts = Experts(num_heads * experts_per_head, dim // num_heads, intermediate)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        by_head = x.unflatten(-1, (self.num_heads, -1))
-        expert_ids, weights = self.router(by_head)
-        rows = by_head.flatten(0, 1)
         if self.fast_replay:
             from .frozen_experts import retain_once
             from .head_parallel import run_by_head
 
             if self.num_heads != 16 or self.router.experts_per_head != 256:
                 raise ValueError("Direct EP8 exchange requires 16 heads with 256 experts each")
-            return retain_once(self, run_by_head, rows, expert_ids, weights, self.experts).view_as(x)
-        return run_experts(rows, expert_ids, weights, self.experts).view_as(x)
+            return retain_once(self, self._route, x, run_by_head)
+        return self._route(x, run_experts)
+
+    def _route(self, x, run):
+        by_head = x.unflatten(-1, (self.num_heads, -1))
+        expert_ids, weights = self.router(by_head)
+        return run(by_head.flatten(0, 1), expert_ids, weights, self.experts).view_as(x)
 
 
 class MoEMLP(nn.Module):
