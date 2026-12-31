@@ -66,6 +66,8 @@ class FSDPArgs:
     magi2_retain_expert_layers: int = 0
     # Fuse the frozen expert gate projection and activation via Quack on Blackwell.
     magi2_quack_experts: bool = False
+    # Use one more CUDA stream for the shared and per-modality paths in MAGI-2 MoE layers.
+    magi2_overlap_shared: bool = False
     # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
     # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
     expert_fsdp_size: int = 1

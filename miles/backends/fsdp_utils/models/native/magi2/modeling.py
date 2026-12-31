@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
+from functools import lru_cache
 from types import ModuleType
 
 import torch
@@ -444,8 +445,16 @@ class MultiHeadMoE(nn.Module):
         return run(by_head.flatten(0, 1), expert_ids, weights, self.experts).view_as(x)
 
 
+@lru_cache(maxsize=8)
+def _shared_stream(device):
+    # All layers on this device reuse one stream and its allocation pool.
+    return torch.cuda.Stream(device=device)
+
+
 class MoEMLP(nn.Module):
     """Routed experts between two projections, plus an expert all rows share and one per modality."""
+
+    overlap_shared = False
 
     def __init__(self, hidden_size: int, moe_dim: int, shared_size: int, modality_size: int, **moe_kwargs):
         super().__init__()
@@ -460,7 +469,24 @@ class MoEMLP(nn.Module):
 
     def forward(self, x: torch.Tensor, rows_per_modality: list[int]) -> torch.Tensor:
         x = self.pre_norm.branch_input(x, rows_per_modality)
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(x, rows_per_modality)), rows_per_modality)
+        if self.overlap_shared and self.pre_norm.fast_replay and torch.is_grad_enabled():
+            # Both branches consume x. Join before returning so its allocation stays
+            # live until the side stream has finished. Autograd tracks the fork in backward.
+            main = torch.cuda.current_stream(x.device)
+            side = _shared_stream(x.device)
+            side.wait_stream(main)
+            routed = self._routed(x, rows_per_modality)
+            with torch.cuda.stream(side):
+                other = self._shared(x, rows_per_modality)
+            main.wait_stream(side)
+            other.record_stream(main)
+            return routed + other
+        return self._routed(x, rows_per_modality) + self._shared(x, rows_per_modality)
+
+    def _routed(self, x, rows_per_modality):
+        return self.merge_linear(self.moe_mlp(self.split_linear(x, rows_per_modality)), rows_per_modality)
+
+    def _shared(self, x, rows_per_modality):
         shared = self.shared_down_proj(
             _swiglu(self.shared_gate_up_proj(x, rows_per_modality), fused=self.pre_norm.fast_replay), rows_per_modality
         )
@@ -468,7 +494,7 @@ class MoEMLP(nn.Module):
             _swiglu(self.modality_gate_up_proj(x, rows_per_modality), fused=self.pre_norm.fast_replay),
             rows_per_modality,
         )
-        return routed + (shared + per_modality)
+        return shared + per_modality
 
 
 # --------------------------------------------------- model ----------------------------------------------------

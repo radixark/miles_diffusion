@@ -16,6 +16,7 @@ from miles.backends.fsdp_utils.models.native.magi2.modeling import (
     HyperConnection,
     ModalityLinear,
     ModalityRMSNorm,
+    MoEMLP,
     MultiHeadMoE,
 )
 from miles.utils.types import CondKwargs
@@ -64,6 +65,10 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             )
         if getattr(args, "magi2_quack_experts", False) and not getattr(args, "magi2_fast_replay", False):
             raise ValueError("--magi2-quack-experts requires --magi2-fast-replay")
+        if getattr(args, "magi2_overlap_shared", False) and not (
+            getattr(args, "magi2_replicate_frozen", False) and not args.gradient_checkpointing
+        ):
+            raise ValueError("--magi2-overlap-shared requires replicated frozen weights and no layer checkpoints")
         retained = getattr(args, "magi2_retain_expert_layers", 0)
         if retained and not (
             1 <= retained <= 36 and getattr(args, "magi2_fast_replay", False) and not args.gradient_checkpointing
@@ -113,6 +118,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     def configure(self, args: Namespace) -> None:
         self.sequence_parallel_size = args.sequence_parallel_size
         self.fast_replay = getattr(args, "magi2_fast_replay", False)
+        self.overlap_shared = getattr(args, "magi2_overlap_shared", False)
         self.quack_experts = getattr(args, "magi2_quack_experts", False)
         self.retain_expert_layers = getattr(args, "magi2_retain_expert_layers", 0)
         self.cache_frozen_experts = getattr(args, "magi2_cache_frozen_experts", False)
@@ -127,6 +133,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
                 for module in routed[-self.retain_expert_layers :]:
                     module.retain_gate_up = True
             for module in model.modules():
+                if isinstance(module, MoEMLP):
+                    module.overlap_shared = self.overlap_shared
                 if isinstance(module, Experts):
                     module.cache_output = True
                     module.quack_experts = self.quack_experts

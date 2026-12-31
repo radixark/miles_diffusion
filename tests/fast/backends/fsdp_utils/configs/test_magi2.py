@@ -223,6 +223,11 @@ def test_fast_replay_requires_attention_only_ulysses8():
     Magi2TrainPipelineConfig.validate_args(Namespace(**keep))
     Magi2TrainPipelineConfig.validate_args(Namespace(**keep, magi2_retain_expert_layers=4))
     Magi2TrainPipelineConfig.validate_args(Namespace(**keep, magi2_quack_experts=True))
+    overlap = dict(keep, magi2_overlap_shared=True, magi2_replicate_frozen=True)
+    Magi2TrainPipelineConfig.validate_args(Namespace(**overlap))
+    for change in [dict(magi2_replicate_frozen=False), dict(gradient_checkpointing=True)]:
+        with pytest.raises(ValueError, match="--magi2-overlap-shared"):
+            Magi2TrainPipelineConfig.validate_args(Namespace(**(overlap | change)))
     with pytest.raises(ValueError, match="--magi2-quack-experts"):
         Magi2TrainPipelineConfig.validate_args(
             Namespace(**(args | dict(magi2_fast_replay=False, magi2_quack_experts=True)))
