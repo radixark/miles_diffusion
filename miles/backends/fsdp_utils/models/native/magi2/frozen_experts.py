@@ -134,3 +134,33 @@ class _ExpertsInputGrad(torch.autograd.Function):
         )
         dx = torch._grouped_mm(dz, gate_up, offs=offsets)
         return dx, None, None, None
+
+
+class SwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        if (
+            not x.is_contiguous()
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or x.shape[1] not in (4096, 32768)
+            or x.numel() >= 2**31
+        ):
+            raise ValueError("Expected contiguous MAGI-2 Base BF16 gate/up projection")
+        d = x.size(1) // 2
+        ctx.save_for_backward(x)
+        y = x.new_empty(x.size(0), d)
+        _activation[(y.numel() // 1024,)](
+            x, y, None, None, d, 1024, False, enable_fp_fusion=False, enable_reflect_ftz=False
+        )
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        (x,) = ctx.saved_tensors
+        dx = torch.empty_like(x)
+        d = x.size(1) // 2
+        _activation[(dy.numel() // 1024,)](
+            x, None, dy.contiguous(), dx, d, 1024, True, enable_fp_fusion=False, enable_reflect_ftz=False
+        )
+        return dx

@@ -138,8 +138,12 @@ class ModalityLinear(Adapted):
         )
 
 
-def _swiglu(gate_and_up: torch.Tensor) -> torch.Tensor:
+def _swiglu(gate_and_up: torch.Tensor, *, fused: bool = False) -> torch.Tensor:
     """SwiGLU of [gate | up] features, clamped at 7, in the hidden dtype."""
+    if fused:
+        from .frozen_experts import SwiGLU
+
+        return SwiGLU.apply(gate_and_up)
     gate, up = gate_and_up.to(WIDE_DTYPE).chunk(2, dim=-1)
     gate = gate.clamp(max=7.0)
     return (gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7.0, 7.0) + 1)).to(HIDDEN_DTYPE)
@@ -250,8 +254,10 @@ class DenseMLP(nn.Module):
         self.down_proj = ModalityLinear(intermediate_size, hidden_size, num_modalities)
 
     def forward(self, x: torch.Tensor, rows_per_modality: list[int]) -> torch.Tensor:
-        x = self.pre_norm(x, rows_per_modality).to(HIDDEN_DTYPE)
-        return self.down_proj(_swiglu(self.gate_up_proj(x, rows_per_modality)), rows_per_modality)
+        x = self.pre_norm.branch_input(x, rows_per_modality)
+        return self.down_proj(
+            _swiglu(self.gate_up_proj(x, rows_per_modality), fused=self.pre_norm.fast_replay), rows_per_modality
+        )
 
 
 class Router(nn.Module):
@@ -369,11 +375,14 @@ class MoEMLP(nn.Module):
         self.modality_down_proj = ModalityLinear(modality_size, hidden_size, NUM_MODALITIES)
 
     def forward(self, x: torch.Tensor, rows_per_modality: list[int]) -> torch.Tensor:
-        x = self.pre_norm(x, rows_per_modality).to(HIDDEN_DTYPE)
+        x = self.pre_norm.branch_input(x, rows_per_modality)
         routed = self.merge_linear(self.moe_mlp(self.split_linear(x, rows_per_modality)), rows_per_modality)
-        shared = self.shared_down_proj(_swiglu(self.shared_gate_up_proj(x, rows_per_modality)), rows_per_modality)
+        shared = self.shared_down_proj(
+            _swiglu(self.shared_gate_up_proj(x, rows_per_modality), fused=self.pre_norm.fast_replay), rows_per_modality
+        )
         per_modality = self.modality_down_proj(
-            _swiglu(self.modality_gate_up_proj(x, rows_per_modality)), rows_per_modality
+            _swiglu(self.modality_gate_up_proj(x, rows_per_modality), fused=self.pre_norm.fast_replay),
+            rows_per_modality,
         )
         return routed + (shared + per_modality)
 

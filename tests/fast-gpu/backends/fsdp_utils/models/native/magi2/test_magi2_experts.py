@@ -137,5 +137,16 @@ def test_backward_sums_in_expert_id_order():
     assert torch.equal(actual, sum(by_id.unbind(1)))
 
 
+@pytest.mark.parametrize("size", [2048, 16384])
+def test_frozen_shared_activation(size):
+    torch.manual_seed(316)
+    x = (torch.randn(185, 2 * size, device="cuda", dtype=torch.bfloat16) * 5).requires_grad_(True)
+    ref = _swiglu(x)
+    fast = _swiglu(x, fused=True)
+    dy = torch.randn_like(ref)
+    assert torch.equal(ref, fast)
+    assert torch.equal(torch.autograd.grad(ref, x, dy)[0], torch.autograd.grad(fast, x, dy)[0])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
