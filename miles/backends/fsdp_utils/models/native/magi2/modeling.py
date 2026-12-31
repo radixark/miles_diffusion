@@ -134,6 +134,18 @@ class ModalityLinear(Adapted):
         if (adapter := self.adapter("weight")) is not None:
             by_mode = weight.unflatten(0, (self.num_modalities, -1))
             a, b = adapter
+            if (
+                self.fast_replay
+                and self.unmerged_lora
+                and self.factored_lora_grad
+                and self.lora_scaling == 1
+                and a.size(1) == 16
+                and weight.dtype == torch.bfloat16
+            ):
+                from .adapter_gradient import project
+
+                # The rank-16 kernel applies 2x. Halving B here also scales its gradient via autograd.
+                return project(x, by_mode, a, b * 0.5, rows_per_modality, split=False, unmerged=True)
             if self.fast_replay and a.size(1) == 16 and self.lora_scaling == 2 and weight.dtype == torch.bfloat16:
                 if self.factored_lora_grad or self.split_lora_grad:
                     from .adapter_gradient import project

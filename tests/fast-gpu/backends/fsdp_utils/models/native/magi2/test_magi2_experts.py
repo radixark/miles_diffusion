@@ -316,7 +316,8 @@ def test_split_lora_gradient_with_fp32_adapters(counts, dims):
 
 @pytest.mark.parametrize("counts", [(17,), (9, 5, 3), (0, 17, 0)])
 @pytest.mark.parametrize("needs_dx", [False, True])
-def test_unmerged_attention_matches_double_without_building_a_weight(monkeypatch, counts, needs_dx):
+@pytest.mark.parametrize("scale", [1, 2])
+def test_unmerged_attention_matches_double_without_building_a_weight(monkeypatch, counts, needs_dx, scale):
     from miles.backends.fsdp_utils.models.native.magi2 import adapter_merge, modeling
 
     def reject_merge(*args):
@@ -333,7 +334,7 @@ def test_unmerged_attention_matches_double_without_building_a_weight(monkeypatch
     layer = modeling.ModalityLinear(64, 80, len(counts)).cuda().bfloat16().requires_grad_(False)
     layer.weight.copy_(draw(*layer.weight.shape))
     layer.fast_replay = layer.factored_lora_grad = layer.unmerged_lora = True
-    layer.lora_scaling = 2
+    layer.lora_scaling = scale
     layer.lora_A_weight = a = torch.nn.Parameter(draw(len(counts), 16, 64) / 64)
     layer.lora_B_weight = b = torch.nn.Parameter(draw(len(counts), 80, 16) / 64)
     inputs = draw(sum(counts), 64).bfloat16().requires_grad_(needs_dx)
@@ -341,7 +342,7 @@ def test_unmerged_attention_matches_double_without_building_a_weight(monkeypatch
     outputs = layer(inputs, counts)
     params = (a, b, inputs) if needs_dx else (a, b)
     gradients = torch.autograd.grad(outputs, params, grad)
-    weights = layer.weight.view(len(counts), 80, 64).double() + 2 * (b.double() @ a.double())
+    weights = layer.weight.view(len(counts), 80, 64).double() + scale * (b.double() @ a.double())
     reference = torch.cat([rows @ w.T for rows, w in zip(inputs.double().split(counts), weights, strict=True)])
     assert outputs.dtype == torch.bfloat16 and torch.equal(outputs, reference.bfloat16())
     expected = torch.autograd.grad(reference, params, grad.double())

@@ -84,9 +84,14 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             if not (getattr(args, "magi2_fast_replay", False) and args.lora_rank == 16 and args.lora_alpha == 32):
                 raise ValueError("--magi2-split-lora-grad requires fast replay, rank 16 and alpha 32")
         if getattr(args, "magi2_factored_lora_grad", False) and not (
-            getattr(args, "magi2_fast_replay", False) and args.lora_rank == 16 and args.lora_alpha == 32
+            getattr(args, "magi2_fast_replay", False)
+            and args.lora_rank == 16
+            and (args.lora_alpha == 32 or (args.lora_alpha == 16 and getattr(args, "magi2_unmerged_lora", False)))
         ):
-            raise ValueError("--magi2-factored-lora-grad requires fast replay, rank 16 and alpha 32")
+            raise ValueError(
+                "--magi2-factored-lora-grad requires fast replay and rank 16 with alpha 32 "
+                "or alpha 16 with --magi2-unmerged-lora"
+            )
         if getattr(args, "magi2_replicate_frozen", False) and not (
             getattr(args, "magi2_fast_replay", False)
             and args.fsdp_frozen_params_in_forward_dtype

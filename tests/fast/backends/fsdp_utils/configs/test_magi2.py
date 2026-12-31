@@ -242,6 +242,9 @@ def test_fast_replay_requires_attention_only_ulysses8():
     factored = dict(keep, magi2_factored_lora_grad=True, lora_rank=16, lora_alpha=32)
     Magi2TrainPipelineConfig.validate_args(Namespace(**factored))
     Magi2TrainPipelineConfig.validate_args(Namespace(**factored, magi2_unmerged_lora=True))
+    Magi2TrainPipelineConfig.validate_args(Namespace(**(factored | dict(lora_alpha=16, magi2_unmerged_lora=True))))
+    with pytest.raises(ValueError, match="--magi2-factored-lora-grad"):
+        Magi2TrainPipelineConfig.validate_args(Namespace(**(factored | dict(lora_alpha=8, magi2_unmerged_lora=True))))
     with pytest.raises(ValueError, match="--magi2-unmerged-lora"):
         Magi2TrainPipelineConfig.validate_args(Namespace(**keep, magi2_unmerged_lora=True))
     for change in [dict(lora_rank=8), dict(lora_alpha=16), dict(magi2_fast_replay=False, gradient_checkpointing=True)]:
