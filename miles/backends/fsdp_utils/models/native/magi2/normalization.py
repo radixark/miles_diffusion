@@ -13,7 +13,19 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _dot4(X, G, Out, W, A, B, D: tl.constexpr, WIDTH: tl.constexpr, SQR: tl.constexpr, WEIGHT: tl.constexpr):
+def _dot4(
+    X,
+    G,
+    Out,
+    W,
+    A,
+    B,
+    D: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SQR: tl.constexpr,
+    WEIGHT: tl.constexpr,
+    GROUP: tl.constexpr = 1,
+):
     row = tl.program_id(0)
     idx = tl.arange(0, WIDTH * 4)
     acc = tl.full((WIDTH * 4,), 0.0, tl.float32)
@@ -24,7 +36,7 @@ def _dot4(X, G, Out, W, A, B, D: tl.constexpr, WIDTH: tl.constexpr, SQR: tl.cons
         if SQR:
             g = x
         else:
-            g = tl.load(G + j).to(tl.float32)
+            g = tl.load(G + (row // GROUP) * D + off * WIDTH * 4 + idx).to(tl.float32)
             if WEIGHT:
                 w = tl.load(W + mode * D + off * WIDTH * 4 + idx)
                 g = libdevice.mul_rn(g, w)
@@ -40,12 +52,13 @@ def _dot4(X, G, Out, W, A, B, D: tl.constexpr, WIDTH: tl.constexpr, SQR: tl.cons
     tl.store(Out + row, total)
 
 
-def _row_dot(x, g=None, w=None, a=0, b=0):
+def _row_dot(x, g=None, w=None, a=0, b=0, *, group=1):
+    """Compute one dot per row. A branch shares its gradient factor across all four streams."""
     d = x.size(-1)
     out = torch.empty(x.numel() // d, dtype=torch.float32, device=x.device)
     width = 512 if d == 24576 else 32
     _dot4[(len(out),)](
-        x, g, out, w, a, b, d, width, g is None, w is not None, num_warps=width // 32, enable_fp_fusion=False
+        x, g, out, w, a, b, d, width, g is None, w is not None, group, num_warps=width // 32, enable_fp_fusion=False
     )
     return out.view(*x.shape[:-1], 1)
 
