@@ -41,7 +41,7 @@ def run_by_head(rows, expert_ids, weights, experts):
     sorted_ids, by_expert = local_ids.flatten().sort(stable=True)
     offsets = torch.searchsorted(sorted_ids, torch.arange(513, device=rows.device))
     by_choice = torch.empty_like(by_expert).scatter_(0, by_expert, torch.arange(len(by_expert), device=rows.device))
-    values = experts(received.index_select(0, by_expert // 8), offsets.diff())
+    values = experts(_Expand.apply(received, by_expert, by_choice), offsets.diff())
     combined = _WeightedSum.apply(values, scores, by_expert, by_choice)
     returned = _exchange(combined, counts, counts, group)
     return returned.view(8, -1, 2, 512).transpose(0, 1).reshape_as(rows)
@@ -98,3 +98,32 @@ class _WeightedSum(torch.autograd.Function):
             values, scores, by_expert, grad.contiguous(), dvalues, dscores, num_warps=1, enable_fp_fusion=False
         )
         return dvalues, dscores, None, None
+
+
+@triton.jit
+def _reduce_choices(G, ByChoice, DX):
+    row = tl.program_id(0)
+    col = tl.arange(0, 512)
+    # Each row has eight distinct experts. Sum in ascending expert id order, rounding
+    # at every BF16 addition, as in the deterministic backward of index_select.
+    acc = tl.full((512,), 0.0, tl.bfloat16)
+    for k in tl.static_range(8):
+        idx = tl.load(ByChoice + row * 8 + k).to(tl.int32)
+        x = tl.load(G + idx * 512 + col)
+        acc = (acc + x).to(tl.bfloat16)
+    tl.store(DX + row * 512 + col, acc)
+
+
+class _Expand(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, by_expert, by_choice):
+        ctx.save_for_backward(by_choice)
+        return rows.index_select(0, by_expert // 8)
+
+    @staticmethod
+    def backward(ctx, dy):
+        (by_choice,) = ctx.saved_tensors
+        n = len(by_choice) // 8
+        dx = dy.new_empty(n, 512)
+        _reduce_choices[(n,)](dy.contiguous(), by_choice, dx)
+        return dx, None, None

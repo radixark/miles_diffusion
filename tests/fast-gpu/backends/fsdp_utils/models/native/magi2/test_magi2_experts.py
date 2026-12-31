@@ -97,5 +97,22 @@ def test_fast_hyper_connection_matches_eager():
             assert torch.equal(expected, actual)
 
 
+def test_backward_sums_in_expert_id_order():
+    from miles.backends.fsdp_utils.models.native.magi2.head_parallel import _Expand
+
+    torch.manual_seed(834)
+    n = 896
+    x = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.randint(0, 512, (n, 8), device="cuda").sort(dim=1).values
+    by_expert = ids.flatten().argsort(stable=True)
+    by_choice = by_expert.argsort()
+    out = _Expand.apply(x, by_expert, by_choice)
+    assert torch.equal(out, x.index_select(0, by_expert // 8))
+    grad = torch.randn_like(out)
+    by_id = grad[by_choice].view(n, 8, 512)
+    (actual,) = torch.autograd.grad(out, x, grad)
+    assert torch.equal(actual, sum(by_id.unbind(1)))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
