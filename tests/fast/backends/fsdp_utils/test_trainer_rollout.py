@@ -483,9 +483,11 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
             debug_rollout_only=False,
             custom_generate_function_path=None,
             rollout_function_path="miles.rollout.sglang_diffusion_rollout.generate_rollout",
+            eval_function_path=None,
             rollout_patch_groups=[],
             sglang_enable_cfg_parallel=False,
             diffusion_task="t2va",
+            diffusion_model_family="h3",
             rm_type=rm_type,
             reward_weights_by_stream_view={"joint": {rm_type: 1.0}} if rm_type else {"joint": {}},
             custom_rm_path=None,
@@ -528,13 +530,18 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     with pytest.raises(ValueError, match="--diffusion-task"):
         validate_trainer_rollout_args(_base(diffusion_task=None), TrainPipelineConfig)
 
-    # Qwen-Image T2I and Wan2.2 T2V skip both DiT and entire VAE; engine backend keeps full loading.
-    qwen = _base(diffusion_task="t2i")
+    # Qwen-Image T2I, Wan2.2 T2V, and H3 T2VA skip both DiT and VAE on SGLang and support reward / eval decode.
+    qwen = _base(diffusion_task="t2i", diffusion_model_family="qwen_image", rm_type="pickscore", eval_interval=1)
     validate_trainer_rollout_args(qwen, QwenImageTrainPipelineConfig)
+    assert rollout_skips_dit(qwen) is True
     assert qwen.rollout_vae_load_mode == "none"
-    wan = _base(diffusion_task="t2v")
+    wan = _base(diffusion_task="t2v", diffusion_model_family="wan2_2", rm_type="pickscore")
     validate_trainer_rollout_args(wan, Wan2_2TrainPipelineConfig)
     assert wan.rollout_vae_load_mode == "none"
+    h3_grpo = _base(diffusion_task="t2va", diffusion_model_family="h3", rm_type="dover", eval_interval=1)
+    validate_trainer_rollout_args(h3_grpo, H3TrainPipelineConfig)
+    assert rollout_skips_dit(h3_grpo) is True
+    assert h3_grpo.rollout_vae_load_mode == "none"
     engine = _base(rollout_denoise_backend="engine")
     validate_trainer_rollout_args(engine, H3TrainPipelineConfig)
     assert rollout_skips_dit(engine) is False
@@ -567,6 +574,19 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     assert "skip_dit_load" not in engine_srv
     assert "vae_load_mode" not in engine_srv
 
+    # Unsupported decoder family fails fast when RM or online eval needs trainer-side decode,
+    # but is still accepted when no decode is needed (e.g. DMD2 --rm-type none --eval-interval None).
+    no_decode = _base(diffusion_model_family="sd3", rm_type="none", eval_interval=None)
+    validate_trainer_rollout_args(no_decode, H3TrainPipelineConfig)
+    with pytest.raises(ValueError, match="trainer-side VAE decoder"):
+        validate_trainer_rollout_args(_base(diffusion_model_family="sd3", rm_type="pickscore"), H3TrainPipelineConfig)
+    with pytest.raises(ValueError, match="trainer-side VAE decoder"):
+        validate_trainer_rollout_args(
+            _base(diffusion_model_family="sd3", custom_rm_path="my.custom.rm"), H3TrainPipelineConfig
+        )
+    with pytest.raises(ValueError, match="trainer-side VAE decoder"):
+        validate_trainer_rollout_args(_base(diffusion_model_family="sd3", eval_interval=1), H3TrainPipelineConfig)
+
     # Single-sample families reject rollout_trainer_micro_batch_size > 1 via supports_batched_forward.
     for family_cfg, task_name in (
         (H3TrainPipelineConfig, "t2va"),
@@ -598,17 +618,15 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
         validate_trainer_rollout_args(
             _base(rollout_function_path="miles.rollout.sft_rollout.generate_rollout"), H3TrainPipelineConfig
         )
+    with pytest.raises(ValueError, match="--eval-function-path"):
+        validate_trainer_rollout_args(
+            _base(eval_interval=1, eval_function_path="miles.rollout.sft_rollout.generate_rollout"),
+            H3TrainPipelineConfig,
+        )
     with pytest.raises(ValueError, match="--rollout-patch-group"):
         validate_trainer_rollout_args(_base(rollout_patch_groups=["qwen_image"]), QwenImageTrainPipelineConfig)
     with pytest.raises(ValueError, match="--sglang-enable-cfg-parallel"):
         validate_trainer_rollout_args(_base(sglang_enable_cfg_parallel=True), H3TrainPipelineConfig)
-    # Media-decoding reward models and online eval are rejected until trainer-side VAE decoding is added.
-    with pytest.raises(ValueError, match="trainer-side VAE decoding"):
-        validate_trainer_rollout_args(_base(rm_type="pickscore"), H3TrainPipelineConfig)
-    with pytest.raises(ValueError, match="trainer-side VAE decoding"):
-        validate_trainer_rollout_args(_base(custom_rm_path="my.custom.rm"), H3TrainPipelineConfig)
-    with pytest.raises(ValueError, match="trainer-side VAE decoding"):
-        validate_trainer_rollout_args(_base(eval_interval=1), H3TrainPipelineConfig)
 
 
 def test_async_training_rejects_trainer_rollout():
@@ -656,7 +674,7 @@ def test_score_groups_labels_generated_video_fps(monkeypatch):
     monkeypatch.setattr(tdr, "batched_async_rm", _fake_rm)
     video_sample = Sample(index=0, prompt="v", generated_output=torch.zeros(3, 8, 16, 16))
     image_sample = Sample(index=1, prompt="i", generated_output=torch.zeros(3, 1, 16, 16))
-    state = SimpleNamespace(train_pipeline_config_cls=H3TrainPipelineConfig)
+    state = SimpleNamespace(train_pipeline_config_cls=H3TrainPipelineConfig, media_outputs_left=0)
     args = Namespace(
         group_rm=False,
         video_fps=24.0,
@@ -667,6 +685,14 @@ def test_score_groups_labels_generated_video_fps(monkeypatch):
     asyncio.run(tdr._score_groups(args, state, [[video_sample, image_sample]], evaluation=False))
     assert video_sample.video_fps == 24.0
     assert image_sample.video_fps is None
+
+    eval_video = Sample(index=2, prompt="ev", generated_output=torch.zeros(3, 8, 16, 16))
+    asyncio.run(tdr._score_groups(args, state, [[eval_video]], evaluation=True))
+    assert eval_video.video_fps == 24.0
+
+    bad_res = Sample(index=3, prompt="bad", height=32, width=32, generated_output=torch.zeros(3, 8, 16, 16))
+    with pytest.raises(ValueError, match="16x16 sample for a 32x32 request"):
+        asyncio.run(tdr._score_groups(args, state, [[bad_res]], evaluation=False))
 
 
 def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
@@ -740,10 +766,659 @@ def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
             args,
             [(sample, None, None, None)],
             evaluation=True,
-            decode_media=False,
+            audio_log_budget=0,
             offload_after=True,
             train_pipeline_config_cls=None,
         )
         assert len(captured_calls) == 2
     finally:
         GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+
+def test_decoder_hub_registry_and_batch_offload_lifecycle():
+    from miles.backends.fsdp_utils.decoder_hub import (
+        DecodedMedia,
+        TrainerMediaDecoder,
+        has_trainer_decoder,
+        registered_trainer_decoders,
+    )
+
+    assert {"h3", "qwen_image", "wan2_2"} <= set(registered_trainer_decoders())
+    assert has_trainer_decoder("h3") is True
+    assert has_trainer_decoder("qwen_image") is True
+    assert has_trainer_decoder("wan2_2") is True
+    assert has_trainer_decoder("nonexistent_family") is False
+
+    events: list[tuple] = []
+
+    class _FakeDecoder(TrainerMediaDecoder):
+        def __init__(self, args, fail_on_second: bool = False, fail_on_wake: bool = False):
+            super().__init__(args)
+            self.fail_on_second = fail_on_second
+            self.fail_on_wake = fail_on_wake
+
+        def load_on_cpu(self, *, need_audio: bool = False) -> None:
+            events.append(("load", need_audio))
+
+        def move_to(self, device, *, include_audio: bool = False) -> None:
+            events.append(("move", str(device), include_audio))
+            if self.fail_on_wake and str(device) != "cpu":
+                raise RuntimeError("wake boom")
+
+        def decode_one(self, task, final_latents, *, device, decode_audio):
+            del final_latents, device
+            events.append(("decode", task.sample_index, decode_audio))
+            if self.fail_on_second and task.sample_index == 1:
+                raise RuntimeError("boom")
+            visual = torch.full((3, 2, 4, 4), 0.5, dtype=torch.float32)
+            audio = torch.zeros(2, 16, dtype=torch.float32) if decode_audio else None
+            return DecodedMedia(visual=visual, audio=audio, audio_sample_rate=32000 if decode_audio else None)
+
+    uncut = torch.tensor([1.0, 0.0])
+    env = DenoisingEnv(pos_cond_kwargs=CondKwargs())
+    t0 = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": torch.zeros(1)},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=env,
+        decode_media=True,
+        decode_audio=False,
+    )
+    t1 = TrainerRolloutTask(
+        sample_index=1,
+        seed=1,
+        initial_latents={"visual": torch.zeros(1)},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=env,
+        decode_media=True,
+        decode_audio=True,
+    )
+
+    dec = _FakeDecoder(Namespace())
+    out = dec.decode_batch([(t0, {}), (t1, {})], device=torch.device("cpu"), video_dtype="uint8")
+    assert events == [
+        ("load", True),
+        ("move", "cpu", True),
+        ("decode", 0, False),
+        ("decode", 1, True),
+        ("move", "cpu", True),
+    ]
+    assert out[0][0].visual.dtype == torch.uint8
+    assert out[0][0].visual.shape == (3, 2, 4, 4)
+    assert int(out[0][0].visual[0, 0, 0, 0]) == 127
+    assert out[0][0].audio is None
+    assert out[1][0].audio is not None and out[1][0].audio_sample_rate == 32000
+
+    # Offload to CPU still runs in finally even when decode_one or move_to(device) raises.
+    events.clear()
+    failing = _FakeDecoder(Namespace(), fail_on_second=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        failing.decode_batch([(t0, {}), (t1, {})], device=torch.device("cpu"), video_dtype="fp32")
+    assert events[-1] == ("move", "cpu", True)
+
+    events.clear()
+    wake_failing = _FakeDecoder(Namespace(), fail_on_wake=True)
+    with pytest.raises(RuntimeError, match="wake boom"):
+        wake_failing.decode_batch([(t0, {}), (t1, {})], device=torch.device("meta"), video_dtype="fp32")
+    assert events == [("load", True), ("move", "meta", True), ("move", "cpu", True)]
+
+
+def test_qwen_image_trainer_decoder_unpack_patch_grid_and_decode(monkeypatch):
+    from contextlib import contextmanager
+
+    from miles.backends.fsdp_utils.decoder_hub.qwen_image import (
+        QwenImageTrainerDecoder,
+        _resolve_patch_grid,
+        _unpack_qwen_image_latents,
+    )
+
+    # 2x3 patch grid -> 4x6 latent spatial dims, 16 channels -> 64 packed channels.
+    raw = torch.arange(1 * 16 * 1 * 4 * 6, dtype=torch.float32).reshape(1, 16, 1, 4, 6)
+    packed = raw.view(1, 16, 2, 2, 3, 2).permute(0, 2, 4, 1, 3, 5).reshape(6, 64)
+    unpacked = _unpack_qwen_image_latents(packed, patch_h=2, patch_w=3)
+    assert torch.equal(unpacked, raw)
+
+    uncut = torch.tensor([1.0, 0.0])
+    task_with_shapes = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": packed},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(img_shapes=[[(1, 32, 48)]])),
+        height=1024,
+        width=1024,
+    )
+    assert _resolve_patch_grid(task_with_shapes, Namespace(diffusion_height=512, diffusion_width=512)) == (32, 48)
+
+    task_fallback = TrainerRolloutTask(
+        sample_index=1,
+        seed=0,
+        initial_latents={"visual": packed},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+        height=512,
+        width=768,
+    )
+    assert _resolve_patch_grid(task_fallback, Namespace(diffusion_height=256, diffusion_width=256)) == (32, 48)
+
+    seen_latents: list[torch.Tensor] = []
+
+    class _FakeQwenVae:
+        dtype = torch.float32
+
+        def decode(self, z: torch.Tensor, return_dict: bool = False):
+            assert return_dict is False
+            seen_latents.append(z.clone())
+            return (torch.full((1, 3, 1, 32, 48), 0.5, dtype=torch.float32),)
+
+    dec = QwenImageTrainerDecoder(Namespace(primary_stream="visual", diffusion_height=32, diffusion_width=48))
+    dec._vae = _FakeQwenVae()
+    dec._latents_mean = torch.tensor([1.0, -1.0]).view(1, 2, 1, 1, 1)
+    dec._latents_std = torch.tensor([2.0, 4.0]).view(1, 2, 1, 1, 1)
+
+    packed_2ch = torch.ones(2 * 3, 2 * 4, dtype=torch.float32)
+    task_decode = TrainerRolloutTask(
+        sample_index=2,
+        seed=0,
+        initial_latents={"visual": packed_2ch},
+        uncut_sigmas={"visual": uncut},
+        uncut_timesteps={"visual": uncut[:-1] * 1000.0},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs(img_shapes=[[(1, 2, 3)]])),
+    )
+    autocast_calls: list[tuple] = []
+
+    @contextmanager
+    def _spy_autocast(*, device_type: str, dtype: torch.dtype, enabled: bool):
+        autocast_calls.append((device_type, dtype, enabled))
+        yield
+
+    monkeypatch.setattr(torch, "autocast", _spy_autocast)
+    media = dec.decode_one(task_decode, {"visual": packed_2ch}, device=torch.device("cpu"), decode_audio=False)
+    assert autocast_calls == [("cpu", torch.bfloat16, False)]
+    assert len(seen_latents) == 1 and seen_latents[0].shape == (1, 2, 1, 4, 6)
+    assert torch.allclose(seen_latents[0][0, 0], torch.full((1, 4, 6), 3.0))
+    assert torch.allclose(seen_latents[0][0, 1], torch.full((1, 4, 6), 3.0))
+    assert media.visual.shape == (3, 1, 32, 48)
+    assert torch.allclose(media.visual, torch.full((3, 1, 32, 48), 0.75))
+
+
+def test_wan2_2_trainer_decoder_denormalizes_and_clamps(monkeypatch):
+    import sys
+    import types
+
+    from miles.backends.fsdp_utils.decoder_hub.wan2_2 import Wan2_2TrainerDecoder
+
+    tiling_called = [False]
+    seen_latents: list[torch.Tensor] = []
+
+    class _FakeWanVae:
+        dtype = torch.float32
+        config = SimpleNamespace(z_dim=2, latents_mean=[1.0, -1.0], latents_std=[2.0, 4.0])
+
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            del args, kwargs
+            return cls()
+
+        def enable_tiling(self):
+            tiling_called[0] = True
+
+        def eval(self):
+            return self
+
+        def decode(self, z: torch.Tensor, return_dict: bool = False):
+            assert return_dict is False
+            seen_latents.append(z.clone())
+            # Output [-1, 1] range -> should map to [0, 1] after /2 + 0.5 and clamp.
+            return (torch.full((1, 3, 2, 4, 4), 0.5, dtype=torch.float32),)
+
+    monkeypatch.setitem(sys.modules, "diffusers", types.SimpleNamespace(AutoencoderKLWan=_FakeWanVae))
+    dec = Wan2_2TrainerDecoder(Namespace(primary_stream="visual", hf_checkpoint="fake-wan"))
+    dec.load_on_cpu()
+    assert tiling_called[0] is False
+
+    latent_4d = torch.ones(2, 1, 2, 2, dtype=torch.float32)
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": latent_4d},
+        uncut_sigmas={"visual": torch.tensor([1.0, 0.0])},
+        uncut_timesteps={"visual": torch.tensor([1000.0])},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+    )
+    media = dec.decode_one(task, {"visual": latent_4d}, device=torch.device("cpu"), decode_audio=False)
+    assert len(seen_latents) == 1 and seen_latents[0].shape == (1, 2, 1, 2, 2)
+    assert torch.allclose(seen_latents[0][0, 0], torch.full((1, 2, 2), 3.0))
+    assert torch.allclose(seen_latents[0][0, 1], torch.full((1, 2, 2), 3.0))
+    assert media.visual.shape == (3, 2, 4, 4)
+    assert torch.allclose(media.visual, torch.full((3, 2, 4, 4), 0.75))
+
+
+def test_h3_trainer_decoder_honors_diffusion_quality(monkeypatch):
+    from contextlib import contextmanager
+
+    from sglang.multimodal_gen.runtime.models.vaes import fast_path_gate
+
+    from miles.backends.fsdp_utils.decoder_hub.h3 import H3TrainerDecoder
+
+    recorded_fast_path: list[bool] = []
+
+    @contextmanager
+    def _spy_fast_path(vae, enabled: bool, *, high: bool = False):
+        del vae, high
+        recorded_fast_path.append(enabled)
+        yield
+
+    monkeypatch.setattr(fast_path_gate, "use_vae_fast_path", _spy_fast_path)
+
+    class _FakeProcessor:
+        def revert_tensor(self, decoded, runtime_owned: bool = True):
+            del runtime_owned
+            return decoded
+
+    class _FakeVideoVae:
+        processor = _FakeProcessor()
+
+        def decode_base(self, z):
+            del z
+            return torch.zeros(1, 3, 2, 32, 32, dtype=torch.float32)
+
+    for quality, expected in (("exact", False), ("lossless", True)):
+        dec = H3TrainerDecoder(Namespace(diffusion_quality=quality))
+        dec._video_vae = _FakeVideoVae()
+        dec._video_arch = SimpleNamespace(latents_mean=[0.0] * 24, latents_std=[1.0] * 24)
+        visual_rows = torch.zeros(1, 96, dtype=torch.float32)
+        out = dec._decode_video(visual_rows, target_height=32, target_width=32, device=torch.device("cpu"))
+        assert out.shape == (3, 2, 32, 32)
+        assert recorded_fast_path[-1] is expected
+
+    # Audio trim matches SGLang's round(num_frames / fps * sample_rate) when trim_audio_to_video=True.
+    class _FakeAudioVae:
+        sample_rate = 32000
+
+        def decode(self, z):
+            del z
+            return torch.zeros(2, 1, 165600, dtype=torch.float32)
+
+    audio_rows = torch.zeros(4, 64, dtype=torch.float32)
+    dec_trim = H3TrainerDecoder(Namespace(diffusion_quality="exact", video_fps=24))
+    dec_trim._audio_vae = _FakeAudioVae()
+    dec_trim._audio_arch = SimpleNamespace(latents_mean=[0.0] * 64, latents_std=[1.0] * 64)
+    dec_trim._trim_audio_to_video = True
+    trimmed, sr = dec_trim._decode_audio(audio_rows, device=torch.device("cpu"), num_frames=124)
+    assert sr == 32000 and trimmed.shape == (2, 165333)
+    dec_trim._trim_audio_to_video = False
+    untrimmed, _ = dec_trim._decode_audio(audio_rows, device=torch.device("cpu"), num_frames=124)
+    assert untrimmed.shape == (2, 165600)
+
+
+def test_actor_rollout_denoise_barriers_even_when_decode_raises(monkeypatch):
+    from miles.backends.fsdp_utils import actor as actor_mod
+
+    barriers: list[str] = []
+    monkeypatch.setattr(actor_mod.dist, "barrier", lambda group=None: barriers.append("barrier"))
+    monkeypatch.setattr(actor_mod, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(actor_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(actor_mod.ray, "get", lambda x: x)
+    monkeypatch.setattr(
+        actor_mod,
+        "run_trainer_rollout_denoise",
+        lambda **kwargs: ([TrainerRolloutResult(sample_index=0)], {0: {"visual": torch.zeros(1)}}),
+    )
+
+    actor = object.__new__(actor_mod.FSDPTrainRayActor)
+    actor.parallel_state = SimpleNamespace(dp_rank=0, sp_rank=0)
+    actor.args = Namespace(use_output_store=False, rollout_weights="actor", offload_train=False)
+    actor.ema_optimizer = None
+    actor.models = {}
+    actor.train_pipeline_config = None
+    actor.sde_backends = {}
+    actor._wake_up_for_rollout = lambda: None
+    actor._sleep_after_rollout = lambda: None
+
+    def _boom(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("decode failed on rank 0")
+
+    actor._decode_trainer_rollout_batch = _boom
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": torch.zeros(1)},
+        uncut_sigmas={"visual": torch.tensor([1.0, 0.0])},
+        uncut_timesteps={"visual": torch.tensor([1000.0])},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+        decode_media=True,
+    )
+    with pytest.raises(RuntimeError, match="decode failed on rank 0"):
+        actor.rollout_denoise([[task]], SimpleNamespace(inner=task), offload_after=False)
+    assert barriers == ["barrier"]
+
+
+def test_eval_rollout_async_and_store_cleanup(monkeypatch):
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
+    from miles.utils.eval_config import EvalDatasetConfig
+
+    events: list[tuple] = []
+    deleted_refs: list[object] = []
+
+    class _FakeDataset:
+        def __init__(self, **kwargs):
+            del kwargs
+            self.samples = [Sample(prompt="eval prompt 0")]
+
+    class _FakeStore:
+        def delete_many(self, refs):
+            deleted_refs.extend(refs)
+
+    class _FakeState:
+        def __init__(self):
+            self.train_pipeline_config_cls = None
+            self.output_store = _FakeStore()
+
+        def reset(self):
+            events.append(("reset",))
+
+    async def _fake_encode_group(args, group, encode_params, *, evaluation: bool):
+        del args, encode_params
+        assert evaluation is True
+        group[0].rollout_store_ref = SimpleNamespace(key=f"eval_key_{group[0].index}")
+        group[0].denoising_env = DenoisingEnv(pos_cond_kwargs=CondKwargs())
+        return group, [(group[0], None, None, None)]
+
+    def _fake_dispatch(args, controls, *, evaluation, audio_log_budget, offload_after, train_pipeline_config_cls):
+        del args, train_pipeline_config_cls
+        events.append(("dispatch", evaluation, audio_log_budget, offload_after, len(controls)))
+        if fail_dispatch[0]:
+            raise RuntimeError("denoise boom")
+        for sample, *_ in controls:
+            sample.generated_output = torch.zeros(3, 1, 4, 4)
+
+    async def _fake_score(args, state, groups, *, evaluation: bool):
+        del args, state
+        assert evaluation is True
+        for group in groups:
+            for sample in group:
+                sample.reward = {"dover": 0.75}
+
+    fail_dispatch = [False]
+    fake_state = _FakeState()
+
+    class _FakeGenerateState:
+        require_trainer_rollout_runtime = staticmethod(GenerateState.require_trainer_rollout_runtime)
+
+        def __new__(cls, args):
+            del args
+            return fake_state
+
+    monkeypatch.setattr(tdr, "GenerateState", _FakeGenerateState)
+    monkeypatch.setattr(tdr, "DiffusionDataset", _FakeDataset)
+    monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda args, *, evaluation: {"eval": evaluation})
+    monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
+    monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _fake_dispatch)
+    monkeypatch.setattr(tdr, "_score_groups", _fake_score)
+    monkeypatch.setattr(tdr, "EVAL_PROMPT_DATASET", {})
+
+    args = Namespace(
+        group_rm=False,
+        hf_checkpoint="fake-ckpt",
+        rollout_seed=42,
+        offload_rollout=True,
+        use_output_store=True,
+        eval_reward_key="dover",
+        eval_datasets=[EvalDatasetConfig(name="ds0", path="/tmp/ds0.jsonl", n_samples_per_eval_prompt=2)],
+    )
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        GenerateState.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[object()],
+                dp_size=1,
+                offload_engines=lambda: events.append(("offload",)),
+                onload_engines=lambda: events.append(("onload",)),
+            )
+        )
+        out = asyncio.run(tdr.eval_rollout_async(args, rollout_id=0))
+        assert out.data["ds0"]["rewards"] == [0.75, 0.75]
+        assert len(out.data["ds0"]["samples"]) == 2
+        assert [s.seed for s in out.data["ds0"]["samples"]] == [42, 43]
+        assert all(s.denoising_env is None and s.rollout_store_ref is None for s in out.data["ds0"]["samples"])
+        assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
+        assert events == [("onload",), ("offload",), ("dispatch", True, 2, True, 2), ("reset",)]
+
+        # Output-store refs are still deleted in finally when trainer denoise raises.
+        deleted_refs.clear()
+        fail_dispatch[0] = True
+        with pytest.raises(RuntimeError, match="denoise boom"):
+            asyncio.run(tdr.eval_rollout_async(args, rollout_id=1))
+        assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+
+def test_needs_decoded_audio_routing_and_inline_media_release(monkeypatch):
+    from miles.rollout import rm_hub
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
+    from miles.rollout.trainer_diffusion_rollout import (
+        _needs_decoded_audio,
+        _release_inline_generated_outputs,
+        _sample_needs_decoded_media,
+    )
+    from miles.utils.types import DiTTrajectory, Sample
+
+    # rm_may_require_audio derives media needs directly from built-in reward actors (including newly added RMs).
+    assert rm_hub.rm_may_require_audio("none") is False
+    assert rm_hub.rm_may_require_audio("pickscore") is False
+    assert rm_hub.rm_may_require_audio("videoalign") is False
+    assert rm_hub.rm_may_require_audio("clap") is True
+    assert rm_hub.rm_may_require_audio("audiobox") is True
+    assert rm_hub.rm_may_require_audio("desync") is True
+    assert rm_hub.rm_may_require_audio("imagebind") is True
+    assert rm_hub.rm_may_require_audio("custom_api") is True
+
+    # Configured custom_api actor reads actor_cls.required_media instead of over-decoding audio.
+    class _VisualOnlyApiActor:
+        required_media = frozenset({"visual"})
+
+    monkeypatch.setattr(rm_hub, "load_function", lambda path: _VisualOnlyApiActor)
+    visual_api_args = Namespace(_custom_api_rm_config=SimpleNamespace(actor_class="fake.VisualApiActor"))
+    assert rm_hub.rm_may_require_audio("custom_api", args=visual_api_args) is False
+
+    h3_pickscore = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="pickscore",
+        reward_weights_by_stream_view={"joint": {"pickscore": 1.0}},
+        custom_rm_path=None,
+    )
+    assert _needs_decoded_audio(h3_pickscore, evaluation=False, decode_media=True, log_media=False) is False
+    assert _needs_decoded_audio(h3_pickscore, evaluation=False, decode_media=True, log_media=True) is True
+    assert _needs_decoded_audio(h3_pickscore, evaluation=True, decode_media=True, log_media=False) is True
+
+    # Per-sample metadata rm_type override takes precedence over args.rm_type.
+    clap_sample = Sample(prompt="p", metadata={"rm_type": "clap"})
+    assert _needs_decoded_audio(h3_pickscore, evaluation=False, decode_media=True, log_media=False, sample=clap_sample)
+    api_sample = Sample(prompt="p", metadata={"rm_type": "custom_api"})
+    assert _needs_decoded_audio(h3_pickscore, evaluation=False, decode_media=True, log_media=False, sample=api_sample)
+    none_args = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="none",
+        reward_weights_by_stream_view={"joint": {"none": 1.0}},
+        custom_rm_path=None,
+    )
+    assert _sample_needs_decoded_media(none_args, clap_sample, evaluation=False) is True
+    assert _sample_needs_decoded_media(none_args, Sample(prompt="p"), evaluation=False) is False
+
+    # Per-sample decode_media in _dispatch_trainer_denoise only enables decode on the sample whose RM needs it.
+    dispatched_tasks: list[TrainerRolloutTask] = []
+
+    class _RecordingActor:
+        def __init__(self):
+            self.rollout_denoise = SimpleNamespace(remote=self._remote)
+
+        def _remote(self, shard_refs, fallback_box, *, offload_after):
+            del fallback_box, offload_after
+            dispatched_tasks.extend(shard_refs[0])
+            return [TrainerRolloutResult(sample_index=t.sample_index) for t in shard_refs[0]]
+
+    monkeypatch.setattr(tdr.ray, "put", lambda obj: obj)
+    monkeypatch.setattr(tdr.ray, "get", lambda ref: ref)
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        GenerateState.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[_RecordingActor()],
+                dp_size=1,
+                offload_engines=lambda: None,
+                onload_engines=lambda: None,
+            )
+        )
+        s0 = Sample(
+            index=0,
+            seed=1,
+            prompt="override",
+            metadata={"rm_type": "clap"},
+            denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+            dit_trajectory=DiTTrajectory(
+                latents=torch.zeros(1, 4),
+                uncut_sigmas=torch.tensor([1.0, 0.0]),
+                uncut_timesteps=torch.tensor([1000.0]),
+            ),
+            extra_streams={
+                "audio": SimpleNamespace(
+                    dit_trajectory=DiTTrajectory(
+                        latents=torch.zeros(1, 2),
+                        uncut_sigmas=torch.tensor([1.0, 0.0]),
+                        uncut_timesteps=torch.tensor([1000.0]),
+                    )
+                )
+            },
+        )
+        s1 = Sample(
+            index=1,
+            seed=2,
+            prompt="plain",
+            denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+            dit_trajectory=DiTTrajectory(
+                latents=torch.zeros(1, 4),
+                uncut_sigmas=torch.tensor([1.0, 0.0]),
+                uncut_timesteps=torch.tensor([1000.0]),
+            ),
+            extra_streams={
+                "audio": SimpleNamespace(
+                    dit_trajectory=DiTTrajectory(
+                        latents=torch.zeros(1, 2),
+                        uncut_sigmas=torch.tensor([1.0, 0.0]),
+                        uncut_timesteps=torch.tensor([1000.0]),
+                    )
+                )
+            },
+        )
+        dispatch_args = Namespace(
+            primary_stream="visual",
+            forward_extra_streams=["audio"],
+            use_output_store=False,
+            diffusion_height=32,
+            diffusion_width=32,
+            diffusion_output_num_frames=8,
+            rm_type="none",
+            reward_weights_by_stream_view={"joint": {"none": 1.0}},
+            custom_rm_path=None,
+        )
+        tdr._dispatch_trainer_denoise(
+            dispatch_args,
+            [(s0, None, None, None), (s1, None, None, None)],
+            evaluation=False,
+            audio_log_budget=0,
+            offload_after=True,
+            train_pipeline_config_cls=None,
+        )
+        by_idx = {t.sample_index: t for t in dispatched_tasks}
+        assert by_idx[0].decode_media is True and by_idx[0].decode_audio is True
+        assert by_idx[1].decode_media is False and by_idx[1].decode_audio is False
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+    h3_clap = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="clap",
+        reward_weights_by_stream_view={"joint": {"clap": 1.0}},
+        custom_rm_path=None,
+    )
+    assert _needs_decoded_audio(h3_clap, evaluation=False, decode_media=True, log_media=False) is True
+
+    # Weighted and per-stream-view --rm-type expressions route audio decoding accurately.
+    h3_weighted_av = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="0.5*dover+0.5*audiobox",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"joint": {"dover": 0.5, "audiobox": 0.5}},
+    )
+    assert _needs_decoded_audio(h3_weighted_av, evaluation=False, decode_media=True, log_media=False) is True
+    h3_weighted_visual = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="0.5*dover+0.5*pickscore",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"joint": {"dover": 0.5, "pickscore": 0.5}},
+    )
+    assert _needs_decoded_audio(h3_weighted_visual, evaluation=False, decode_media=True, log_media=False) is False
+    h3_per_view = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="visual=dover,audio=0.7*clap+0.3*audiobox",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"visual": {"dover": 1.0}, "audio": {"clap": 0.7, "audiobox": 0.3}},
+    )
+    assert _needs_decoded_audio(h3_per_view, evaluation=False, decode_media=True, log_media=False) is True
+    h3_per_view_none = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="visual=none,audio=none",
+        custom_rm_path=None,
+        reward_weights_by_stream_view={"visual": {"none": 1.0}, "audio": {"none": 1.0}},
+    )
+    assert _sample_needs_decoded_media(h3_per_view_none, Sample(prompt="p"), evaluation=False) is False
+    assert _sample_needs_decoded_media(h3_per_view_none, None, evaluation=False) is False
+
+    h3_custom = Namespace(
+        forward_extra_streams=["audio"],
+        rm_type="none",
+        reward_weights_by_stream_view={"joint": {"none": 1.0}},
+        custom_rm_path="my.rm",
+    )
+    assert _needs_decoded_audio(h3_custom, evaluation=False, decode_media=True, log_media=False) is True
+
+    qwen = Namespace(
+        forward_extra_streams=[],
+        rm_type="pickscore",
+        reward_weights_by_stream_view={"joint": {"pickscore": 1.0}},
+        custom_rm_path=None,
+    )
+    assert _needs_decoded_audio(qwen, evaluation=True, decode_media=True, log_media=True) is False
+
+    # Inline decoded media tensors are freed beyond media_outputs_left unless debug dump is enabled.
+    samples = [
+        Sample(prompt=f"p{i}", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8))
+        for i in range(3)
+    ]
+    fake_state = SimpleNamespace(media_outputs_left=1)
+    _release_inline_generated_outputs(Namespace(save_debug_rollout_data=None), fake_state, samples)
+    assert fake_state.media_outputs_left == 0
+    assert samples[0].generated_output is not None and samples[0].generated_audio is not None
+    assert samples[1].generated_output is None and samples[1].generated_audio is None
+    assert samples[2].generated_output is None and samples[2].generated_audio is None
+
+    # Debug rollout dump preserves all inline tensors.
+    debug_sample = Sample(prompt="d", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8))
+    _release_inline_generated_outputs(
+        Namespace(save_debug_rollout_data="/tmp/dbg_{rollout_id}.pt"),
+        SimpleNamespace(media_outputs_left=0),
+        [debug_sample],
+    )
+    assert debug_sample.generated_output is not None and debug_sample.generated_audio is not None

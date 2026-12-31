@@ -2893,11 +2893,22 @@ def validate_trainer_rollout_decode_args(args) -> None:
             "--rollout-denoise-backend trainer uses SGLang for 0-step prompt/reference encoding and "
             "cannot be combined with --train-only"
         )
+    if args.eval_interval is not None:
+        eval_fn_path = args.eval_function_path or args.rollout_function_path
+        if eval_fn_path not in _ALLOWED_TRAINER_ROLLOUT_FNS:
+            raise ValueError(
+                f"--rollout-denoise-backend trainer with --eval-interval requires --eval-function-path in "
+                f"{list(_ALLOWED_TRAINER_ROLLOUT_FNS)}, got {eval_fn_path!r}"
+            )
     if requires_decoded_media(args) or args.eval_interval is not None:
-        raise ValueError(
-            "--rollout-denoise-backend trainer does not yet support trainer-side VAE decoding for reward models "
-            "or online evaluation; use --rm-type none without --custom-rm-path or --eval-interval"
-        )
+        from miles.backends.fsdp_utils.decoder_hub import has_trainer_decoder, registered_trainer_decoders
+
+        if not has_trainer_decoder(args.diffusion_model_family):
+            raise ValueError(
+                f"--rollout-denoise-backend trainer needs a trainer-side VAE decoder for model family "
+                f"{args.diffusion_model_family!r} (required by reward model or online eval); "
+                f"supported decoders: {list(registered_trainer_decoders())}"
+            )
 
 
 def validate_trainer_rollout_args(args, cfg_cls) -> None:

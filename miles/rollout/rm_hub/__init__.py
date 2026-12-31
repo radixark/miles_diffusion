@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib
 import math
 import re
@@ -28,6 +29,43 @@ BUILTIN_RMS: dict[str, tuple[str, str, str | None]] = {
 
 BUILTIN_RM_TYPES: frozenset[str] = frozenset({"none", *BUILTIN_RMS})
 COLOCATED_RM_NAMES: tuple[str, ...] = tuple(name for name, (_, _, pool) in BUILTIN_RMS.items() if pool is not None)
+
+
+@functools.cache
+def _builtin_rm_required_media(rm_name: str) -> frozenset[str] | None:
+    """Read ``required_media`` from a built-in RM module's actor class (``None`` for dynamic ``custom_api``)."""
+    if rm_name == "custom_api":
+        return None
+    module_name, _, _ = BUILTIN_RMS[rm_name]
+    module = importlib.import_module(module_name, package=__name__)
+    actor_classes = [
+        obj
+        for obj in vars(module).values()
+        if isinstance(obj, type) and obj.__module__ == module.__name__ and "required_media" in obj.__dict__
+    ]
+    if len(actor_classes) != 1:
+        raise RuntimeError(
+            f"Built-in reward module {module.__name__!r} must define exactly one actor class with "
+            f"required_media; found {[cls.__name__ for cls in actor_classes]}"
+        )
+    return frozenset(actor_classes[0].required_media)
+
+
+def rm_may_require_audio(rm_name: str, *, args: Any = None) -> bool:
+    """Return True if built-in ``rm_name`` consumes (or may dynamically consume) decoded audio."""
+    if rm_name == "none":
+        return False
+    if rm_name not in BUILTIN_RMS:
+        raise ValueError(f"Unknown built-in reward {rm_name!r}; valid: {sorted(BUILTIN_RM_TYPES)}")
+    required = _builtin_rm_required_media(rm_name)
+    if required is None:
+        config = getattr(args, "_custom_api_rm_config", None) if args is not None else None
+        if config is None:
+            return True
+        actor_cls = load_function(config.actor_class)
+        return "audio" in actor_cls.required_media
+    return "audio" in required
+
 
 _TERM_RE = re.compile(
     r"\s*([+-]?)\s*(?:((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[iI][nN][fF]|[nN][aA][nN])\s*\*\s*)?"
