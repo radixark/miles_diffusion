@@ -471,13 +471,12 @@ class HyperConnection(nn.Module):
     def _weights(self, streams, rows_per_modality):
         n = self.num_streams
         if self.fast_replay:
-            from .normalization import normalize
+            from .stream_projection import project
 
-            features = normalize(streams.flatten(1))
+            logits = project(streams.flatten(1), self.proj, rows_per_modality)
         else:
-            features = _rms_normalize(streams.flatten(1))
-        logits = self.proj(features, rows_per_modality) + self.bias
-        del features
+            logits = self.proj(_rms_normalize(streams.flatten(1)), rows_per_modality)
+        logits = logits + self.bias
         pre, post, mix = logits.split((n, n, n * n), dim=-1)
         mix = mix.unflatten(-1, (n, n)).softmax(dim=-1) + self.EPS
         if self.fast_replay and n == 4 and self.SINKHORN_ITERATIONS == 20 and self.EPS == 1e-12:
