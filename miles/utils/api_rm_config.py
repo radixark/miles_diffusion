@@ -43,6 +43,18 @@ class OpenAIImageRewardConfig:
     score_min: float = 0.0
     score_max: float = 4.0
     timeout_s: float = 60.0
+    # Up to this many evenly spaced frames of a video go into one request. Unset rejects a video, so a run never
+    # sends every frame of one to a paid endpoint by default.
+    num_frames: int | None = None
+
+    # Checked here, not in load_api_rm_config, so that a subclass actor's config is checked too.
+    def __post_init__(self) -> None:
+        if self.num_frames is None:
+            return
+        if type(self.num_frames) is not int or self.num_frames <= 0:
+            raise ValueError("num_frames must be a positive integer")
+        if self.prompt == _DEFAULT_PROMPT:
+            raise ValueError("num_frames needs a prompt of its own: the built-in rubric describes a single image")
 
 
 def load_api_rm_config(value: str, *, flag_name: str = "--custom-api-rm-config") -> ApiRewardConfig:
