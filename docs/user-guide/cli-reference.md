@@ -349,6 +349,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--hpsv3-reward-colocate` | flag | off | Seats `--hpsv3-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--hpsv3-batch-size` | int | `8` | |
 | `--hpsv3-checkpoint-path` | str | – | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3`. |
+| `--hpsv3-num-frames` | int | – | Frames scored per video; unset = all. |
 | `--geneval-num-workers` | int | `1` | |
 | `--geneval-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--geneval-reward-colocate` | flag | off | Seats `--geneval-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |

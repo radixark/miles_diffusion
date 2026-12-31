@@ -122,7 +122,7 @@ Scoring formula:
 
 μ is unbounded, roughly −10 to +16 on SD3.5-medium rollouts. Images are resized to ~256 visual
 tokens. `tests/fast-gpu/test_hpsv3_alignment.py` checks the scores against the official package.
-It accepts image outputs only (one frame).
+For video outputs, frames are uniformly sampled (`--hpsv3-num-frames`) and scores are averaged.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -130,6 +130,7 @@ It accepts image outputs only (one frame).
 | `--hpsv3-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
 | `--hpsv3-batch-size` | 8 | Batch size per actor call |
 | `--hpsv3-checkpoint-path` | None | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3` |
+| `--hpsv3-num-frames` | None | Evenly spaced video frames scored per sample (None = every frame) |
 | `--hpsv3-reward-colocate` | False | Seat the `--hpsv3-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 Example from `scripts/run_diffusion_grpo_sd3_hpsv3_sglang.py`:
