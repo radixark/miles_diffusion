@@ -1,4 +1,4 @@
-<h1 align="center">miles-diffusion</h1>
+<h1 align="center">Miles-diffusion</h1>
 
 <p align="center">
   <a href="https://github.com/radixark/miles_diffusion"><img src="https://img.shields.io/badge/github-radixark%2Fmiles__diffusion-black?logo=github" alt="GitHub Repo"></a>
@@ -17,7 +17,7 @@
 
 ## News
 
-- **[2026/12]** 🔥 **MAGI-2 Day-0 Support**: SGLang-diffusion and miles-diffusion add day-0 support for MAGI-2, a ~480B mixture-of-experts audio-video model: MoE training with expert parallelism, expert-parallel weight sync, native LoRA, and an 8-GPU Ref2VA DiffusionART recipe. [[Blog]](https://www.lmsys.org/blog/2026-12-29-magi-2-day0-support) [[PR]](https://github.com/radixark/miles_diffusion/pull/537) [[PR]](https://github.com/radixark/miles_diffusion/pull/498)
+- **[2026/12]** 🔥 **MAGI-2 Day-0 Support**: SGLang-diffusion and Miles-diffusion add day-0 support for MAGI-2, a ~480B mixture-of-experts audio-video model: MoE training with expert parallelism, expert-parallel weight sync, native LoRA, and an 8-GPU Ref2VA DiffusionART recipe. [[Blog]](https://www.lmsys.org/blog/2026-12-29-magi-2-day0-support) [[PR]](https://github.com/radixark/miles_diffusion/pull/537) [[PR]](https://github.com/radixark/miles_diffusion/pull/498)
 - **[2026/12]** **DiffusionART**: a new built-in loss (`--loss-type art`), with ART-Flash and multi-stream ART. [[PR]](https://github.com/radixark/miles_diffusion/pull/482)
 - **[2026/11]** **Mooncake & Data Plane**: generated outputs move from engines to rewards and trainers through a Mooncake-backed store (`--use-output-store`). [[PR]](https://github.com/radixark/miles_diffusion/pull/359)
 - **[2026/10]** **DMD2 Distillation**: distill MiniMax H3 into a 4-step student against a fake-score critic. [[PR]](https://github.com/radixark/miles_diffusion/pull/329)
@@ -27,12 +27,12 @@
 - **[2026/09]** **Async DiffusionNFT**: rollout and training run on separate GPUs, with NCCL weight sync. [[PR]](https://github.com/radixark/miles_diffusion/pull/232)
 - **[2026/09]** **Multimodal Post-Training Blog**: post-training with Miles to understand and generate the multimodal world. [[Blog]](https://miles.radixark.com/blogs/post-training-with-miles-to-understand-and-generate-the-multimodal-world)
 - **[2026/08]** **Krea-2**: DiffusionNFT training on the Krea 2 family. [[Docs]](https://miles.radixark.com/docs/diffusion/models/krea/krea2) [[PR]](https://github.com/radixark/miles_diffusion/pull/214)
-- **[2026/08]** 🎉 **miles-diffusion Release**: RL post-training for diffusion models is here — Flow-GRPO, DiffusionNFT, and SFT under one trainer, with end-to-end validated recipes for SD3.5, Qwen-Image, Wan2.2-T2V-A14B, LTX-2.3, and the Cosmos3 MoT omni family. [[Docs]](https://miles.radixark.com/docs/diffusion)
+- **[2026/08]** 🎉 **Miles-diffusion Release**: RL post-training for diffusion models is here — Flow-GRPO, DiffusionNFT, and SFT under one trainer, with end-to-end validated recipes for SD3.5, Qwen-Image, Wan2.2-T2V-A14B, LTX-2.3, and the Cosmos3 MoT omni family. [[Docs]](https://miles.radixark.com/docs/diffusion)
 - **[2026/08]** **MiniMax H3**: text-to-video-and-audio Flow-GRPO and LoRA SFT. [[Docs]](https://miles.radixark.com/docs/diffusion/models/h3/h3) [[PR]](https://github.com/radixark/miles_diffusion/pull/154)
 
 ## About
 
-**miles-diffusion** is currently a standalone repository built on [Miles](https://github.com/radixark/miles)' design philosophy, focused on RL post-training for image and video diffusion models. [SGLang-diffusion](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen) serves the rollout, and the DiT trains under **FSDP2** on a backend that co-evolves with Miles' own. Models load from a diffusers pipeline, or from a native package when a family brings its own modeling. Shipped recipes carry explicit [verification levels](https://miles.radixark.com/docs/diffusion/user-guide/recipe-verification). Custom rewards, losses, and rollout functions plug in through flags.
+**Miles-diffusion** is currently a standalone repository built on [Miles](https://github.com/radixark/miles)' design philosophy, focused on RL post-training for image and video diffusion models. [SGLang-diffusion](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen) serves the rollout, and the DiT trains under **FSDP2** on a backend that co-evolves with Miles' own. Models load from a diffusers pipeline, or from a native package when a family brings its own modeling. Shipped recipes carry explicit [verification levels](https://miles.radixark.com/docs/diffusion/user-guide/recipe-verification). Custom rewards, losses, and rollout functions plug in through flags.
 
 ---
 
@@ -76,7 +76,7 @@ Each model links to its recipe page; every documented recipe is labeled with a [
 
 ## Acknowledgements
 
-miles-diffusion stands on the shoulders of giants and thanks the following repositories for their outstanding work: [Miles](https://github.com/radixark/miles) · [slime](https://github.com/THUDM/slime) · [SGLang](https://github.com/sgl-project/sglang) · [diffusers](https://github.com/huggingface/diffusers) · [VeOmni](https://github.com/ByteDance-Seed/VeOmni) · [Flow-GRPO](https://github.com/yifan123/flow_grpo) · [DiffusionNFT](https://github.com/NVlabs/DiffusionNFT) · [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)
+Miles-diffusion stands on the shoulders of giants and thanks the following repositories for their outstanding work: [Miles](https://github.com/radixark/miles) · [slime](https://github.com/THUDM/slime) · [SGLang](https://github.com/sgl-project/sglang) · [diffusers](https://github.com/huggingface/diffusers) · [VeOmni](https://github.com/ByteDance-Seed/VeOmni) · [Flow-GRPO](https://github.com/yifan123/flow_grpo) · [DiffusionNFT](https://github.com/NVlabs/DiffusionNFT) · [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)
 
 ---
 

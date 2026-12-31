@@ -1,7 +1,7 @@
 ---
-title: miles-diffusion Documentation
+title: Miles-diffusion Documentation
 ---
-[miles-diffusion](https://github.com/radixark/miles_diffusion) is currently a standalone repository built on
+[Miles-diffusion](https://github.com/radixark/miles_diffusion) is currently a standalone repository built on
 [Miles](https://github.com/radixark/miles)' design philosophy, focused on RL post-training for image and video diffusion
 models. [SGLang-diffusion](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen) serves the
 rollout, and the DiT trains under **FSDP2** on a backend that co-evolves with Miles' own. Models load from a diffusers
@@ -66,7 +66,7 @@ LTX-2.3, Cosmos3-Nano, and MiniMax H3 also appear in the
 
 1. **[Installation](getting-started/installation.md)** — Docker image, pinned dependency versions, bare-metal setup.
 2. **[Quick Start](getting-started/quick-start.md)** — a working Flow-GRPO run on SD3.5 with 2 GPUs.
-3. **[Core Concepts](user-guide/concepts.md)** — the four objects in every miles-diffusion job and the loop that connects
+3. **[Core Concepts](user-guide/concepts.md)** — the four objects in every Miles-diffusion job and the loop that connects
    them.
 4. **[Launch Scripts](user-guide/launch-script.md)** — every argument group in a launch script, annotated.
 5. **[Rewards](user-guide/rewards.md)** — built-in reward models and custom reward hooks.
