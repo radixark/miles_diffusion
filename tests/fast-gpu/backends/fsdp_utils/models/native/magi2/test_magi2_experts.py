@@ -103,6 +103,28 @@ def test_fast_hyper_connection_matches_eager():
             assert torch.equal(expected, actual)
 
 
+@pytest.mark.parametrize("heads,counts", [(64, [192, 0, 9]), (8, [0, 113, 11])])
+def test_qk_normalization_preserves_rotation_and_input_gradient(heads, counts):
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityRMSNorm, RowOrder, _rotate
+    from miles.backends.fsdp_utils.models.native.magi2.normalization import rotate
+
+    torch.manual_seed(47)
+    n = sum(counts)
+    ids = torch.arange(3).repeat_interleave(torch.tensor(counts))
+    order = RowOrder.of(ids[torch.randperm(n)].cuda())
+    layer = ModalityRMSNorm(128, 3).cuda().requires_grad_(False)
+    layer.weight.normal_()
+    angles = torch.randn(n, 48, device="cuda")
+    rope = (angles.cos(), angles.sin())
+    qkv = torch.randn(n, 80, 128, device="cuda", dtype=torch.bfloat16)
+    x = (qkv[:, :64] if heads == 64 else qkv[:, 64:72]).requires_grad_(True)
+    ref = _rotate(layer(x, counts)[order.to_sequence], rope)
+    fast = rotate(x, layer, rope, order)
+    dy = torch.randn_like(ref)
+    assert torch.equal(fast, ref)
+    assert torch.equal(torch.autograd.grad(ref, x, dy)[0], torch.autograd.grad(fast, x, dy)[0])
+
+
 @pytest.mark.parametrize("groups", [1, 3])
 def test_branch_rms_keeps_bf16_rounding(groups):
     from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityRMSNorm

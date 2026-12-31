@@ -202,14 +202,20 @@ class Attention(nn.Module):
 
     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], order: RowOrder, num_valid: int):
         rows_per_modality = order.rows_per_modality
-        x = self.pre_norm(x, rows_per_modality).to(HIDDEN_DTYPE)
+        x = self.pre_norm.branch_input(x, rows_per_modality)
         gate = torch.sigmoid(self.linear_g(x.to(WIDE_DTYPE), rows_per_modality))
         query, key, value = (
             part.unflatten(-1, (-1, self.head_dim))
             for part in self.linear_qkv(x, rows_per_modality).split(self.qkv_sizes, dim=-1)
         )
-        query = _rotate(self.q_norm(query, rows_per_modality)[order.to_sequence], rope)
-        key = _rotate(self.k_norm(key, rows_per_modality)[order.to_sequence], rope)
+        if self.fast_replay:
+            from .normalization import rotate
+
+            query = rotate(query, self.q_norm, rope, order)
+            key = rotate(key, self.k_norm, rope, order)
+        else:
+            query = _rotate(self.q_norm(query, rows_per_modality)[order.to_sequence], rope)
+            key = _rotate(self.k_norm(key, rows_per_modality)[order.to_sequence], rope)
         value = value[order.to_sequence]
         if self.fast_replay:
             from .frozen_experts import retain_once
