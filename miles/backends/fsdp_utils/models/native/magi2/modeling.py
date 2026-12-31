@@ -466,16 +466,14 @@ class HyperConnection(nn.Module):
         if self.fast_replay:
             from .frozen_experts import retain_once
 
+            from .residual import AddBranch, SplitStreams
+
             pre, post, mix = retain_once(self, self._weights, streams, rows_per_modality)
-        else:
-            pre, post, mix = self._weights(streams, rows_per_modality)
+            hidden, residual = SplitStreams.apply(streams, pre, mix)
+            return AddBranch.apply(residual, post, branch(hidden))
+
+        pre, post, mix = self._weights(streams, rows_per_modality)
         wide_streams = streams.to(WIDE_DTYPE)
-        if self.fast_replay:
-            from .residual import CollapseStreams, CombineStreams
-
-            out = branch(CollapseStreams.apply(wide_streams, pre, streams))
-
-            return CombineStreams.apply(wide_streams, post, mix, out, streams)
         out = branch(torch.bmm(pre[:, None], wide_streams)[:, 0].to(HIDDEN_DTYPE))
         spread = post[..., None] * out.to(WIDE_DTYPE)[:, None]
         return (torch.bmm(mix, wide_streams) + spread).to(HIDDEN_DTYPE)

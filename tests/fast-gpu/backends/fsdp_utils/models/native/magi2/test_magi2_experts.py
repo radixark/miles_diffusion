@@ -198,6 +198,30 @@ def test_magi2_sinkhorn_preserves_both_sum_orders(n, scale):
     torch.testing.assert_close(torch.autograd.grad(actual, x, dy), torch.autograd.grad(ref, x, dy), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("n", [107, 4503, 4504])
+def test_stream_mix_matches_reference_and_all_gradients(n):
+    from miles.backends.fsdp_utils.models.native.magi2.residual import AddBranch, SplitStreams
+
+    torch.manual_seed(8)
+
+    def sample(*shape):
+        return torch.randn(n, *shape, device="cuda", dtype=torch.bfloat16)
+
+    x = sample(4, 6144).requires_grad_()
+    branch = sample(6144).requires_grad_()
+    pre, post, mix = (v.float().requires_grad_() for v in (sample(4), sample(4), sample(4, 4)))
+    dy = torch.randn_like(x)
+    wide = x.float()
+    projected = torch.bmm(pre[:, None], wide)[:, 0].bfloat16()
+    ref = (torch.bmm(mix, wide) + post[..., None] * (branch + projected).float()[:, None]).bfloat16()
+    h, residual = SplitStreams.apply(x, pre, mix)
+    output = AddBranch.apply(residual, post, branch + h)
+    assert torch.equal(ref, output)
+    inputs = [x, pre, post, mix, branch]
+    for a, b in zip(torch.autograd.grad(ref, inputs, dy), torch.autograd.grad(output, inputs, dy), strict=True):
+        assert torch.equal(a, b)
+
+
 @pytest.mark.parametrize("modes", [1, 3])
 def test_attention_weight_merge_matches_forward_and_gradients(modes):
     from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityLinear

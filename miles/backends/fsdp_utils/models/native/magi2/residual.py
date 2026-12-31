@@ -1,4 +1,4 @@
-"""Combine the four MAGI-2 residual streams without materializing each full-size addend."""
+"""MAGI-2 Base: split the four streams together, then add back one BF16 branch."""
 
 import torch
 import triton
@@ -7,97 +7,116 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _combine_streams(x, post, mix, branch, result, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
+def _split(X, W, Mix, H, Y, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    index = row * 4 * D + col
-    if not BACKWARD:
-        out = tl.load(branch + row * D + col).to(tl.float32)
-    for h in tl.static_range(4):
-        residual = tl.full([BLOCK], 0.0, tl.float32)
+    base = row * 4 * D + col
+    if BACKWARD:
+        grad = tl.load(H + row * D + col).to(tl.float32)
+    else:
+        out = tl.full([BLOCK], 0.0, tl.float32)
         for k in tl.static_range(4):
-            weight = k * 4 + h if BACKWARD else h * 4 + k
-            coeff = tl.load(mix + row * 16 + weight)
-            stream = tl.load(x + index + k * D)
-            residual = libdevice.add_rn(residual, libdevice.mul_rn(coeff, stream))
-        if not BACKWARD:
-            residual += tl.load(post + row * 4 + h) * out
-        tl.store(result + index + h * D, residual)
-
-
-class CombineStreams(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, streams, post, mix, branch, source):
-        if (
-            streams.dtype != torch.float32
-            or streams.shape[1:] != (4, 6144)
-            or not all(t.is_contiguous() for t in (streams, post, mix, branch))
-            or not 0 < len(streams) <= 65535
-            or branch.dtype != torch.bfloat16
-            or post.shape != (len(streams), 4)
-            or mix.shape != (len(streams), 4, 4)
-            or branch.shape != (len(streams), 6144)
-            or post.dtype != torch.float32
-            or mix.dtype != torch.float32
-        ):
-            raise ValueError("Expected contiguous MAGI-2 Base streams and a BF16 branch")
-        # Both residual paths differentiate the same FP32 cast. Keep its BF16 source
-        # for backward, so the 40 layers do not retain another set of wide streams.
-        ctx.save_for_backward(source, post, mix, branch)
-        result = torch.empty_like(streams, dtype=torch.bfloat16)
-        _combine_streams[(len(streams), 6144 // 512)](
-            streams, post, mix, branch, result, 6144, 512, False, enable_fp_fusion=False
-        )
-        return result
-
-    @staticmethod
-    def backward(ctx, grad):
-        source, post, mix, branch = ctx.saved_tensors
-        streams = source.float()
-        dy = grad.float()
-        dx = torch.empty_like(streams)
-        _combine_streams[(len(streams), 6144 // 512)](
-            dy.contiguous(), None, mix, None, dx, 6144, 512, True, enable_fp_fusion=False
-        )
-        dpost = (dy * branch.float()[:, None]).sum(-1)
-        dmix = torch.bmm(dy, streams.transpose(1, 2))
-        dbranch = (dy * post[..., None]).sum(1).to(branch.dtype)
-        return dx, dpost, dmix, dbranch, None
+            v = tl.load(X + base + k * D).to(tl.float32)
+            p = tl.load(W + row * 4 + k)
+            out = libdevice.add_rn(out, libdevice.mul_rn(v, p))
+        tl.store(H + row * D + col, out)
+    for i in tl.static_range(4):
+        total = tl.full([BLOCK], 0.0, tl.float32)
+        for k in tl.static_range(4):
+            idx = k * 4 + i if BACKWARD else i * 4 + k
+            m = tl.load(Mix + row * 16 + idx)
+            v = tl.load(X + base + k * D).to(tl.float32)
+            total = libdevice.add_rn(total, libdevice.mul_rn(m, v))
+        if BACKWARD:
+            p = tl.load(W + row * 4 + i)
+            total = libdevice.add_rn(total, libdevice.mul_rn(p, grad))
+        tl.store(Y + base + i * D, total)
 
 
 @triton.jit
-def _collapse(X, W, Out, D: tl.constexpr, BLOCK: tl.constexpr):
+def _branch(X, W, H, Y, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    total = tl.full([BLOCK], 0.0, tl.float32)
+    if BACKWARD:
+        grad = tl.full([BLOCK], 0.0, tl.float32)
+    else:
+        h = tl.load(H + row * D + col).to(tl.float32)
     for i in tl.static_range(4):
-        value = tl.load(X + (row * 4 + i) * D + col)
-        coeff = tl.load(W + row * 4 + i)
-        total = libdevice.add_rn(total, libdevice.mul_rn(coeff, value))
-    tl.store(Out + row * D + col, total)
+        idx = (row * 4 + i) * D + col
+        p = tl.load(W + row * 4 + i)
+        v = tl.load(X + idx).to(tl.float32)
+        if BACKWARD:
+            grad = libdevice.add_rn(grad, libdevice.mul_rn(p, v))
+        else:
+            tl.store(Y + idx, libdevice.add_rn(v, libdevice.mul_rn(p, h)))
+    if BACKWARD:
+        tl.store(H + row * D + col, grad)
 
 
-class CollapseStreams(torch.autograd.Function):
+class SplitStreams(torch.autograd.Function):
+    """Compute pre @ x and mix @ x in one pass, keeping the latter in FP32 until the branch returns.
+
+    Both paths share the same FP32 input in eager mode. Add their gradients in FP32 before rounding once
+    to BF16. MAGI-2 rounds pre, post and mix to BF16 and widens them to FP32 in HyperConnection._weights.
+    """
+
     @staticmethod
-    def forward(ctx, streams, pre, source):
+    def forward(ctx, x, pre, mix):
         if (
-            streams.shape[1:] != (4, 6144)
-            or not (pre.is_contiguous() and streams.is_contiguous())
-            or pre.shape != (len(streams), 4)
-            or not 0 < len(streams) <= 65535
-            or streams.dtype != torch.float32
+            x.dtype != torch.bfloat16
+            or x.shape[1:] != (4, 6144)
+            or not all(t.is_contiguous() for t in (x, pre, mix))
+            or not 0 < len(x) <= 65535
+            or pre.shape != (len(x), 4)
+            or mix.shape != (len(x), 4, 4)
             or pre.dtype != torch.float32
+            or mix.dtype != torch.float32
         ):
-            raise ValueError("Expected four contiguous MAGI-2 Base streams")
-        ctx.save_for_backward(source, pre)
-        out = streams.new_empty((len(streams), 6144), dtype=torch.bfloat16)
-        _collapse[(len(streams), 6144 // 512)](streams, pre, out, 6144, 512, enable_fp_fusion=False)
+            raise ValueError("Expected four contiguous BF16 streams and FP32 mixing weights")
+        ctx.save_for_backward(x, pre, mix)
+        h = x.new_empty(len(x), 6144)
+        residual = torch.empty_like(x, dtype=torch.float32)
+        _split[(len(x), 12)](x, pre, mix, h, residual, 6144, 512, False, enable_fp_fusion=False)
+        return h, residual
+
+    @staticmethod
+    def backward(ctx, dh, dy):
+        x, pre, mix = ctx.saved_tensors
+        dh, dy = dh.contiguous(), dy.contiguous()
+        dx = torch.empty_like(x)
+        _split[(len(x), 12)](dy, pre, mix, dh, dx, 6144, 512, True, enable_fp_fusion=False)
+        xt = x.float().transpose(1, 2)
+        return dx, torch.bmm(dh.float()[:, None], xt)[:, 0], torch.bmm(dy, xt)
+
+
+class AddBranch(torch.autograd.Function):
+    """Add the post-weighted branch to the residual, preserving the FP32 sum before the output cast."""
+
+    @staticmethod
+    def forward(ctx, residual, post, branch):
+        if (
+            residual.shape[1:] != (4, 6144)
+            or residual.dtype != torch.float32
+            or not all(t.is_contiguous() for t in (residual, post, branch))
+            or not 0 < len(branch) <= 65535
+            or branch.shape != (len(residual), 6144)
+            or post.shape != (len(branch), 4)
+            or post.dtype != torch.float32
+            or branch.dtype != torch.bfloat16
+        ):
+            raise ValueError("Expected FP32 residuals and post weights and a contiguous BF16 branch")
+        ctx.save_for_backward(post, branch)
+        out = torch.empty_like(residual, dtype=torch.bfloat16)
+        _branch[(len(out), 12)](residual, post, branch, out, 6144, 512, False, enable_fp_fusion=False)
         return out
 
     @staticmethod
-    def backward(ctx, grad):
-        source, pre = ctx.saved_tensors
-        streams = source.float()
-        grad = grad.float()[:, None]
-        dpre = torch.bmm(grad, streams.transpose(1, 2))[:, 0]
-        return pre[..., None] * grad, dpre, None
+    def backward(ctx, g):
+        from .normalization import _row_dot
+
+        post, branch = ctx.saved_tensors
+        db = torch.empty_like(branch)
+        g = g.contiguous()
+        _branch[(len(g), 12)](g, post, db, None, 6144, 512, True, enable_fp_fusion=False)
+        dp = _row_dot(g, branch, group=4).view_as(post) if ctx.needs_input_grad[1] else None
+        return g.float() if ctx.needs_input_grad[0] else None, dp, db
