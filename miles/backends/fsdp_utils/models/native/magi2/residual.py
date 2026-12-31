@@ -46,6 +46,8 @@ def _branch(X, W, H, Y, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.const
         p = tl.load(W + row * 4 + i)
         v = tl.load(X + idx).to(tl.float32)
         if BACKWARD:
+            if Y is not None:
+                tl.store(Y + idx, v)
             grad = libdevice.add_rn(grad, libdevice.mul_rn(p, v))
         else:
             tl.store(Y + idx, libdevice.add_rn(v, libdevice.mul_rn(p, h)))
@@ -85,8 +87,10 @@ class SplitStreams(torch.autograd.Function):
         dh, dy = dh.contiguous(), dy.contiguous()
         dx = torch.empty_like(x)
         _split[(len(x), 12)](dy, pre, mix, dh, dx, 6144, 512, True, enable_fp_fusion=False)
-        xt = x.float().transpose(1, 2)
-        return dx, torch.bmm(dh.float()[:, None], xt)[:, 0], torch.bmm(dy, xt)
+        from .stream_gradients import stream_weight_grads
+
+        dpre, dmix = stream_weight_grads(x, dh, dy)
+        return dx, dpre, dmix
 
 
 class AddBranch(torch.autograd.Function):
@@ -117,6 +121,7 @@ class AddBranch(torch.autograd.Function):
         post, branch = ctx.saved_tensors
         db = torch.empty_like(branch)
         g = g.contiguous()
-        _branch[(len(g), 12)](g, post, db, None, 6144, 512, True, enable_fp_fusion=False)
+        dy = torch.empty_like(g, dtype=torch.float32) if ctx.needs_input_grad[0] else None
+        _branch[(len(g), 12)](g, post, db, dy, 6144, 512, True, enable_fp_fusion=False)
         dp = _row_dot(g, branch, group=4).view_as(post) if ctx.needs_input_grad[1] else None
-        return g.float() if ctx.needs_input_grad[0] else None, dp, db
+        return dy, dp, db

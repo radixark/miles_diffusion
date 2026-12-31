@@ -198,7 +198,7 @@ def test_magi2_sinkhorn_preserves_both_sum_orders(n, scale):
     torch.testing.assert_close(torch.autograd.grad(actual, x, dy), torch.autograd.grad(ref, x, dy), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("n", [107, 4503, 4504])
+@pytest.mark.parametrize("n", [107, 4096, 4503, 4504, 5076])
 def test_stream_mix_matches_reference_and_all_gradients(n):
     from miles.backends.fsdp_utils.models.native.magi2.residual import AddBranch, SplitStreams
 
