@@ -223,18 +223,21 @@ def test_stream_mix_matches_reference_and_all_gradients(n):
 
 
 @pytest.mark.parametrize("modes", [1, 3])
-def test_attention_weight_merge_matches_forward_and_gradients(modes):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dims", [(6144, 10240), (8192, 6144)])
+def test_attention_weight_merge_matches_forward_and_gradients(modes, dtype, dims):
+    in_dim, out_dim = dims
     from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityLinear
 
     torch.manual_seed(303)
-    layer = ModalityLinear(6144, 10240, modes).cuda().bfloat16().requires_grad_(False)
+    layer = ModalityLinear(in_dim, out_dim, modes).cuda().bfloat16().requires_grad_(False)
     layer.weight.normal_(0, 0.02)
-    a = torch.nn.Parameter(torch.randn(modes, 16, 6144, device="cuda") * 0.01)
-    b = torch.nn.Parameter(torch.randn(modes, 10240, 16, device="cuda") * 0.001)
+    a = torch.nn.Parameter(torch.randn(modes, 16, in_dim, device="cuda", dtype=dtype) * 0.01)
+    b = torch.nn.Parameter(torch.randn(modes, out_dim, 16, device="cuda", dtype=dtype) * 0.001)
     layer.lora_A_weight = a
     layer.lora_B_weight = b
     layer.lora_scaling = 2
-    x = torch.randn(45, 6144, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(45, in_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     counts = [45] if modes == 1 else [30, 9, 6]
     ref = layer(x, counts)
     layer.fast_replay = True

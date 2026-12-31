@@ -131,8 +131,9 @@ class ModalityLinear(Adapted):
             by_mode = weight.unflatten(0, (self.num_modalities, -1))
             a, b = adapter
             if self.fast_replay and a.size(1) == 16 and self.lora_scaling == 2 and weight.dtype == torch.bfloat16:
-                # Scaling by two preserves the product rounding. Avoid writing a full-size delta before the add.
-                weight = by_mode.float().baddbmm_(b.float(), a.float(), alpha=2).to(weight.dtype)
+                from .adapter_merge import merge_attention
+
+                weight = merge_attention(by_mode, a, b)
             else:
                 weight = merge(by_mode, *adapter, self.lora_scaling)
             weight = weight.flatten(0, 1)
