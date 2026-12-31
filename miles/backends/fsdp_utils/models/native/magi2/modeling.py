@@ -129,7 +129,14 @@ class ModalityLinear(Adapted):
     def _project(self, x, rows_per_modality):
         weight = self.weight
         if (adapter := self.adapter("weight")) is not None:
-            weight = merge(weight.unflatten(0, (self.num_modalities, -1)), *adapter, self.lora_scaling).flatten(0, 1)
+            by_mode = weight.unflatten(0, (self.num_modalities, -1))
+            a, b = adapter
+            if self.fast_replay and a.size(1) == 16 and self.lora_scaling == 2 and weight.dtype == torch.bfloat16:
+                # Scaling by two preserves the product rounding. Avoid writing a full-size delta before the add.
+                weight = torch.baddbmm(by_mode.float(), b.float(), a.float(), alpha=2).to(weight.dtype)
+            else:
+                weight = merge(by_mode, *adapter, self.lora_scaling)
+            weight = weight.flatten(0, 1)
         if self.num_modalities == 1:
             return F.linear(x, weight)
         weights = weight.chunk(self.num_modalities)

@@ -198,5 +198,30 @@ def test_magi2_sinkhorn_preserves_both_sum_orders(n, scale):
     torch.testing.assert_close(torch.autograd.grad(actual, x, dy), torch.autograd.grad(ref, x, dy), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("modes", [1, 3])
+def test_attention_weight_merge_matches_forward_and_gradients(modes):
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityLinear
+
+    torch.manual_seed(303)
+    layer = ModalityLinear(6144, 10240, modes).cuda().bfloat16().requires_grad_(False)
+    layer.weight.normal_(0, 0.02)
+    a = torch.nn.Parameter(torch.randn(modes, 16, 6144, device="cuda") * 0.01)
+    b = torch.nn.Parameter(torch.randn(modes, 10240, 16, device="cuda") * 0.001)
+    layer.lora_A_weight = a
+    layer.lora_B_weight = b
+    layer.lora_scaling = 2
+    x = torch.randn(45, 6144, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    counts = [45] if modes == 1 else [30, 9, 6]
+    ref = layer(x, counts)
+    layer.fast_replay = True
+    result = layer(x, counts)
+    assert torch.equal(ref, result)
+    dy = torch.randn_like(ref)
+    for left, right in zip(
+        torch.autograd.grad(ref, [x, a, b], dy), torch.autograd.grad(result, [x, a, b], dy), strict=True
+    ):
+        assert torch.equal(left, right)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
