@@ -16,16 +16,20 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _activation(X, Y, DY, DX, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
+def _activation(X, Y, DY, DX, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr, LUT=None):
     # One tile of one expert row. Both halves are contiguous on the last axis.
     start = tl.program_id(0).to(tl.int64) * BLOCK
     i = start + tl.arange(0, BLOCK)
     j = i + (start // DIM) * DIM
-    raw = tl.load(X + j).to(tl.float32)
+    bits = tl.load(X + j)
+    raw = bits.to(tl.float32)
     up = tl.load(X + j + DIM).to(tl.float32)
     gate = tl.minimum(raw, 7.0)
     value = tl.maximum(-7.0, tl.minimum(up, 7.0)) + 1.0
-    sigmoid = tl.div_rn(1.0, 1.0 + libdevice.exp(-1.702 * gate))
+    if LUT is None:
+        sigmoid = tl.div_rn(1.0, 1.0 + libdevice.exp(-1.702 * gate))
+    else:
+        sigmoid = tl.load(LUT + bits.to(tl.uint16, bitcast=True).to(tl.int32))
     hidden = gate * sigmoid
     if BACKWARD:
         dy = tl.load(DY + i).to(tl.float32)
@@ -122,6 +126,14 @@ def _project(rows, weight, offsets, quack):
     return torch._grouped_mm(rows, weight, offs=offsets)
 
 
+def _gather(x, source, quack):
+    if quack:
+        from .quack_experts import gather
+
+        return gather(x, source)
+    return x.index_select(0, source)
+
+
 class _ExpertsInputGrad(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate_up, down, offsets, source, by_choice, retain_gate_up, quack):
@@ -132,7 +144,7 @@ class _ExpertsInputGrad(torch.autograd.Function):
             # Keep only one copy of each input head when recomputing the projection.
             ctx.save_for_backward(x, gate_up, down, offsets, source, by_choice, None)
         if source is not None:
-            x = x.index_select(0, source)
+            x = _gather(x, source, quack)
         result = _cache.get()
         if retain_gate_up and result is not None:
             raise ValueError("Retained gate/up requires a layer without checkpoint replay")
@@ -160,12 +172,17 @@ class _ExpertsInputGrad(torch.autograd.Function):
         x, gate_up, down, offsets, source, by_choice, z = ctx.saved_tensors
         if z is None:
             if source is not None:
-                x = x.index_select(0, source)
+                x = _gather(x, source, ctx.quack)
             z = _project(x, gate_up.mT, offsets, ctx.quack)
         dh = _project(dy.contiguous(), down, offsets, ctx.quack)
+        lut = None
+        if ctx.quack:
+            from .quack_experts import gate_table
+
+            lut = gate_table(z, False)
         dz = torch.empty_like(z)
         _activation[(dh.numel() // 1024,)](
-            z, None, dh, dz, 2048, 1024, True, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
+            z, None, dh, dz, 2048, 1024, True, lut, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
         )
         dx = _project(dz, gate_up, offsets, ctx.quack)
         if by_choice is not None:

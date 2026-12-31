@@ -16,13 +16,13 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _build_gate(table):
+def _build_gate(table, HIDDEN: tl.constexpr):
     # All possible gate outputs after the BF16 projection. Match _activation's FP32 operations.
     index = tl.program_id(0) * 256 + tl.arange(0, 256)
     raw = index.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
     gate = tl.minimum(raw, 7.0)
     sigmoid = tl.div_rn(1.0, 1.0 + libdevice.exp(-1.702 * gate))
-    tl.store(table + index, gate * sigmoid)
+    tl.store(table + index, gate * sigmoid if HIDDEN else sigmoid)
 
 
 @gemm_epilogue(outputs=("hidden",), mode="acc_pair", vectorize=False, ops={"table": Scalar("table", dtype=Int64)})
@@ -44,12 +44,17 @@ _GATE_CONFIG = GemmConfig(
 )
 
 
+def gate_table(rows, hidden):
+    table = rows.new_empty(65536, dtype=torch.float32)
+    _build_gate[(256,)](table, hidden, enable_fp_fusion=False, enable_reflect_ftz=False)
+    return table
+
+
 def activated(rows, weight, offsets):
     """Return only the gated projection. The unactivated 4096-wide tensor is never written to HBM."""
     if torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("Fused MAGI-2 expert projections require SM100 or SM103")
-    table = rows.new_empty(65536, dtype=torch.float32)
-    _build_gate[(256,)](table, enable_fp_fusion=False, enable_reflect_ftz=False)
+    table = gate_table(rows, True)
     hidden = rows.new_empty(len(rows), 2048)
     _gate_up(
         rows,
@@ -69,3 +74,19 @@ def activated(rows, weight, offsets):
 
 def project(rows, weight, offsets):
     return gemm(rows, weight, cu_seqlens_m=offsets, tuned=False)
+
+
+@triton.jit
+def _gather(X, Index, Y, M: tl.constexpr):
+    row = tl.program_id(0) * 32 + tl.arange(0, 32)
+    col = tl.program_id(1) * 128 + tl.arange(0, 128)
+    src = tl.load(Index + row, row < M, other=0).to(tl.int32)
+    values = tl.load(X + src[:, None] * 512 + col[None, :])
+    tl.store(Y + row[:, None] * 512 + col[None, :], values, row[:, None] < M)
+
+
+def gather(x, source):
+    # Source is the inverse-permutation sort index divided by the fanout in run_by_head.
+    y = x.new_empty(len(source), 512)
+    _gather[(triton.cdiv(len(source), 32), 4)](x.contiguous(), source.contiguous(), y, len(source), num_warps=2)
+    return y
