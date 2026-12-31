@@ -51,9 +51,8 @@ rollout engine (tp2) and FSDP DP=2 over the student, the critic and the teacher 
         --save-interval 0 --lora
 """
 
-import hashlib
-import json
-import random
+import shlex
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,31 +64,8 @@ MODEL = "MiniMaxAI/MiniMax-H3"
 FASTH3_MODEL = "FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree"
 WANDB_PROJECT = "miles-diffusion-dmd2"
 
-PROMPT_REPO = "gdhe17/Self-Forcing"
-PROMPT_FILE = "vidprom_filtered_extended.txt"
-PROMPT_REVISION = "2f8b779212da279d212c22a509b66ad6552f350e"
-PROMPT_SHA256 = "7896742f468bc8aef9e4547424d1ce0a951acdb2a82233790155401a99bf5aa5"
-PROMPT_SPLIT_SEED = 1234
-NUM_TEST_PROMPTS = 1000
-NUM_EVAL_TEST_PROMPTS = 16
-# FastGen-DMD scripts/inference/prompts/flux3_t2va_demo.txt: short prompts that also describe sound.
-DEMO_PROMPTS = [
-    "a small red boat bobbing on gentle ocean waves at sunset, seagulls calling in the distance",
-    "a golden retriever running through autumn leaves in a park, leaves crunching underfoot",
-    "close-up of rain falling on a city street at night, neon reflections, soft rain sounds",
-    "a steam locomotive pulling into a rural station, whistle blowing, steam hissing",
-    "a campfire crackling on a beach under a starry sky, waves breaking softly",
-    "a busy street market in Marrakech, vendors calling out, colorful fabrics swaying",
-    "time-lapse of clouds rolling over snowy mountain peaks, wind howling",
-    "a jazz drummer playing a fast solo in a smoky club, cymbals shimmering",
-    "children playing soccer on a sunny field, laughter and a whistle",
-    "a waterfall cascading into a jungle pool, birds singing, water roaring",
-]
-SPLIT_SHA256 = {
-    "train.jsonl": "ec9ecd057ec5d3aa4b383224bc9071edfb73cf4a77b6594a5c9708068c39bc71",
-    "test.jsonl": "be22ea8ecdbe6d909099cd943fcd20cb4e5b0870160212b3483ad085e9f0684c",
-    "eval_media.jsonl": "9a9faf270a94fe98adbe28dfcb059a6acbc6d5f3d5f8da7a3e9a51c57e18fe60",
-}
+PREPARE_VIDPROM = Path(__file__).with_name("prepare_vidprom.py")
+NUM_EVAL_MEDIA_PROMPTS = 26
 
 
 @dataclass
@@ -156,49 +132,10 @@ def _shape_args(args: ScriptArgs) -> str:
     return f"--diffusion-shape-strategy-path miles.rollout.shape_strategy_hub.{strategy} {bucket_args}"
 
 
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _write_jsonl(path: Path, prompts: list[str]) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        for prompt in prompts:
-            f.write(json.dumps({"input": prompt}, ensure_ascii=False) + "\n")
-
-
 def prepare(args: ScriptArgs) -> str:
     """Download the pinned prompt list and split it; returns the directory of the jsonl files."""
-    from huggingface_hub import hf_hub_download
-
-    root = Path(args.data_dir) / "vidprom-extended"
-    prompt_dir = root / "prompts"
-    if all((prompt_dir / name).exists() and _sha256(prompt_dir / name) == h for name, h in SPLIT_SHA256.items()):
-        return str(prompt_dir)
-
-    raw = Path(hf_hub_download(PROMPT_REPO, PROMPT_FILE, revision=PROMPT_REVISION, local_dir=root / "raw"))
-    if _sha256(raw) != PROMPT_SHA256:
-        raise RuntimeError(f"{raw} does not match the pinned sha256 {PROMPT_SHA256}")
-    prompts = list(dict.fromkeys(line.strip() for line in raw.read_text(encoding="utf-8").splitlines()))
-    prompts = [prompt for prompt in prompts if prompt]
-    order = list(range(len(prompts)))
-    random.Random(PROMPT_SPLIT_SEED).shuffle(order)
-    shuffled = [prompts[i] for i in order]
-    test = shuffled[:NUM_TEST_PROMPTS]
-    splits = {
-        "train.jsonl": shuffled[NUM_TEST_PROMPTS:],
-        "test.jsonl": test,
-        "eval_media.jsonl": test[:NUM_EVAL_TEST_PROMPTS] + DEMO_PROMPTS,
-    }
-    prompt_dir.mkdir(parents=True, exist_ok=True)
-    for name, split in splits.items():
-        _write_jsonl(prompt_dir / name, split)
-        if _sha256(prompt_dir / name) != SPLIT_SHA256[name]:
-            raise RuntimeError(f"{prompt_dir / name} does not match the pinned split sha256")
-    return str(prompt_dir)
+    U.exec_command(f"{shlex.quote(sys.executable)} {shlex.quote(str(PREPARE_VIDPROM))} {shlex.quote(args.data_dir)}")
+    return str(Path(args.data_dir) / "vidprom-extended/prompts")
 
 
 def execute(args: ScriptArgs, prompt_dir: str) -> None:
@@ -241,7 +178,7 @@ def execute(args: ScriptArgs, prompt_dir: str) -> None:
         __file__,
         run_id=run_name,
         project=WANDB_PROJECT,
-        wandb_log_num_images=NUM_EVAL_TEST_PROMPTS + len(DEMO_PROMPTS),
+        wandb_log_num_images=NUM_EVAL_MEDIA_PROMPTS,
     )
 
     sglang_args = (
