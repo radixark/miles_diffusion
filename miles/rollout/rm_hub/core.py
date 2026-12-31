@@ -23,20 +23,23 @@ def bundle_deal_order(
     gpu_ids: list[int],
     num_gpus_per_node: int,
     num_gpus_per_engine: int,
+    *,
+    sp_size: int = 1,
 ) -> list[int]:
-    """Order bundles for reward actors: those without a rollout engine's own claim first, spread across GPUs."""
+    """Order bundles for reward actors: non-engine-head and non-sp0 bundles first, spread across GPUs."""
     span = min(num_gpus_per_engine, num_gpus_per_node)
     covered = len(bundle_indices) // span * span
 
-    def key(item: tuple[int, int, int]) -> tuple[int, int, int, int]:
+    def key(item: tuple[int, int, int]) -> tuple[int, int, int, int, int]:
         position, _bundle_index, gpu_id = item
+        is_sp_head = sp_size > 1 and position % sp_size == 0
         if position >= covered:
-            return (0, -1, gpu_id, position)
+            return (int(is_sp_head), int(is_sp_head), -1, gpu_id, position)
         position_in_actor = position % span
-        # an engine declares its claim on the first bundle of its span, so deal those last
-        if position_in_actor == 0:
-            return (1, 0, gpu_id, position)
-        return (0, position_in_actor, gpu_id, position)
+        is_engine_head = position_in_actor == 0
+        # defer bundles carrying an engine claim or trainer VAE decode (sp_rank == 0)
+        tier = int(is_engine_head) + int(is_sp_head)
+        return (tier, int(is_sp_head), position_in_actor, gpu_id, position)
 
     slots = zip(range(len(bundle_indices)), bundle_indices, gpu_ids, strict=True)
     return [bundle_index for _, bundle_index, _ in sorted(slots, key=key)]

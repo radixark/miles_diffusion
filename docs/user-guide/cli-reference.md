@@ -190,6 +190,9 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--diffusion-model-family` | str | – | Registered family key: `sd3`, `wan2_2`, `ltx`, `ltx_av`, `qwen_image`, `qwen_image21`, `cosmos3`, `krea2`, `h3`. Overrides name matching. The longest pattern wins, so `Qwen-Image-2.1` resolves to `qwen_image21`. An LTX-2.3 name resolves to `ltx` (video alone); `ltx_av` (video with audio) trains the same checkpoint and is only ever named here. |
 | `--diffusion-task` | str | – | **Required** unless the config declares no `tasks`. The task to train, one of the family config's `tasks`: `t2i` (sd3, krea2, qwen_image, qwen_image21, cosmos3), `t2v` (wan2_2, ltx, ltx_av), `t2va` (h3) or `ref2va` (h3, ordered references; trains the checkpoint's `transformer_ref` DiT). |
 | `--rollout-function-path` | str | `miles.rollout.sglang_rollout.generate_rollout` | Inherited Miles default; that module is not shipped in miles-diffusion, so set it — diffusion recipes pass `miles.rollout.sglang_diffusion_rollout.generate_rollout`. |
+| `--rollout-denoise-backend` | enum | `engine` | `engine` (SGLang DiT denoising) or `trainer` (0-step SGLang encode + FSDP trainer denoising and optional trainer-side VAE decode). |
+| `--rollout-trainer-micro-batch-size` | int | `1` | Max same-shape samples per FSDP forward under `--rollout-denoise-backend trainer`. |
+| `--rollout-trainer-wave-groups` | int | – | Prompt groups denoised and decoded per wave under `--rollout-denoise-backend trainer`; overlaps wave `i`'s RM scoring with wave `i + 1`'s denoising while keeping actor DiT weights resident across waves. Unset runs one wave per round. |
 | `--train-pipeline-config-path` | str | – | Your own `TrainPipelineConfig` for an unregistered family. Mutually exclusive with `--diffusion-model-family`. |
 | `--model-backend-path` | str | – | Override the family's model loader. |
 | `--diffusion-num-steps` | int | `10` | |

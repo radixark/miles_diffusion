@@ -39,6 +39,39 @@ def test_wan_bundle_deal_order():
     ) == [1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15, 0, 8, 4, 12]
 
 
+def test_trainer_rollout_bundle_deal_order_avoids_sp_zero_decode_gpus():
+    # 16 GPUs (2x8), 4-GPU engines (heads 0,4,8,12), SP=2 (sp_rank==0 at even positions).
+    # Odd bundles have neither claim and come first; even non-engine-head bundles follow; double-claimed last.
+    order_sp2 = bundle_deal_order(
+        list(range(16)),
+        list(range(8)) * 2,
+        num_gpus_per_node=8,
+        num_gpus_per_engine=4,
+        sp_size=2,
+    )
+    assert order_sp2 == [1, 9, 5, 13, 3, 11, 7, 15, 2, 10, 6, 14, 0, 8, 4, 12]
+
+    # When SP=4 aligns with 4-GPU engines, non-head bundles keep the exact node-interleaved order.
+    order_sp4 = bundle_deal_order(
+        list(range(16)),
+        list(range(8)) * 2,
+        num_gpus_per_node=8,
+        num_gpus_per_engine=4,
+        sp_size=4,
+    )
+    assert order_sp4 == [1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15, 0, 8, 4, 12]
+
+    # Partial span tail (5 bundles, engine span=4, SP=2): bundle 4 is sp_rank==0 and deferred behind 1, 3.
+    order_partial = bundle_deal_order(
+        list(range(5)),
+        list(range(5)),
+        num_gpus_per_node=8,
+        num_gpus_per_engine=4,
+        sp_size=2,
+    )
+    assert order_partial == [1, 3, 4, 2, 0]
+
+
 def test_pools_receive_disjoint_contiguous_slices():
     slots = ColocatedRewardSlots([0, 4, 1, 5, 2, 6, 3, 7])
 

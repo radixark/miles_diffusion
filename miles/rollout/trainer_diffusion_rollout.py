@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import time
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -326,12 +327,72 @@ def _task_cost_fn(args: Namespace, train_pipeline_config_cls: type | None) -> Ca
     return _cost
 
 
+_SampleControl = tuple[Sample, list[int] | None, list[int] | None, int | None]
+
+
+def _select_kept_media_indices(
+    args: Namespace,
+    state: GenerateState,
+    groups: list[list[Sample]],
+) -> frozenset[int]:
+    """Claim the sample indices whose decoded media stay in memory for logging this round."""
+    if state.media_outputs_left <= 0:
+        return frozenset()
+    kept: list[int] = []
+    for group in groups:
+        for sample in group:
+            if not _sample_needs_decoded_media(args, sample, evaluation=False):
+                continue
+            assert sample.index is not None
+            kept.append(sample.index)
+            if len(kept) == state.media_outputs_left:
+                state.media_outputs_left = 0
+                return frozenset(kept)
+    state.media_outputs_left -= len(kept)
+    return frozenset(kept)
+
+
+def _chunk_round_into_waves(
+    round_groups: list[list[Sample]],
+    round_controls_by_group: list[list[_SampleControl]],
+    wave_group_size: int | None,
+) -> list[tuple[list[list[Sample]], list[_SampleControl]]]:
+    """Partition a round along prompt-group boundaries into rollout waves."""
+    if not round_groups:
+        return []
+    if wave_group_size is None or wave_group_size >= len(round_groups):
+        flat_controls = [ctrl for group_controls in round_controls_by_group for ctrl in group_controls]
+        return [(round_groups, flat_controls)]
+    waves: list[tuple[list[list[Sample]], list[_SampleControl]]] = []
+    for start in range(0, len(round_groups), wave_group_size):
+        end = start + wave_group_size
+        wave_groups = round_groups[start:end]
+        wave_controls = [ctrl for group_controls in round_controls_by_group[start:end] for ctrl in group_controls]
+        waves.append((wave_groups, wave_controls))
+    return waves
+
+
+def _should_offload_after_wave(
+    *,
+    is_last_wave: bool,
+    has_multiple_waves: bool,
+    must_sleep_after_round: bool,
+    must_offload_single_wave: bool,
+) -> bool:
+    """Return whether actor DiT weights and CUDA caches should be offloaded after one wave."""
+    if not is_last_wave:
+        return False
+    if must_sleep_after_round:
+        return True
+    return not has_multiple_waves and must_offload_single_wave
+
+
 def _dispatch_trainer_denoise(
     args: Namespace,
-    controls: list[tuple[Sample, list[int] | None, list[int] | None, int | None]],
+    controls: list[_SampleControl],
     *,
     evaluation: bool,
-    audio_log_budget: int,
+    keep_media_indices: frozenset[int],
     offload_after: bool,
     train_pipeline_config_cls: type | None,
 ) -> None:
@@ -340,7 +401,6 @@ def _dispatch_trainer_denoise(
     runtime = GenerateState.require_trainer_rollout_runtime()
     sample_by_index: dict[int, Sample] = {}
     tasks: list[TrainerRolloutTask] = []
-    remaining_audio_log_budget = max(0, int(audio_log_budget))
     for sample, sde_indices, return_indices, stop_index in controls:
         assert sample.index is not None
         assert sample.denoising_env is not None, f"sample {sample.index} missing denoising_env"
@@ -351,11 +411,9 @@ def _dispatch_trainer_denoise(
             args,
             evaluation=evaluation,
             decode_media=sample_decode_media,
-            log_media=remaining_audio_log_budget > 0,
+            log_media=sample.index in keep_media_indices,
             sample=sample,
         )
-        if remaining_audio_log_budget > 0 and sample_decode_media:
-            remaining_audio_log_budget -= 1
         tasks.append(
             TrainerRolloutTask(
                 sample_index=sample.index,
@@ -409,8 +467,13 @@ def _dispatch_trainer_denoise(
         raise RuntimeError(f"Trainer rollout returned {received} results for {len(tasks)} tasks")
 
 
-def _release_inline_generated_outputs(args: Namespace, state: GenerateState, samples: list[Sample]) -> None:
-    """Drop inline CPU media tensors after RM scoring except the first ``media_outputs_left`` kept for logging."""
+def _release_inline_generated_outputs(
+    args: Namespace,
+    samples: list[Sample],
+    *,
+    keep_media_indices: frozenset[int],
+) -> None:
+    """Drop inline CPU media tensors after RM scoring except sample indices kept for logging."""
     if args.save_debug_rollout_data is not None:
         return
     for sample in samples:
@@ -418,11 +481,45 @@ def _release_inline_generated_outputs(args: Namespace, state: GenerateState, sam
             sample.generated_audio, torch.Tensor
         ):
             continue
-        if state.media_outputs_left > 0:
-            state.media_outputs_left -= 1
+        if sample.index in keep_media_indices:
             continue
         sample.generated_output = None
         sample.generated_audio = None
+
+
+async def _score_one_group(
+    args: Namespace,
+    state: GenerateState,
+    group: list[Sample],
+    *,
+    evaluation: bool,
+    keep_media_indices: frozenset[int],
+) -> None:
+    for sample in group:
+        check_generated_resolution(sample)
+    check_generated_num_frames(group, state.train_pipeline_config_cls)
+    label_generated_video_fps(group, args.video_fps, state.train_pipeline_config_cls)
+    if args.group_rm and not evaluation:
+        rewards = await batched_async_rm(args, group)
+        for sample, reward in zip(group, rewards, strict=True):
+            sample.reward = reward
+            hooks.record_trajectory(sample)
+        await release_generated_outputs(state, group)
+        _release_inline_generated_outputs(args, group, keep_media_indices=keep_media_indices)
+    else:
+        st = hooks.StageTimer()
+        with st.stage("reward"):
+            rewards = await batched_async_rm(args, group)
+        st.attach(group)
+        for sample, reward in zip(group, rewards, strict=True):
+            sample.reward = reward
+            hooks.record_trajectory(sample)
+        if evaluation:
+            for sample in group:
+                release_eval_sample_media(args, sample)
+        else:
+            await release_generated_outputs(state, group)
+            _release_inline_generated_outputs(args, group, keep_media_indices=keep_media_indices)
 
 
 async def _score_groups(
@@ -431,34 +528,38 @@ async def _score_groups(
     groups: list[list[Sample]],
     *,
     evaluation: bool,
+    keep_media_indices: frozenset[int] = frozenset(),
+    concurrent: bool = False,
 ) -> None:
-    """Run rm_hub on denoised groups (preserving microgroup vs group_rm semantics) and release media."""
-    for group in groups:
-        for sample in group:
-            check_generated_resolution(sample)
-        check_generated_num_frames(group, state.train_pipeline_config_cls)
-        label_generated_video_fps(group, args.video_fps, state.train_pipeline_config_cls)
-        if args.group_rm and not evaluation:
-            rewards = await batched_async_rm(args, group)
-            for sample, reward in zip(group, rewards, strict=True):
-                sample.reward = reward
-                hooks.record_trajectory(sample)
-            await release_generated_outputs(state, group)
-            _release_inline_generated_outputs(args, state, group)
-        else:
-            st = hooks.StageTimer()
-            with st.stage("reward"):
-                rewards = await batched_async_rm(args, group)
-            st.attach(group)
-            for sample, reward in zip(group, rewards, strict=True):
-                sample.reward = reward
-                hooks.record_trajectory(sample)
-            if evaluation:
-                for sample in group:
-                    release_eval_sample_media(args, sample)
-            else:
-                await release_generated_outputs(state, group)
-                _release_inline_generated_outputs(args, state, group)
+    """Score denoised prompt groups while keeping each group's RM batch intact.
+
+    Sequential by default so single-wave training and online eval serialize only one group into
+    Ray Plasma at a time; multi-wave pipelining sets ``concurrent=True`` within each bounded wave.
+    """
+    if not groups:
+        return
+    if not concurrent or len(groups) == 1:
+        for group in groups:
+            await _score_one_group(
+                args,
+                state,
+                group,
+                evaluation=evaluation,
+                keep_media_indices=keep_media_indices,
+            )
+        return
+    await asyncio.gather(
+        *(
+            _score_one_group(
+                args,
+                state,
+                group,
+                evaluation=evaluation,
+                keep_media_indices=keep_media_indices,
+            )
+            for group in groups
+        )
+    )
 
 
 async def generate_rollout_async(
@@ -466,7 +567,7 @@ async def generate_rollout_async(
     rollout_id: int,
     data_source: Callable[[int], list[list[Sample]]],
 ) -> RolloutFnTrainOutput:
-    """Round-level lockstep trainer rollout: Encode (SGLang 0-step) -> Trainer Denoise (+ Decode) -> RM -> Filter."""
+    """Trainer rollout: SGLang 0-step encode, then wave-pipelined FSDP denoise (+ decode) and RM."""
     assert args.rollout_global_dataset
     runtime = GenerateState.require_trainer_rollout_runtime()
     state = GenerateState(args)
@@ -483,7 +584,9 @@ async def generate_rollout_async(
 
     encode_params = _build_encode_only_sampling_params(args, evaluation=False)
     has_multiple_train_groups = len(compute_trainer_configs(args)) > 1
-    base_offload_trainer = dynamic_filter is not None or _has_colocated_rm(args) or has_multiple_train_groups
+    must_sleep_after_round = dynamic_filter is not None or has_multiple_train_groups
+    has_colocated_rm = _has_colocated_rm(args)
+    wave_group_size = args.rollout_trainer_wave_groups
 
     kept_groups: list[list[Sample]] = []
     do_print = True
@@ -505,25 +608,83 @@ async def generate_rollout_async(
             if args.offload_rollout:
                 runtime.offload_engines()
         round_groups = [pair[0] for pair in encoded_pairs]
-        round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
-        round_samples = [ctrl[0] for ctrl in round_controls]
+        round_controls_by_group = [pair[1] for pair in encoded_pairs]
+        round_samples = [ctrl[0] for group_controls in round_controls_by_group for ctrl in group_controls]
         any_decode_media = any(_sample_needs_decoded_media(args, sample, evaluation=False) for sample in round_samples)
-        # Sleep DiT before waking VAE so peak GPU memory stays max(DiT, VAE) rather than DiT + VAE.
-        must_offload_trainer = base_offload_trainer or any_decode_media
+        must_offload_single_wave = has_colocated_rm or any_decode_media
+        keep_media_indices = _select_kept_media_indices(args, state, round_groups)
+        waves = _chunk_round_into_waves(round_groups, round_controls_by_group, wave_group_size)
+        has_multiple_waves = len(waves) > 1
 
-        # Stage 2: FSDP trainer lockstep denoise (+ optional VAE decode).
-        await asyncio.to_thread(
-            _dispatch_trainer_denoise,
-            args,
-            round_controls,
-            evaluation=False,
-            audio_log_budget=state.media_outputs_left,
-            offload_after=must_offload_trainer,
-            train_pipeline_config_cls=state.train_pipeline_config_cls,
-        )
+        # Stage 2 + 3: Double-buffered FSDP denoise (+ decode) overlapped with previous wave's RM scoring.
+        pending_rm_task: asyncio.Task[None] | None = None
+        denoise_decode_total_s = 0.0
+        rm_drain_wait_s = 0.0
+        try:
+            for wave_idx, (wave_groups, wave_controls) in enumerate(waves):
+                is_last_wave = wave_idx == len(waves) - 1
+                offload_after = _should_offload_after_wave(
+                    is_last_wave=is_last_wave,
+                    has_multiple_waves=has_multiple_waves,
+                    must_sleep_after_round=must_sleep_after_round,
+                    must_offload_single_wave=must_offload_single_wave,
+                )
 
-        # Stage 3: Reward model (unchanged rm_hub) + dynamic filter.
-        await _score_groups(args, state, round_groups, evaluation=False)
+                t_denoise = time.perf_counter()
+                await asyncio.to_thread(
+                    _dispatch_trainer_denoise,
+                    args,
+                    wave_controls,
+                    evaluation=False,
+                    keep_media_indices=keep_media_indices,
+                    offload_after=offload_after,
+                    train_pipeline_config_cls=state.train_pipeline_config_cls,
+                )
+                denoise_decode_total_s += time.perf_counter() - t_denoise
+
+                # back-pressure: keep at most one wave of decoded media queued in RM pools
+                if pending_rm_task is not None:
+                    t_wait = time.perf_counter()
+                    await pending_rm_task
+                    rm_drain_wait_s += time.perf_counter() - t_wait
+                    pending_rm_task = None
+
+                if is_last_wave:
+                    await _score_groups(
+                        args,
+                        state,
+                        wave_groups,
+                        evaluation=False,
+                        keep_media_indices=keep_media_indices,
+                        concurrent=has_multiple_waves,
+                    )
+                else:
+                    pending_rm_task = asyncio.create_task(
+                        _score_groups(
+                            args,
+                            state,
+                            wave_groups,
+                            evaluation=False,
+                            keep_media_indices=keep_media_indices,
+                            concurrent=True,
+                        )
+                    )
+        except BaseException:
+            if pending_rm_task is not None:
+                pending_rm_task.cancel()
+                await asyncio.gather(pending_rm_task, return_exceptions=True)
+            raise
+
+        if has_multiple_waves:
+            logger.info(
+                "Trainer rollout wave pipeline: rollout_id=%s waves=%d wave_groups=%d "
+                "denoise_decode_s=%.2f rm_drain_wait_s=%.2f",
+                rollout_id,
+                len(waves),
+                wave_group_size,
+                denoise_decode_total_s,
+                rm_drain_wait_s,
+            )
 
         for group in round_groups:
             if do_print:
@@ -601,6 +762,7 @@ async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalO
                 runtime.offload_engines()
         round_groups = [pair[0] for pair in encoded_pairs]
         round_controls = [ctrl for pair in encoded_pairs for ctrl in pair[1]]
+        eval_keep_media_indices = frozenset(sample.index for sample, *_ in round_controls)
 
         try:
             await asyncio.to_thread(
@@ -608,7 +770,7 @@ async def eval_rollout_async(args: Namespace, rollout_id: int) -> RolloutFnEvalO
                 args,
                 round_controls,
                 evaluation=True,
-                audio_log_budget=len(round_controls),
+                keep_media_indices=eval_keep_media_indices,
                 offload_after=True,
                 train_pipeline_config_cls=state.train_pipeline_config_cls,
             )

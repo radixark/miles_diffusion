@@ -92,8 +92,13 @@ class TrainerMediaDecoder(ABC):
         *,
         device: torch.device,
         video_dtype: str = "fp32",
+        clear_cache: bool = True,
     ) -> list[tuple[DecodedMedia, float]]:
-        """Wake VAE onto ``device`` once, decode all items, quantize if requested, and return VAE to CPU."""
+        """Wake VAE onto ``device`` once, decode all items, quantize if requested, and return VAE to CPU.
+
+        When ``clear_cache`` is False, skip ``clear_memory()`` so the caller keeps PyTorch's CUDA
+        caching-allocator pool warm across pipelined waves and into training under expandable segments.
+        """
         if not items:
             return []
         any_audio = any(task.decode_audio for task, _ in items)
@@ -121,7 +126,7 @@ class TrainerMediaDecoder(ABC):
                     outputs.append((media, time.perf_counter() - t0))
         finally:
             self.move_to("cpu", include_audio=any_audio)
-            if device.type == "cuda":
+            if clear_cache and device.type == "cuda":
                 clear_memory()
         return outputs
 
