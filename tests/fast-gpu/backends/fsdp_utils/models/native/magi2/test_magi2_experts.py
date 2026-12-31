@@ -170,5 +170,22 @@ def test_frozen_shared_activation(size):
     assert torch.equal(torch.autograd.grad(ref, x, dy)[0], torch.autograd.grad(fast, x, dy)[0])
 
 
+@pytest.mark.parametrize("heads", [8, 64])
+def test_attention_head_scale_matches_eager(heads):
+    from miles.backends.fsdp_utils.models.native.magi2.head_scale import ScaleHeads
+
+    torch.manual_seed(187)
+    x = torch.randn(1, 897, heads, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand(1, heads, 897, device="cuda").transpose(1, 2).requires_grad_(True)
+    ref = (x.float() * weights[..., None]).bfloat16()
+    fast = ScaleHeads.apply(x, weights)
+    dy = torch.randn_like(ref)
+    assert torch.equal(ref, fast)
+    grads = torch.autograd.grad(ref, (x, weights), dy)
+    actual = torch.autograd.grad(fast, (x, weights), dy)
+    for a, b in zip(actual, grads, strict=True):
+        assert torch.equal(a, b)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

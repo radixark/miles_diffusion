@@ -224,7 +224,13 @@ class Attention(nn.Module):
         else:
             out = self._attend_valid_rows(query, key, value, num_valid)
         out = out[order.to_modality]
-        return self.linear_proj((out.to(WIDE_DTYPE) * gate[..., None]).to(HIDDEN_DTYPE).flatten(1), rows_per_modality)
+        if self.fast_replay:
+            from .head_scale import ScaleHeads
+
+            out = ScaleHeads.apply(out, gate)
+        else:
+            out = (out.to(WIDE_DTYPE) * gate[..., None]).to(HIDDEN_DTYPE)
+        return self.linear_proj(out.flatten(1), rows_per_modality)
 
     def _attend_valid_rows(self, query, key, value, num_valid: int) -> torch.Tensor:
         """Padding, the rows after ``num_valid``, neither attends nor is attended to, and gets zeros."""
@@ -237,7 +243,12 @@ class Attention(nn.Module):
             # A ring member attends its own share of the queries, over all the keys.
             first_query = 0 if ring_group is None else dist.get_rank(ring_group) * query.shape[1]
             num_queries = min(max(num_valid - first_query, 0), query.shape[1])
-            out = self.attend(query[:, :num_queries], key[:, :num_valid], value[:, :num_valid], sinks)
+            run = self.attend
+            if self.fast_replay:
+                from .head_scale import attend_with_sinks
+
+                run = attend_with_sinks
+            out = run(query[:, :num_queries], key[:, :num_valid], value[:, :num_valid], sinks)
             return F.pad(out, (0, 0, 0, 0, 0, query.shape[1] - num_queries))
 
         return usp_attention(
