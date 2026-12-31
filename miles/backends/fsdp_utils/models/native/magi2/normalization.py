@@ -104,13 +104,17 @@ class _RMS(torch.autograd.Function):
     def backward(ctx, g):
         x, w, r = ctx.saved_tensors
         t, u = ctx.bounds
-        g = g.contiguous()
-        d = x.size(1)
-        dr = _row_dot(x, g, w, t, u)
-        a = -0.5 * dr * r.pow(3) / d
-        out = torch.empty_like(x)
-        _scale[(x.numel() // 1024,)](x, g, w, r, a, out, t, u, d, 1024, True, w is not None, enable_fp_fusion=False)
-        return out, None, None, None
+        return _rms_backward(x, g, w, r, t, u), None, None, None
+
+
+def _rms_backward(x, g, w, r, t, u):
+    g = g.contiguous()
+    d = x.size(1)
+    dr = _row_dot(x, g, w, t, u)
+    a = -0.5 * dr * r.pow(3) / d
+    out = torch.empty_like(x)
+    _scale[(x.numel() // 1024,)](x, g, w, r, a, out, t, u, d, 1024, True, w is not None, enable_fp_fusion=False)
+    return out
 
 
 @triton.jit
