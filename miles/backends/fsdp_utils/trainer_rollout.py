@@ -120,6 +120,69 @@ class _ShardedTaskEntry(NamedTuple):
     task: TrainerRolloutTask
 
 
+def _find_best_balance_action(
+    shard_entries: list[list[_ShardedTaskEntry]],
+    rank_costs: list[float],
+    rank_steps: list[int],
+) -> tuple[int, int, int, int | None] | None:
+    max_cost = max(rank_costs)
+    if max_cost <= 0.0:
+        return None
+    dp_size = len(shard_entries)
+    max_steps = max(rank_steps)
+    eps = 1e-9 * max_cost
+    heavy_ranks = [rank for rank, cost in enumerate(rank_costs) if cost >= max_cost - eps]
+    best_score = (0.0, 0.0)
+    best_action: tuple[int, int, int, int | None] | None = None
+
+    def _consider(
+        cost_delta: float,
+        gap: float,
+        new_heavy_steps: int,
+        new_light_steps: int,
+        action: tuple[int, int, int, int | None],
+    ) -> None:
+        nonlocal best_score, best_action
+        if not (eps < cost_delta < gap - eps):
+            return
+        # never raise lockstep forward count when cost_fn combines steps with sequence length
+        if max(new_heavy_steps, new_light_steps) > max_steps:
+            return
+        score = (min(cost_delta, gap - cost_delta), gap)
+        if score[0] > best_score[0] + eps or (abs(score[0] - best_score[0]) <= eps and score[1] > best_score[1] + eps):
+            best_score = score
+            best_action = action
+
+    for heavy_rank in heavy_ranks:
+        heavy_cost = rank_costs[heavy_rank]
+        heavy_steps = rank_steps[heavy_rank]
+        heavy_entries = shard_entries[heavy_rank]
+        for light_rank in range(dp_size):
+            gap = heavy_cost - rank_costs[light_rank]
+            if gap <= eps:
+                continue
+            light_steps = rank_steps[light_rank]
+            light_entries = shard_entries[light_rank]
+            for heavy_idx, heavy_entry in enumerate(heavy_entries):
+                _consider(
+                    heavy_entry.cost,
+                    gap,
+                    heavy_steps - heavy_entry.steps,
+                    light_steps + heavy_entry.steps,
+                    (heavy_rank, heavy_idx, light_rank, None),
+                )
+                for light_idx, light_entry in enumerate(light_entries):
+                    step_delta = heavy_entry.steps - light_entry.steps
+                    _consider(
+                        heavy_entry.cost - light_entry.cost,
+                        gap,
+                        heavy_steps - step_delta,
+                        light_steps + step_delta,
+                        (heavy_rank, heavy_idx, light_rank, light_idx),
+                    )
+    return best_action
+
+
 def _refine_shard_balance(
     shard_entries: list[list[_ShardedTaskEntry]],
     rank_costs: list[float],
@@ -130,65 +193,8 @@ def _refine_shard_balance(
     if dp_size <= 1 or total_tasks <= dp_size:
         return
 
-    max_passes = total_tasks * dp_size
-    for _ in range(max_passes):
-        max_cost = max(rank_costs)
-        if max_cost <= 0.0:
-            break
-        max_steps = max(rank_steps)
-        eps = 1e-9 * max_cost
-        heavy_ranks = [rank for rank, cost in enumerate(rank_costs) if cost >= max_cost - eps]
-        best_score = (0.0, 0.0)
-        best_action: tuple[int, int, int, int | None] | None = None
-
-        def _consider(
-            cost_delta: float,
-            gap: float,
-            new_heavy_steps: int,
-            new_light_steps: int,
-            action: tuple[int, int, int, int | None],
-        ) -> None:
-            nonlocal best_score, best_action
-            if not (eps < cost_delta < gap - eps):
-                return
-            # never raise lockstep forward count when cost_fn combines steps with sequence length
-            if max(new_heavy_steps, new_light_steps) > max_steps:
-                return
-            score = (min(cost_delta, gap - cost_delta), gap)
-            if score[0] > best_score[0] + eps or (
-                abs(score[0] - best_score[0]) <= eps and score[1] > best_score[1] + eps
-            ):
-                best_score = score
-                best_action = action
-
-        for heavy_rank in heavy_ranks:
-            heavy_cost = rank_costs[heavy_rank]
-            heavy_steps = rank_steps[heavy_rank]
-            heavy_entries = shard_entries[heavy_rank]
-            for light_rank in range(dp_size):
-                gap = heavy_cost - rank_costs[light_rank]
-                if gap <= eps:
-                    continue
-                light_steps = rank_steps[light_rank]
-                light_entries = shard_entries[light_rank]
-                for heavy_idx, heavy_entry in enumerate(heavy_entries):
-                    _consider(
-                        heavy_entry.cost,
-                        gap,
-                        heavy_steps - heavy_entry.steps,
-                        light_steps + heavy_entry.steps,
-                        (heavy_rank, heavy_idx, light_rank, None),
-                    )
-                    for light_idx, light_entry in enumerate(light_entries):
-                        step_delta = heavy_entry.steps - light_entry.steps
-                        _consider(
-                            heavy_entry.cost - light_entry.cost,
-                            gap,
-                            heavy_steps - step_delta,
-                            light_steps + step_delta,
-                            (heavy_rank, heavy_idx, light_rank, light_idx),
-                        )
-
+    for _ in range(total_tasks * dp_size):
+        best_action = _find_best_balance_action(shard_entries, rank_costs, rank_steps)
         if best_action is None:
             break
 
