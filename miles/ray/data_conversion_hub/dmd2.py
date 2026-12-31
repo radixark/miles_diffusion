@@ -54,7 +54,8 @@ def _stop_step_index(sample: Sample, stream_name: str, traj: DiTTrajectory | Non
     if traj is None or traj.latent_step_indices is None:
         raise ValueError(
             f"sample {sample.index} missing dit_trajectory.latent_step_indices of the stream {stream_name!r}; "
-            "DMD2 rollouts need --diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step"
+            "DMD2 rollouts need --diffusion-step-strategy-path miles.rollout.step_strategy_hub.stop_at_random_step "
+            "or miles.rollout.step_strategy_hub.stop_at_balanced_step"
         )
     step_index = int(traj.latent_step_indices[0])
     # The engine sends step i straight to sigma 0, so the grid ends right after sigma_i.

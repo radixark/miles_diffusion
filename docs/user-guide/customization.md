@@ -123,6 +123,7 @@ steps for debugging / A-B runs.
 | `epoch_global_random_choice` | Subset of `--diffusion-sde-candidate-steps`, shared by each block of `--rollout-batch-size` consecutive prompt groups (one rollout, unless a dynamic-sampling filter drops groups); returns all latents its steps touch |
 | `ode_and_return_last` | No step filter (every step uses `--diffusion-sde-type`, which the DiffusionNFT recipes set to `ode`); return only the final clean `x0` |
 | `stop_at_random_step` | DMD2 backward simulation: no step filter; stop at a random step `i` and return `x_i` plus its `x0` prediction |
+| `stop_at_balanced_step` | DMD2 backward simulation: no step filter; cover `0..num_steps - 1` once per cycle of prompt groups in a shuffled order seeded by `--rollout-seed`, reducing FSDP lockstep padding |
 
 DiffusionNFT picks the timesteps it trains on with a separate hook,
 `--diffusion-nft-timestep-strategy-path`: `(args, num_steps, generator) -> list[int]`, built in
