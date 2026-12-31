@@ -35,7 +35,12 @@ import torchaudio
 
 import miles.rollout.rm_hub.desync as desync_module
 from miles.rollout.rm_hub import batched_async_rm
-from miles.rollout.rm_hub.desync import DesyncScorer, resample_frame_indices, window_starts
+from miles.rollout.rm_hub.desync import (
+    DesyncScorer,
+    desync_reward_from_offset,
+    resample_frame_indices,
+    window_starts,
+)
 from miles.utils.types import GeneratedMedia, Sample
 
 
@@ -160,6 +165,20 @@ def test_desync_is_the_mean_absolute_offset_over_windows_and_the_reward_its_nega
     actor.scorer = scorer
     assert actor.score_batch([media], ["unused"]) == [pytest.approx(-0.4)]
 
+    actor.scorer = _scorer_with_stub_model([12, 8])
+    actor.score_type = "art-paper-style"
+    assert actor.score_batch([media], ["unused"]) == [pytest.approx(1.0 / 1.4)]
+
+
+def test_desync_reward_from_offset_rejects_unknown_score_type():
+    assert desync_reward_from_offset(0.0, "neg-offset") == pytest.approx(0.0)
+    assert desync_reward_from_offset(0.0, "art-paper-style") == pytest.approx(1.0)
+    assert desync_reward_from_offset(0.6, "art-paper-style") == pytest.approx(1.0 / 1.6)
+    with pytest.raises(ValueError, match="Unknown --desync-score-type"):
+        desync_reward_from_offset(0.4, "invalid")
+    with pytest.raises(ValueError, match="Unknown --desync-score-type"):
+        desync_module.DesyncRewardActor(score_type="invalid")
+
 
 def test_a_clip_shorter_than_one_window_is_refused():
     """(5) Padding a short clip would score frames that were never generated."""
@@ -187,6 +206,7 @@ def test_the_minimum_a_short_clip_is_told_is_the_fewest_frames_whose_resampling_
 def _pool_args(**overrides) -> Namespace:
     args = dict(
         desync_checkpoint_path=None,
+        desync_score_type="neg-offset",
         desync_num_workers=1,
         desync_batch_size=8,
         desync_num_gpus_per_worker=1.0,
@@ -201,8 +221,8 @@ def test_pool_passes_the_checkpoint_to_its_actors(monkeypatch):
     monkeypatch.setattr(desync_module.AsyncRewardActorPool, "__init__", lambda self, **kwargs: captured.update(kwargs))
     pool = desync_module.AsyncDesyncPool.__new__(desync_module.AsyncDesyncPool)
 
-    pool.__init__(_pool_args())
-    assert captured["actor_kwargs"] == {"checkpoint_path": None}
+    pool.__init__(_pool_args(desync_score_type="art-paper-style"))
+    assert captured["actor_kwargs"] == {"checkpoint_path": None, "score_type": "art-paper-style"}
     assert captured["actor_cls"].required_media == frozenset({"visual", "audio"})
 
 
@@ -240,4 +260,7 @@ def test_an_audio_video_command_line_with_desync_parses(monkeypatch):
     """An unregistered flag or rm type would only surface once the engines launched."""
     args = _parse(monkeypatch, "--diffusion-output-num-frames 121")
     assert args.reward_weights_by_stream_view == {"joint": {"desync": 1.0}}
-    assert (args.desync_num_workers, args.desync_batch_size) == (1, 8)
+    assert (args.desync_num_workers, args.desync_batch_size, args.desync_score_type) == (1, 8, "neg-offset")
+
+    args_art = _parse(monkeypatch, "--diffusion-output-num-frames 121 --desync-score-type art-paper-style")
+    assert args_art.desync_score_type == "art-paper-style"

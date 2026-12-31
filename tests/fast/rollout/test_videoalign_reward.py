@@ -20,7 +20,7 @@ import shlex
 import sys
 from argparse import Namespace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -194,11 +194,51 @@ def _parse(monkeypatch, extra_args: str) -> Namespace:
     return args
 
 
+@pytest.mark.asyncio
+async def test_videoalign_rm_reads_prompt_from_metadata_key(monkeypatch):
+    pool = AsyncMock()
+    pool.score.return_value = ([0.5], 1)
+    monkeypatch.setattr(videoalign_module, "AsyncVideoAlignPool", lambda args: pool)
+    sample = Sample(
+        prompt="a cow moos in a meadow",
+        metadata={"video_prompt": "a brown cow walking in a green meadow"},
+        generated_output=torch.zeros(3, 4, 8, 8),
+        video_fps=25.0,
+    )
+
+    assert await videoalign_module.videoalign_rm(
+        Namespace(videoalign_prompt_metadata_key="video_prompt"), [sample]
+    ) == [0.5]
+    (_, prompts), _ = pool.score.await_args
+    assert prompts == ["a brown cow walking in a green meadow"]
+
+
+@pytest.mark.asyncio
+async def test_videoalign_rm_validates_metadata_prompt_before_creating_pool(monkeypatch):
+    pool_ctor = Mock(side_effect=AssertionError("AsyncVideoAlignPool must not be constructed on invalid metadata"))
+    monkeypatch.setattr(videoalign_module, "AsyncVideoAlignPool", pool_ctor)
+    sample = Sample(prompt="visual scene", metadata={}, generated_output=torch.zeros(3, 4, 8, 8), video_fps=25.0)
+
+    with pytest.raises(ValueError, match="--videoalign-prompt-metadata-key"):
+        await videoalign_module.videoalign_rm(Namespace(videoalign_prompt_metadata_key="video_prompt"), [sample])
+    pool_ctor.assert_not_called()
+
+
 def test_an_audio_video_command_line_with_videoalign_parses(monkeypatch):
     """(7) An unregistered flag or rm type would only surface once the engines launched."""
     args = _parse(monkeypatch, "")
     assert args.reward_weights_by_stream_view == {"joint": {"videoalign": 1.0}}
-    assert (args.videoalign_score_type, args.videoalign_num_workers) == ("overall", 1)
+    assert (args.videoalign_score_type, args.videoalign_num_workers, args.videoalign_prompt_metadata_key) == (
+        "overall",
+        1,
+        None,
+    )
 
-    args_art = _parse(monkeypatch, "--videoalign-score-type art-paper-style")
+    args_art = _parse(
+        monkeypatch, "--videoalign-score-type art-paper-style --videoalign-prompt-metadata-key video_prompt"
+    )
     assert args_art.videoalign_score_type == "art-paper-style"
+    assert args_art.videoalign_prompt_metadata_key == "video_prompt"
+
+    with pytest.raises(ValueError, match="--videoalign-prompt-metadata-key must be non-empty"):
+        _parse(monkeypatch, '--videoalign-prompt-metadata-key "  "')

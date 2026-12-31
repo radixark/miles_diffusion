@@ -351,6 +351,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--hpsv3-checkpoint-path` | str | – | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3`. |
 | `--hpsv3-num-frames` | int | – | Frames scored per video; unset = all. |
 | `--hpsv3-score-type` | enum | `mean` | `mean` or `art-paper-style` (clamp per-frame score at 15.0, then average top 30% frames). |
+| `--hpsv3-prompt-metadata-key` | str | – | Optional key in each sample's metadata dict holding the visual prompt for HPSv3; unset scores against `sample.prompt`. |
 | `--geneval-num-workers` | int | `1` | |
 | `--geneval-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--geneval-reward-colocate` | flag | off | Seats `--geneval-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
@@ -381,11 +382,13 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--videoalign-model-path` | str | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor for `--rm-type videoalign`. |
 | `--videoalign-checkpoint-path` | str | – | Local VideoReward `model.pth`; unset downloads it from `KwaiVGI/VideoReward`. |
 | `--videoalign-score-type` | enum | `overall` | `overall` / `vq` / `mq` / `ta` / `art-paper-style`: `overall` sums all three normalized heads; `art-paper-style` computes `0.5 * VQ + 0.5 * TA`. |
+| `--videoalign-prompt-metadata-key` | str | – | Optional key in each sample's metadata dict holding the visual prompt for VideoAlign; unset scores against `sample.prompt`. |
 | `--desync-num-workers` | int | `1` | |
 | `--desync-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--desync-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
 | `--desync-batch-size` | int | `8` | Samples per actor call. |
 | `--desync-checkpoint-path` | str | – | Local `synchformer_state_dict.pth`; unset downloads it from `hkchengrex/MMAudio`. |
+| `--desync-score-type` | enum | `neg-offset` | `neg-offset` (`-offset`) or `art-paper-style` (`1 / (1 + offset)`). |
 | `--imagebind-num-workers` | int | `1` | |
 | `--imagebind-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--imagebind-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |

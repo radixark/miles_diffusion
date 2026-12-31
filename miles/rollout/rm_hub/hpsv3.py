@@ -20,7 +20,7 @@ from miles.utils.misc import SingletonMeta
 from miles.utils.processing_utils import generated_output_to_rgb_hwc_uint8_frames, sample_frame_indices
 from miles.utils.types import GeneratedMedia, Sample
 
-from .core import AsyncRewardActorPool, record_reward_queue_depth
+from .core import AsyncRewardActorPool, record_reward_queue_depth, resolve_reward_prompts
 
 _HPSV3_REPO = "MizzenAI/HPSv3"
 _HPSV3_FILENAME = "HPSv3.safetensors"
@@ -292,6 +292,7 @@ class AsyncHPSv3Pool(AsyncRewardActorPool, metaclass=SingletonMeta):
 
 
 async def hpsv3_rm(args, samples: Sequence[Sample]) -> list[float]:
+    prompts = resolve_reward_prompts(samples, args.hpsv3_prompt_metadata_key, flag_name="--hpsv3-prompt-metadata-key")
     pool = AsyncHPSv3Pool(args)
     # pick --hpsv3-num-frames here so only the scored frames cross the object store; stored outputs are sliced by
     # the actor upon materialization, and missing visuals pass through for pool validation
@@ -302,6 +303,6 @@ async def hpsv3_rm(args, samples: Sequence[Sample]) -> list[float]:
             frame_indices = sample_frame_indices(output.visual.shape[1], args.hpsv3_num_frames)
             output = replace(output, visual=output.visual[:, frame_indices])
         outputs.append(output)
-    scores, max_queue_depth = await pool.score(outputs, [s.prompt for s in samples])
+    scores, max_queue_depth = await pool.score(outputs, prompts)
     record_reward_queue_depth(samples, "hpsv3", max_queue_depth)
     return scores

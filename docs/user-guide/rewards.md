@@ -133,6 +133,7 @@ For video outputs, frames are uniformly sampled (`--hpsv3-num-frames`) and aggre
 | `--hpsv3-checkpoint-path` | None | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3` |
 | `--hpsv3-num-frames` | None | Evenly spaced video frames scored per sample (None = every frame) |
 | `--hpsv3-score-type` | mean | `mean` (average all scored frames) or `art-paper-style` (cap at 15.0, then average top 30% frames) |
+| `--hpsv3-prompt-metadata-key` | None | Optional key in each sample's metadata dict holding the visual prompt for HPSv3; unset uses `sample.prompt` |
 | `--hpsv3-reward-colocate` | False | Seat the `--hpsv3-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 Example from `scripts/run_diffusion_grpo_sd3_hpsv3_sglang.py`:
@@ -301,7 +302,8 @@ Scoring: the video is resampled to 25 fps as ffmpeg's `fps=25` filter does, resi
 the waveform is resampled to 16 kHz mono and turned into log-mel segments. Both streams are cut into 0.32 s
 segments, and Synchformer reads 14 of them (4.8 s) at a time. The clip is covered by evenly spaced 4.8 s windows
 and their |offset| is averaged; up to 9.6 s these are av-benchmark's first and last 4.8 s, so the score equals its
-DeSync. The reward is −DeSync, in [−2, 0], higher is better.
+DeSync. The reward is controlled by `--desync-score-type`: `neg-offset` (default, −DeSync in [−2, 0]) or `art-paper-style`
+(`1 / (1 + DeSync)` in (0, 1]), higher is better.
 
 DeSync needs `visual`, `audio`, the video's frame rate (the family's, or `--video-fps`) and a clip of
 at least 4.8 s, i.e. at least 116 frames at 24 fps. The LTX-2.3 recipe (57 frames, 2.4 s) and the H3 GRPO recipe
@@ -313,6 +315,7 @@ at least 4.8 s, i.e. at least 116 frames at 24 fps. The LTX-2.3 recipe (57 frame
 | `--desync-num-gpus-per-worker` | 1.0 | GPU per worker (non-colocate) |
 | `--desync-batch-size` | 8 | Samples scored per actor call |
 | `--desync-checkpoint-path` | None | Local `synchformer_state_dict.pth` |
+| `--desync-score-type` | neg-offset | `neg-offset` (`-DeSync`) or `art-paper-style` (`1 / (1 + DeSync)`) |
 | `--desync-reward-colocate` | False | Seat the `--desync-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 
 ### ImageBind (`--rm-type imagebind`)
@@ -424,6 +427,7 @@ one float per sample: `--videoalign-score-type` selects a head, `overall` (their
 | `--videoalign-model-path` | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor, repo id or local dir |
 | `--videoalign-reward-colocate` | False | Seat the `--videoalign-num-workers` actors on rollout GPUs, one per placement-group bundle (requires `--colocate`) |
 | `--videoalign-score-type` | overall | `overall` / `vq` / `mq` / `ta` / `art-paper-style` (`0.5 * VQ + 0.5 * TA`) |
+| `--videoalign-prompt-metadata-key` | None | Optional key in each sample's metadata dict holding the visual prompt for VideoAlign; unset uses `sample.prompt` |
 
 Example (MiniMax H3 t2va, trained on text alignment):
 
@@ -575,7 +579,7 @@ file order; `--rollout-shuffle` permutes them once per epoch (seeded by `--rollo
 | Field | CLI mapping | Notes |
 |---|---|---|
 | Prompt text | `--input-key input` | Non-empty string; rows without one are skipped |
-| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override; `--rm-type geneval` requires `tag` and `include`; `--clap-prompt-metadata-key` reads CLAP's audio prompt from the named key |
+| Per-sample metadata | `--metadata-key metadata` | Optional dict; supports `rm_type` override; `--rm-type geneval` requires `tag` and `include`; `--{clap,hpsv3,videoalign}-prompt-metadata-key` read modality-specific reward prompts from the named keys |
 
 ### Dataset subsets
 

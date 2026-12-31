@@ -38,11 +38,10 @@ from miles.rollout.rm_hub import batched_async_rm
 from miles.rollout.rm_hub.clap import (
     ClapRewardActor,
     ClapScorer,
-    resolve_clap_prompts,
     split_windows,
     waveform_to_mono,
 )
-from miles.rollout.rm_hub.core import AsyncRewardActorPool
+from miles.rollout.rm_hub.core import AsyncRewardActorPool, resolve_reward_prompts
 from miles.rollout.rm_hub.weighted_mixture_rm import parse_weights
 from miles.utils.types import GeneratedMedia, Sample
 
@@ -192,10 +191,10 @@ async def test_clap_rm_validates_metadata_prompt_before_creating_pool(monkeypatc
         ({"audio_prompt": "   "}, "requires a non-empty string value"),
     ],
 )
-def test_resolve_clap_prompts_rejects_missing_or_invalid_metadata_prompt(metadata, match):
+def test_resolve_reward_prompts_rejects_missing_or_invalid_metadata_prompt(metadata, match):
     sample = Sample(prompt="visual scene", metadata=metadata)
     with pytest.raises(ValueError, match=match):
-        resolve_clap_prompts([sample], "audio_prompt")
+        resolve_reward_prompts([sample], "audio_prompt", flag_name="--clap-prompt-metadata-key")
 
 
 @pytest.mark.asyncio

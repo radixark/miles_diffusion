@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import ray
@@ -13,7 +14,7 @@ from miles.ray.utils import COLOCATED_REWARD_GPU
 from miles.utils.diffusion_rollout_response import read_generated_outputs
 from miles.utils.logging_utils import configure_logger
 from miles.utils.output_store import StoredTensor, StoredTensorReader, connect_output_store
-from miles.utils.types import GeneratedMedia
+from miles.utils.types import GeneratedMedia, Sample
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,28 @@ def record_reward_queue_depth(samples, name: str, max_queue_depth: int) -> None:
         depths = sample.reward_max_queue_depth or {}
         depths[name] = float(max_queue_depth)
         sample.reward_max_queue_depth = depths
+
+
+def resolve_reward_prompts(samples: Sequence[Sample], metadata_key: str | None, *, flag_name: str) -> list[str]:
+    """Return each sample's reward prompt: ``sample.metadata[metadata_key]`` when set, else ``sample.prompt``."""
+    if metadata_key is None:
+        return [sample.prompt for sample in samples]
+    prompts: list[str] = []
+    for sample in samples:
+        metadata = sample.metadata
+        if not isinstance(metadata, Mapping) or metadata_key not in metadata:
+            raise ValueError(
+                f"{flag_name}={metadata_key!r} requires a dict metadata containing that key, "
+                f"got {metadata!r} for prompt {sample.prompt!r}"
+            )
+        prompt = metadata[metadata_key]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(
+                f"{flag_name}={metadata_key!r} requires a non-empty string value, "
+                f"got {prompt!r} for prompt {sample.prompt!r}"
+            )
+        prompts.append(prompt)
+    return prompts
 
 
 class _StoredOutputRewardActor:

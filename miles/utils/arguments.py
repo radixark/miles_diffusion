@@ -1991,6 +1991,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "art-paper-style (clamp at 15.0, then average the top 30%% of frames).",
             )
             parser.add_argument(
+                "--hpsv3-prompt-metadata-key",
+                type=str,
+                default=None,
+                help="Optional key in each sample's metadata dict holding the visual prompt for HPSv3; "
+                "when unset, HPSv3 scores against sample.prompt.",
+            )
+            parser.add_argument(
                 "--geneval-num-workers",
                 type=int,
                 default=1,
@@ -2180,6 +2187,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="VideoAlign score to optimize: visual quality, motion quality, text alignment, their sum "
                 "(overall), or art-paper-style (0.5 * VQ + 0.5 * TA).",
             )
+            parser.add_argument(
+                "--videoalign-prompt-metadata-key",
+                type=str,
+                default=None,
+                help="Optional key in each sample's metadata dict holding the visual prompt for VideoAlign; "
+                "when unset, VideoAlign scores against sample.prompt.",
+            )
 
             parser.add_argument(
                 "--desync-num-workers",
@@ -2211,6 +2225,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Optional local synchformer_state_dict.pth; otherwise download it from hkchengrex/MMAudio.",
+            )
+            parser.add_argument(
+                "--desync-score-type",
+                choices=["neg-offset", "art-paper-style"],
+                default="neg-offset",
+                help="DeSync reward transform from mean absolute offset in seconds: neg-offset (-offset) or "
+                "art-paper-style (1 / (1 + offset)).",
             )
 
             parser.add_argument(
@@ -3532,6 +3553,8 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
     if args.hpsv3_num_frames is not None and args.hpsv3_num_frames <= 0:
         raise ValueError(f"--hpsv3-num-frames must be positive, got {args.hpsv3_num_frames}")
+    if args.hpsv3_prompt_metadata_key is not None and not args.hpsv3_prompt_metadata_key.strip():
+        raise ValueError("--hpsv3-prompt-metadata-key must be non-empty when set")
     if args.geneval_num_workers <= 0:
         raise ValueError(f"--geneval-num-workers must be positive, got {args.geneval_num_workers}")
     if args.geneval_batch_size <= 0:
@@ -3568,6 +3591,8 @@ def miles_validate_args(args):
         raise ValueError(
             f"--videoalign-num-gpus-per-worker must be non-negative, got {args.videoalign_num_gpus_per_worker}"
         )
+    if args.videoalign_prompt_metadata_key is not None and not args.videoalign_prompt_metadata_key.strip():
+        raise ValueError("--videoalign-prompt-metadata-key must be non-empty when set")
     if args.desync_num_workers <= 0:
         raise ValueError(f"--desync-num-workers must be positive, got {args.desync_num_workers}")
     if args.desync_batch_size <= 0:

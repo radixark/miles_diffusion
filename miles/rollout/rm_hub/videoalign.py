@@ -20,7 +20,7 @@ from miles.utils.misc import SingletonMeta
 from miles.utils.processing_utils import cfhw_to_fhwc, image_or_video_to_uint8
 from miles.utils.types import GeneratedMedia, Sample
 
-from .core import AsyncRewardActorPool, record_reward_queue_depth
+from .core import AsyncRewardActorPool, record_reward_queue_depth, resolve_reward_prompts
 
 _CHECKPOINT_REPO = "KwaiVGI/VideoReward"
 _CHECKPOINT_REVISION = "4f26600130683e6f1de9f5d463887f28e8ef995c"
@@ -380,8 +380,11 @@ class AsyncVideoAlignPool(AsyncRewardActorPool, metaclass=SingletonMeta):
 
 
 async def videoalign_rm(args, samples: Sequence[Sample]) -> list[float]:
+    prompts = resolve_reward_prompts(
+        samples, args.videoalign_prompt_metadata_key, flag_name="--videoalign-prompt-metadata-key"
+    )
     pool = AsyncVideoAlignPool(args)
     # the whole video crosses, as for DOVER: the actor picks frames by time, at each video's own fps
-    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], [s.prompt for s in samples])
+    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], prompts)
     record_reward_queue_depth(samples, "videoalign", max_queue_depth)
     return scores

@@ -24,7 +24,7 @@ register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 import shlex
 import sys
 from argparse import Namespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -188,10 +188,39 @@ async def test_hpsv3_rm_hands_the_raw_tensor_to_its_pool(monkeypatch):
     monkeypatch.setattr(hpsv3_module, "AsyncHPSv3Pool", lambda args: pool)
     sample = Sample(prompt="prompt", generated_output=_ROW)
 
-    assert await hpsv3_module.hpsv3_rm(Namespace(hpsv3_num_frames=None), [sample]) == [7.5]
+    assert await hpsv3_module.hpsv3_rm(Namespace(hpsv3_num_frames=None, hpsv3_prompt_metadata_key=None), [sample]) == [
+        7.5
+    ]
     (outputs, prompts), _ = pool.score.await_args
     assert torch.equal(outputs[0].visual, _ROW) and prompts == ["prompt"]
     assert sample.reward_max_queue_depth == {"hpsv3": 3.0}
+
+
+@pytest.mark.asyncio
+async def test_hpsv3_rm_reads_prompt_from_metadata_key_and_fails_before_pool_init(monkeypatch):
+    pool = AsyncMock()
+    pool.score.return_value = ([9.1], 1)
+    monkeypatch.setattr(hpsv3_module, "AsyncHPSv3Pool", lambda args: pool)
+    sample = Sample(
+        prompt="a cow moos loudly in a meadow",
+        metadata={"video_prompt": "a brown cow in a green meadow"},
+        generated_output=_ROW,
+    )
+
+    assert await hpsv3_module.hpsv3_rm(
+        Namespace(hpsv3_num_frames=None, hpsv3_prompt_metadata_key="video_prompt"), [sample]
+    ) == [9.1]
+    (_, prompts), _ = pool.score.await_args
+    assert prompts == ["a brown cow in a green meadow"]
+
+    pool_ctor = Mock(side_effect=AssertionError("AsyncHPSv3Pool must not be constructed on invalid metadata"))
+    monkeypatch.setattr(hpsv3_module, "AsyncHPSv3Pool", pool_ctor)
+    with pytest.raises(ValueError, match="--hpsv3-prompt-metadata-key"):
+        await hpsv3_module.hpsv3_rm(
+            Namespace(hpsv3_num_frames=None, hpsv3_prompt_metadata_key="video_prompt"),
+            [Sample(prompt="prompt", metadata={}, generated_output=_ROW)],
+        )
+    pool_ctor.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -207,7 +236,11 @@ async def test_hpsv3_rm_pre_samples_inline_and_passes_stored_and_none_through(mo
         Sample(prompt="missing", generated_output=None),
     ]
 
-    assert await hpsv3_module.hpsv3_rm(Namespace(hpsv3_num_frames=4), samples) == [8.2, 7.1, 0.0]
+    assert await hpsv3_module.hpsv3_rm(Namespace(hpsv3_num_frames=4, hpsv3_prompt_metadata_key=None), samples) == [
+        8.2,
+        7.1,
+        0.0,
+    ]
     (outputs, prompts), _ = pool.score.await_args
     assert torch.equal(outputs[0].visual, video[:, [0, 3, 6, 9]])
     assert outputs[1].visual is stored_video
@@ -274,9 +307,22 @@ def test_hpsv3_score_type_parses_from_cli(monkeypatch):
         "--diffusion-sde-type cps --diffusion-guidance-scale 1.0 "
         "--diffusion-model-family ltx_av --fsdp-supervised-streams visual,audio --rm-type hpsv3"
     )
-    for extra, expected in [("", "mean"), ("--hpsv3-score-type art-paper-style", "art-paper-style")]:
+    for extra, expected_type, expected_key in [
+        ("", "mean", None),
+        (
+            "--hpsv3-score-type art-paper-style --hpsv3-prompt-metadata-key video_prompt",
+            "art-paper-style",
+            "video_prompt",
+        ),
+    ]:
         monkeypatch.setattr(sys, "argv", shlex.split(f"{base_argv} {extra}"))
         args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
         set_default_diffusion_args(args)
         miles_validate_args(args)
-        assert args.hpsv3_score_type == expected
+        assert (args.hpsv3_score_type, args.hpsv3_prompt_metadata_key) == (expected_type, expected_key)
+
+    monkeypatch.setattr(sys, "argv", shlex.split(f'{base_argv} --hpsv3-prompt-metadata-key "  "'))
+    args = load_fsdp_args(extra_args_provider=get_miles_extra_args_provider())
+    set_default_diffusion_args(args)
+    with pytest.raises(ValueError, match="--hpsv3-prompt-metadata-key must be non-empty"):
+        miles_validate_args(args)

@@ -28,6 +28,7 @@ from .core import AsyncRewardActorPool, record_reward_queue_depth
 _CHECKPOINT_REPO = "hkchengrex/MMAudio"
 _CHECKPOINT_REVISION = "eb13a1a98fdbec91753775c57b074ccdfc60587c"
 _CHECKPOINT_FILENAME = "ext_weights/synchformer_state_dict.pth"
+_SCORE_TYPES = ("neg-offset", "art-paper-style")
 
 _VIDEO_FPS = 25
 _FRAME_SIZE = 224
@@ -139,10 +140,23 @@ class DesyncScorer(torch.nn.Module):
         return sum(offsets) / len(offsets)
 
 
+def desync_reward_from_offset(mean_abs_offset: float, score_type: str = "neg-offset") -> float:
+    """Convert mean absolute offset (seconds, >= 0) to a higher-is-better reward."""
+    if score_type == "neg-offset":
+        return -mean_abs_offset
+    if score_type == "art-paper-style":
+        return 1.0 / (1.0 + mean_abs_offset)
+    raise ValueError(f"Unknown --desync-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
+
+
 class DesyncRewardActor:
     required_media = frozenset({"visual", "audio"})
+    score_type: str = "neg-offset"
 
-    def __init__(self, **scorer_kwargs) -> None:
+    def __init__(self, *, score_type: str = "neg-offset", **scorer_kwargs) -> None:
+        if score_type not in _SCORE_TYPES:
+            raise ValueError(f"Unknown --desync-score-type {score_type!r}; expected one of {_SCORE_TYPES}")
+        self.score_type = score_type
         use_cuda = bool(ray.get_gpu_ids()) and torch.cuda.is_available()
         if use_cuda:
             torch.cuda.set_device(0)
@@ -150,7 +164,7 @@ class DesyncRewardActor:
 
     def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[float]:
         # no-text metric: prompts go unused
-        return [-self.scorer(output) for output in outputs]
+        return [desync_reward_from_offset(self.scorer(output), self.score_type) for output in outputs]
 
 
 class AsyncDesyncPool(AsyncRewardActorPool, metaclass=SingletonMeta):
@@ -160,7 +174,10 @@ class AsyncDesyncPool(AsyncRewardActorPool, metaclass=SingletonMeta):
         super().__init__(
             args=args,
             actor_cls=DesyncRewardActor,
-            actor_kwargs={"checkpoint_path": args.desync_checkpoint_path},
+            actor_kwargs={
+                "checkpoint_path": args.desync_checkpoint_path,
+                "score_type": args.desync_score_type,
+            },
             num_workers=args.desync_num_workers,
             batch_size=args.desync_batch_size,
             num_gpus_per_worker=args.desync_num_gpus_per_worker,
