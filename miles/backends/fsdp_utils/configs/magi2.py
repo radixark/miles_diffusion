@@ -76,6 +76,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             raise ValueError(
                 "--magi2-retain-expert-layers requires 1..36 routed layers with fast replay and no layer checkpoints"
             )
+        if getattr(args, "magi2_unmerged_lora", False) and not getattr(args, "magi2_factored_lora_grad", False):
+            raise ValueError("--magi2-unmerged-lora requires --magi2-factored-lora-grad")
         if getattr(args, "magi2_split_lora_grad", False):
             if getattr(args, "magi2_factored_lora_grad", False):
                 raise ValueError("--magi2-split-lora-grad and --magi2-factored-lora-grad are mutually exclusive")
@@ -132,6 +134,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
         self.retain_expert_layers = getattr(args, "magi2_retain_expert_layers", 0)
         self.factored_lora_grad = getattr(args, "magi2_factored_lora_grad", False)
         self.split_lora_grad = getattr(args, "magi2_split_lora_grad", False)
+        self.unmerged_lora = getattr(args, "magi2_unmerged_lora", False)
         self.cache_frozen_experts = getattr(args, "magi2_cache_frozen_experts", False)
 
     def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
@@ -155,6 +158,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
                     module.fast_replay = True
                 if isinstance(module, ModalityLinear):
                     module.factored_lora_grad = self.factored_lora_grad
+                    module.unmerged_lora = self.unmerged_lora
                     module.split_lora_grad = self.split_lora_grad
 
     def prepare_cond_kwargs(self, cond: CondKwargs | None, device: torch.device) -> dict:

@@ -314,6 +314,41 @@ def test_split_lora_gradient_with_fp32_adapters(counts, dims):
                 assert torch.count_nonzero(actual) == 0
 
 
+@pytest.mark.parametrize("counts", [(17,), (9, 5, 3), (0, 17, 0)])
+@pytest.mark.parametrize("needs_dx", [False, True])
+def test_unmerged_attention_matches_double_without_building_a_weight(monkeypatch, counts, needs_dx):
+    from miles.backends.fsdp_utils.models.native.magi2 import adapter_merge, modeling
+
+    def reject_merge(*args):
+        pytest.fail("Unmerged attention must never build a dense LoRA weight")
+
+    monkeypatch.setattr(adapter_merge, "merge_attention", reject_merge)
+    monkeypatch.setattr(modeling, "merge", reject_merge)
+    torch.manual_seed(713)
+
+    # Powers of two keep the intermediates exact in FP32. BF16 rounding the weight early changes the answer.
+    def draw(*shape):
+        return torch.randint(-3, 4, shape, device="cuda").float()
+
+    layer = modeling.ModalityLinear(64, 80, len(counts)).cuda().bfloat16().requires_grad_(False)
+    layer.weight.copy_(draw(*layer.weight.shape))
+    layer.fast_replay = layer.factored_lora_grad = layer.unmerged_lora = True
+    layer.lora_scaling = 2
+    layer.lora_A_weight = a = torch.nn.Parameter(draw(len(counts), 16, 64) / 64)
+    layer.lora_B_weight = b = torch.nn.Parameter(draw(len(counts), 80, 16) / 64)
+    inputs = draw(sum(counts), 64).bfloat16().requires_grad_(needs_dx)
+    grad = draw(sum(counts), 80).bfloat16()
+    outputs = layer(inputs, counts)
+    params = (a, b, inputs) if needs_dx else (a, b)
+    gradients = torch.autograd.grad(outputs, params, grad)
+    weights = layer.weight.view(len(counts), 80, 64).double() + 2 * (b.double() @ a.double())
+    reference = torch.cat([rows @ w.T for rows, w in zip(inputs.double().split(counts), weights, strict=True)])
+    assert outputs.dtype == torch.bfloat16 and torch.equal(outputs, reference.bfloat16())
+    expected = torch.autograd.grad(reference, params, grad.double())
+    for actual, target in zip(gradients, expected, strict=True):
+        assert actual.dtype == target.dtype and torch.equal(actual, target)
+
+
 @pytest.mark.parametrize("counts", [(127,), (56, 42, 29), (0, 127, 0)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_rank16_adapter_gradients(counts, dtype):

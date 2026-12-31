@@ -1,4 +1,4 @@
-"""Optional MAGI-2 LoRA gradient paths. Both keep the merged weight for forward and input gradients.
+"""MAGI-2 rank-16 attention LoRA projections and gradients.
 
 Factored mode contracts through the rank dimension. Split mode keeps the full BF16 weight
 gradient and splits the adapter factors into two BF16 tensors for the last two products.
@@ -32,17 +32,30 @@ def _split_product(x, factor):
     return first + second
 
 
+def _project_unmerged(rows, weight, down, up):
+    """Add the rank-16 branch to the BF16 GEMM accumulator before rounding the output once."""
+    base_output = torch.mm(rows, weight.T, out_dtype=torch.float32)
+    projected = F.linear(rows.float(), down.float())
+    return base_output.addmm_(projected, up.float().T, alpha=2.0).bfloat16()
+
+
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, merged, a, b, split):
+    def forward(ctx, x, weight, a, b, split, unmerged):
         ctx.split = split
-        ctx.save_for_backward(x, merged, a, b)
-        return F.linear(x, merged)
+        ctx.unmerged = unmerged
+        ctx.save_for_backward(x, weight, a, b)
+        if unmerged:
+            return _project_unmerged(x, weight, a, b)
+        return F.linear(x, weight)
 
     @staticmethod
     def backward(ctx, grad):
-        x, merged, a, b = ctx.saved_tensors
-        dx = grad @ merged if ctx.needs_input_grad[0] else None
+        x, weight, a, b = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[0]:
+            # dX = G W + 2 (G B) A. The frozen base alone would omit the adapter's input gradient.
+            dx = _project_unmerged(grad, weight.T, b.T, a.T) if ctx.unmerged else grad @ weight
         if ctx.split:
             dw = grad.T @ x
             da = 2.0 * _split_product(dw.T, b).T
@@ -63,11 +76,11 @@ class _Projection(torch.autograd.Function):
         else:
             da = 2.0 * _contract(grad, x, b)
             db = 2.0 * _contract(x, grad, a.T).T
-        return dx, None, da.to(a.dtype), db.to(b.dtype), None
+        return dx, None, da.to(a.dtype), db.to(b.dtype), None, None
 
 
-def project(x, base, a, b, counts, *, split=False):
-    """Forward uses the same BF16 weight and FP32 rank-16 merge as the regular fast path."""
+def project(x, base, a, b, counts, *, split=False, unmerged=False):
+    """Use the same projection policy for forward and dX, including absent modalities."""
     if (
         base.requires_grad
         or base.dtype != torch.bfloat16
@@ -76,16 +89,18 @@ def project(x, base, a, b, counts, *, split=False):
         or a.dtype not in (torch.bfloat16, torch.float32)
     ):
         raise ValueError("Expected a frozen BF16 base and BF16 or FP32 LoRA factors")
-    from .adapter_merge import merge_attention
+    weights = base
+    if not unmerged:
+        from .adapter_merge import merge_attention
 
-    with torch.no_grad():
-        merged = merge_attention(base, a, b)
+        with torch.no_grad():
+            weights = merge_attention(base, a, b)
     if len(base) == 1:
-        return _Projection.apply(x, merged[0], a[0], b[0], split)
+        return _Projection.apply(x, weights[0], a[0], b[0], split, unmerged)
     # UnbindBackward inserts zero gradients for modes that are absent on this rank.
     parts = [
-        _Projection.apply(rows, w, ai, bi, split)
-        for rows, w, ai, bi in zip(x.split(counts), merged.unbind(), a.unbind(), b.unbind(), strict=True)
+        _Projection.apply(rows, w, ai, bi, split, unmerged)
+        for rows, w, ai, bi in zip(x.split(counts), weights.unbind(), a.unbind(), b.unbind(), strict=True)
         if len(rows)
     ]
     return torch.cat(parts) if len(parts) > 1 else parts[0]

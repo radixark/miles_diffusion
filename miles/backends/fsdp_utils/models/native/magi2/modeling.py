@@ -111,6 +111,7 @@ class ModalityLinear(Adapted):
 
     fast_replay = False
     factored_lora_grad = False
+    unmerged_lora = False
     split_lora_grad = False
 
     def __init__(self, in_features: int, out_features: int, num_modalities: int = 1):
@@ -137,7 +138,9 @@ class ModalityLinear(Adapted):
                 if self.factored_lora_grad or self.split_lora_grad:
                     from .adapter_gradient import project
 
-                    return project(x, by_mode, a, b, rows_per_modality, split=self.split_lora_grad)
+                    return project(
+                        x, by_mode, a, b, rows_per_modality, split=self.split_lora_grad, unmerged=self.unmerged_lora
+                    )
                 from .adapter_merge import merge_attention
 
                 weight = merge_attention(by_mode, a, b)
