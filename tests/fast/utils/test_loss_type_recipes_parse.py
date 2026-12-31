@@ -526,8 +526,8 @@ def test_stream_mode_and_filter_policy_validation(parse):
         parse(ARGV_BY_LOSS_TYPE["nft"] + dyn_filter + " --stream-filter-policy any")
 
 
-def test_h3_t2va_accepts_multistream_nft_and_art_and_ref2va_rejects_them(monkeypatch):
-    """H3 t2va opts into multistream NFT and ART while H3 ref2va keeps its Flow-GRPO / DMD2 restriction."""
+def test_h3_t2va_accepts_multistream_nft_and_art_and_ref2va_accepts_only_policy_loss_art_and_dmd2(monkeypatch):
+    """H3 t2va opts into multistream NFT and ART; H3 ref2va trains under Flow-GRPO, ART or DMD2 and rejects NFT."""
 
     def run_real(argv: str) -> Namespace:
         monkeypatch.setattr(sys, "argv", shlex.split(argv))
@@ -569,14 +569,15 @@ def test_h3_t2va_accepts_multistream_nft_and_art_and_ref2va_rejects_them(monkeyp
     )
     assert tuple(view.name for view in art_args.stream_views) == ("visual", "audio")
 
-    with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
-        run_real(
-            h3_art
-            + " --diffusion-task ref2va --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
-            + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
-        )
+    # Ref2VA's reference rows ride in the rollout cond, which ART prepares through Flow-GRPO's hook
+    ref2va_art_args = run_real(
+        h3_art
+        + " --diffusion-task ref2va --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
+        + " --fsdp-supervised-streams visual,audio --stream-mode separate --rm-type visual=pickscore,audio=clap"
+    )
+    assert tuple(view.name for view in ref2va_art_args.stream_views) == ("visual", "audio")
 
-    with pytest.raises(ValueError, match="H3 Ref2VA rollouts train under --loss-type policy_loss"):
+    with pytest.raises(ValueError, match=r"H3 Ref2VA rollouts train under --loss-type policy_loss \(Flow-GRPO\), art"):
         run_real(
             h3_base
             + " --diffusion-task ref2va --hf-checkpoint-component transformer=transformer_ref --sglang-model-variant ref2va"
