@@ -33,6 +33,25 @@ def test_every_row_goes_through_its_own_expert():
         assert torch.equal(parameter.grad.flatten(1).any(dim=1), rows_per_expert > 0)
 
 
+def test_ep8_weighted_sum_preserves_choice_order_and_both_gradients():
+    from miles.backends.fsdp_utils.models.native.magi2.head_parallel import _WeightedSum
+
+    torch.manual_seed(124)
+    scores = torch.randn(314, 8, device="cuda", requires_grad=True)
+    values = torch.randn(scores.numel(), 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    by_expert = torch.randperm(scores.numel(), device="cuda")
+    by_choice = by_expert.argsort()
+    ordered = (values.float() * scores.flatten()[by_expert, None])[by_choice].view(len(scores), 8, 512)
+    ref = sum(ordered.unbind(1)).bfloat16()
+    out = _WeightedSum.apply(values, scores, by_expert, by_choice)
+    dy = torch.randn_like(out)
+    assert torch.equal(out, ref)
+    expected = torch.autograd.grad(ref, (values, scores), dy)
+    actual = torch.autograd.grad(out, (values, scores), dy)
+    for a, b in zip(expected, actual, strict=True):
+        assert torch.equal(a, b)
+
+
 def test_checkpoint_does_not_replay_retained_projection():
     from torch.utils.checkpoint import checkpoint
 

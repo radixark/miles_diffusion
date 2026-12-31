@@ -319,6 +319,8 @@ class Experts(StackedExperts, Adapted):
 class MultiHeadMoE(nn.Module):
     """Splits each row into heads, and runs every head's part through its own routed experts."""
 
+    fast_replay = False
+
     def __init__(
         self, dim: int, num_heads: int, experts_per_head: int, top_k: int, route_scale: float, intermediate: int
     ):
@@ -330,7 +332,15 @@ class MultiHeadMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         by_head = x.unflatten(-1, (self.num_heads, -1))
         expert_ids, weights = self.router(by_head)
-        return run_experts(by_head.flatten(0, 1), expert_ids, weights, self.experts).view_as(x)
+        rows = by_head.flatten(0, 1)
+        if self.fast_replay:
+            from .frozen_experts import retain_once
+            from .head_parallel import run_by_head
+
+            if self.num_heads != 16 or self.router.experts_per_head != 256:
+                raise ValueError("Direct EP8 exchange requires 16 heads with 256 experts each")
+            return retain_once(self, run_by_head, rows, expert_ids, weights, self.experts).view_as(x)
+        return run_experts(rows, expert_ids, weights, self.experts).view_as(x)
 
 
 class MoEMLP(nn.Module):
