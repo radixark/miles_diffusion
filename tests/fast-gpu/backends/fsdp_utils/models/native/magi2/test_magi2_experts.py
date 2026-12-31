@@ -434,5 +434,31 @@ def test_stream_projection_matches_full_precision_reductions(rows):
     assert torch.equal(torch.autograd.grad(actual, x, g)[0], dx)
 
 
+@pytest.mark.parametrize("n", [4096, 4503, 4504])
+def test_four_stream_joint_derivatives_match_separate_kernels(n):
+    from miles.backends.fsdp_utils.models.native.magi2.branch_gradients import input_grads, output_grads
+    from miles.backends.fsdp_utils.models.native.magi2.normalization import _row_dot
+    from miles.backends.fsdp_utils.models.native.magi2.residual import _combine, _joined, _reduce
+    from miles.backends.fsdp_utils.models.native.magi2.stream_gradients import stream_weight_grads
+
+    torch.manual_seed(815)
+    g = torch.randn(n, 4, 6144, device="cuda", dtype=torch.bfloat16)
+    if not _joined(g):
+        pytest.skip("Joint derivatives require SM103")
+    assert not _joined(g[:4095])
+    x = torch.randn_like(g)
+    h = torch.randn_like(g[:, 0].contiguous())
+    w = torch.randn(n, 4, device="cuda")
+    mix = torch.randn(n, 4, 4, device="cuda")
+    dx, dp, dm = input_grads(x, g, h, w, mix)
+    assert torch.equal(dx, _combine(g, w, mix, h, True))
+    expected_pre, expected_mix = stream_weight_grads(x, h, g)
+    assert torch.equal(dp, expected_pre)
+    assert torch.equal(dm, expected_mix)
+    db, dpost = output_grads(g, h, w)
+    assert torch.equal(db, _reduce(g, w))
+    assert torch.equal(dpost, _row_dot(g, h, group=4).view_as(w))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

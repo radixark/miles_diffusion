@@ -50,6 +50,15 @@ def _reduce(x, w):
     return h
 
 
+def _joined(g):
+    return (
+        4096 <= len(g) <= 65535
+        and g.is_cuda
+        and torch.cuda.get_device_capability(g.device) == (10, 3)
+        and hasattr(torch.cuda, "_compile_kernel")
+    )
+
+
 class _BranchInput(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, pre, mix):
@@ -68,6 +77,10 @@ class _BranchInput(torch.autograd.Function):
             dx = torch.bmm(mix.mT, dy) + pre[..., None] * dh[:, None]
             return dx.bfloat16(), torch.bmm(dh[:, None], xt)[:, 0], torch.bmm(dy, xt)
         dh = dh.contiguous()
+        if _joined(g):
+            from .branch_gradients import input_grads
+
+            return input_grads(x, g, dh, pre, mix)
         dx = _combine(g, pre, mix, dh, True)
         dpre, dmix = stream_weight_grads(x, dh, g)
         return dx, dpre, dmix
@@ -91,6 +104,11 @@ class _BranchOutput(torch.autograd.Function):
             dy = g.float()
             db = (dy * post[..., None]).sum(1).bfloat16()
             dp = (dy * branch.float()[:, None]).sum(2) if ctx.needs_input_grad[1] else None
+            return g, dp, None, db
+        if ctx.needs_input_grad[1] and _joined(g):
+            from .branch_gradients import output_grads
+
+            db, dp = output_grads(g, branch, post)
             return g, dp, None, db
         db = _reduce(g, post)
         dp = _row_dot(g, branch, group=4).view_as(post) if ctx.needs_input_grad[1] else None
