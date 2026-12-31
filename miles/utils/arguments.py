@@ -2040,6 +2040,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
             )
             parser.add_argument(
+                "--clap-text-key",
+                type=str,
+                default="audio_caption",
+                help="Key in each prompt row's --metadata-key dict of the text CLAP compares the waveform with: a "
+                "description of the non-speech sound alone (T2AV-Compass's audio_prompt). Every row CLAP scores "
+                "carries it; the prompt itself is never used, as it mostly describes the picture.",
+            )
+            parser.add_argument(
                 "--dover-num-workers",
                 type=int,
                 default=1,

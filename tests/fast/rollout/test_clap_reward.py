@@ -3,18 +3,19 @@
 Mental model (one audio-video sample, 48 kHz model, 10 s window):
 
     sample.generated_media (audio [C, L] at audio_sample_rate)        a StoredTensor with the output store on
-        -> clap_rm                      : one GeneratedMedia + prompt per sample to the pool
+        -> clap_rm                      : one GeneratedMedia + metadata[--clap-text-key] per sample to the pool
         -> AsyncRewardActorPool         : requires audio, sends no video
         -> ClapRewardActor.score_batch  : mono -> 48 kHz -> windows that cover the clip -> mean over windows
         -> ClapScorer                   : cosine(text embedding, audio embedding)
 
 Covered: channels are averaged and the clip resampled to the model's rate (1); a clip that fits the window is
 scored whole, a longer one on evenly spaced full windows from its start to its end (2); the actor scores each
-window with its clip's prompt at the clip's own sample rate and averages them per clip (3); the scorer marks no
-window as longer and cuts the prompt at 77 tokens (4); clap_rm hands each sample's media and prompt to its pool
-and records its backlog (5); the CLAP pool refuses a sample without a waveform and sends the actor no video (6);
-batched_async_rm takes the clap fast path (7); weighted_mixture_rm accepts clap (8); an audio-video command line
-parses with the CLAP defaults (9), and colocated CLAP workers are checked like the other pools' (10).
+window with its clip's text at the clip's own sample rate and averages them per clip (3); the scorer marks no
+window as longer and cuts the text at 77 tokens (4); clap_rm hands each sample's media and its row's metadata
+sound description (--clap-text-key) to its pool and records its backlog (5), refusing a row without one (6);
+the CLAP pool refuses a sample without a waveform and sends the actor no video (7); batched_async_rm takes the
+clap fast path (8); weighted_mixture_rm accepts clap (9); an audio-video command line parses with the CLAP
+defaults (10), and colocated CLAP workers are checked like the other pools' (11).
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -124,17 +125,34 @@ def test_scorer_marks_no_window_as_longer_and_cuts_the_prompt():
 
 
 @pytest.mark.asyncio
-async def test_clap_rm_hands_each_samples_media_and_prompt_to_its_pool(monkeypatch):
+async def test_clap_rm_hands_each_samples_media_and_its_rows_sound_description_to_its_pool(monkeypatch):
+    """An audio-video prompt mostly describes the picture, and CLAP reads only its first 77 tokens."""
     pool = AsyncMock()
     pool.score.return_value = ([0.4], 3)
     monkeypatch.setattr(clap_module, "AsyncClapPool", lambda args: pool)
-    sample = Sample(prompt="rain on a tin roof", generated_audio=_STEREO, audio_sample_rate=24_000)
+    sample = Sample(
+        prompt="A man in a grey coat walks down a wet street at night. The sound of rain accompanies the action.",
+        metadata={"audio_caption": "The sound of rain accompanies the action."},
+        generated_audio=_STEREO,
+        audio_sample_rate=24_000,
+    )
 
-    assert await clap_module.clap_rm(Namespace(), [sample]) == [0.4]
-    ((output,), prompts), _ = pool.score.await_args
+    assert await clap_module.clap_rm(Namespace(clap_text_key="audio_caption"), [sample]) == [0.4]
+    ((output,), texts), _ = pool.score.await_args
     assert output.audio is _STEREO and output.audio_sample_rate == 24_000
-    assert prompts == ["rain on a tin roof"]
+    assert texts == ["The sound of rain accompanies the action."]
     assert sample.reward_max_queue_depth == {"clap": 3.0}
+    sample.metadata = {"sound": "rain on a tin roof"}
+    assert clap_module.clap_text(Namespace(clap_text_key="sound"), sample) == "rain on a tin roof"
+
+
+@pytest.mark.parametrize("metadata", [{}, {"audio_caption": " "}, None])
+def test_a_row_without_a_sound_description_is_refused(metadata):
+    """Falling back to the prompt would score that row on its picture description."""
+    sample = Sample(prompt="a quiet library", metadata=metadata)
+
+    with pytest.raises(ValueError, match="leave CLAP out of its metadata.rm_type"):
+        clap_module.clap_text(Namespace(clap_text_key="audio_caption"), sample)
 
 
 @pytest.mark.asyncio
@@ -206,6 +224,7 @@ def test_an_audio_video_command_line_parses_with_the_clap_defaults(monkeypatch):
     args = _parse(monkeypatch, "")
 
     assert args.clap_model_path == "laion/larger_clap_general"
+    assert args.clap_text_key == "audio_caption"
     assert (args.clap_num_workers, args.clap_batch_size, args.clap_reward_colocate) == (1, 8, False)
 
 

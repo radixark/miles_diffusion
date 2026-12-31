@@ -358,7 +358,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--clap-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--clap-reward-colocate` | flag | off | Seats `--clap-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--clap-batch-size` | int | `8` | |
-| `--clap-model-path` | str | `laion/larger_clap_general` | CLAP checkpoint (transformers `ClapModel`) for `--rm-type clap`, which scores the rollout's waveform against its prompt. |
+| `--clap-model-path` | str | `laion/larger_clap_general` | CLAP checkpoint (transformers `ClapModel`) for `--rm-type clap`, which scores the rollout's waveform against a text. |
+| `--clap-text-key` | str | `audio_caption` | Key in each prompt row's metadata of the text CLAP compares the waveform with, a description of the non-speech sound alone; every row CLAP scores carries it, and the prompt is never used. |
 | `--dover-num-workers` | int | `1` | |
 | `--dover-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--dover-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |

@@ -28,6 +28,9 @@ MAGI-2 numbers all of a request's references in one row: ref_1, ref_2, ref_3, th
 A sample whose prompt cites a reference it does not carry is left out: at the pinned revision these are the 32
 samples citing @Audio1, a voice reference the release has no files for.
 
+A row whose prompt describes music or other non-speech sound carries it in metadata.audio_caption, the text
+the clap reward scores the soundtrack against (its default --clap-text-key); at the pinned revision 234 of the 350 samples do.
+
 The split is fixed: within each board, sorted sample ids are shuffled with SEED and the first EVAL_FRACTION of them
 are held out. Eval rows take the boards in turn, so the first 16 rows hold 4 of each board.
 """
@@ -46,6 +49,19 @@ SEED = 0
 IMAGE_KEYS = ("image_1", "image_2", "image_3")
 VIDEO_KEY = "reference_video_1"
 HANDLE = re.compile(r"@(Image|Video|Audio)(\d+)")
+SENTENCE_BREAK = re.compile(r'(?<=[.!?"])\s+(?=[A-Z@])')
+# The benchmark's prompts are templated: music as "A piano music track supports the setting." and other sound as
+# "The sound of footsteps accompanies the action."; speech ("@Image1 says, ...") is left to the picture rewards.
+SOUND_SENTENCE = re.compile(r"^(?:(?:An?|The)\b[^.]*\btrack supports\b|The sound of\b)")
+
+
+def audio_caption(prompt: str) -> str | None:
+    """The prompt's music and sound-effect sentences, its non-speech sound alone; None when it describes none.
+
+    A reference handle in them reads "the subject": CLAP has never seen the benchmark's or H3's handles.
+    """
+    sentences = [sentence for sentence in SENTENCE_BREAK.split(prompt) if SOUND_SENTENCE.match(sentence)]
+    return HANDLE.sub("the subject", " ".join(sentences)) if sentences else None
 
 
 def convert(sample: dict, dataset_dir_from_output: str, model: str = "h3") -> dict | None:
@@ -66,10 +82,13 @@ def convert(sample: dict, dataset_dir_from_output: str, model: str = "h3") -> di
     cited = {kind + slot for kind, slot in HANDLE.findall(sample["prompt"])}
     if not cited <= tags.keys():
         return None
+    metadata = {"source": "MultiRef-Compass", "sample_id": sample["sample_id"], "board": sample["board"]}
+    if caption := audio_caption(sample["prompt"]):
+        metadata["audio_caption"] = caption
     return {
         "input": HANDLE.sub(lambda match: tags[match.group(1) + match.group(2)], sample["prompt"]),
         "conditions": conditions,
-        "metadata": {"source": "MultiRef-Compass", "sample_id": sample["sample_id"], "board": sample["board"]},
+        "metadata": metadata,
     }
 
 
@@ -105,6 +124,10 @@ def main() -> None:
         "samples": len(samples),
         "rows": {
             split: dict(collections.Counter(row["metadata"]["board"] for row in rows))
+            for split, rows in (("train", train_rows), ("eval", eval_rows))
+        },
+        "rows_with_audio_caption": {
+            split: sum("audio_caption" in row["metadata"] for row in rows)
             for split, rows in (("train", train_rows), ("eval", eval_rows))
         },
         "dropped": dropped,

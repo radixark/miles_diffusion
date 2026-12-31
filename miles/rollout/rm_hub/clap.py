@@ -1,8 +1,12 @@
 """CLAP reward: text-audio similarity for rollouts that return a waveform (LTX audio-video, H3 t2va).
 
-The score is the cosine similarity between CLAP's prompt and audio embeddings, the usual "CLAP score". It is
+The score is the cosine similarity between CLAP's text and audio embeddings, the usual "CLAP score". It is
 the audio counterpart of PickScore: the video rewards only see frames, so with them alone the audio stream's
 advantage comes from the picture.
+
+The text is a description of the non-speech sound alone, from the prompt row's metadata (``--clap-text-key``), as
+T2AV-Compass scores CLAP with its audio_prompt; never the prompt, which mostly describes the picture and runs past
+the 77 tokens CLAP reads.
 """
 
 from __future__ import annotations
@@ -131,9 +135,23 @@ class AsyncClapPool(AsyncRewardActorPool, metaclass=SingletonMeta):
         )
 
 
+def clap_text(args, sample: Sample) -> str:
+    """The text the sample's waveform is compared with: its row's ``metadata[--clap-text-key]``."""
+    text = sample.metadata.get(args.clap_text_key) if isinstance(sample.metadata, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(
+            f"the clap reward reads each prompt row's --metadata-key {args.clap_text_key!r} (--clap-text-key), a "
+            f"description of its non-speech sound; got {sample.metadata} for {sample.prompt!r}. A row that describes "
+            "no such sound has nothing for CLAP to compare with: leave CLAP out of its metadata.rm_type"
+        )
+    return text
+
+
 async def clap_rm(args, samples: Sequence[Sample]) -> list[float]:
     pool = AsyncClapPool(args)
     # the pool refuses a sample without a waveform, so a model that returns no audio fails here
-    scores, max_queue_depth = await pool.score([s.generated_media for s in samples], [s.prompt for s in samples])
+    scores, max_queue_depth = await pool.score(
+        [s.generated_media for s in samples], [clap_text(args, s) for s in samples]
+    )
     record_reward_queue_depth(samples, "clap", max_queue_depth)
     return scores
