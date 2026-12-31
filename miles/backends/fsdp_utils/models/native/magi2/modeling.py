@@ -441,9 +441,14 @@ class HyperConnection(nn.Module):
         del features
         pre, post, mix = logits.split((n, n, n * n), dim=-1)
         mix = mix.unflatten(-1, (n, n)).softmax(dim=-1) + self.EPS
-        for _ in range(self.SINKHORN_ITERATIONS):
-            mix = mix / (mix.sum(dim=-2, keepdim=True) + self.EPS)
-            mix = mix / (mix.sum(dim=-1, keepdim=True) + self.EPS)
+        if self.fast_replay and n == 4 and self.SINKHORN_ITERATIONS == 20 and self.EPS == 1e-12:
+            from .sinkhorn import NormalizeMix
+
+            mix = NormalizeMix.apply(mix)
+        else:
+            for _ in range(self.SINKHORN_ITERATIONS):
+                mix = mix / (mix.sum(dim=-2, keepdim=True) + self.EPS)
+                mix = mix / (mix.sum(dim=-1, keepdim=True) + self.EPS)
 
         def rounded(weights):
             return weights.to(HIDDEN_DTYPE).to(WIDE_DTYPE)

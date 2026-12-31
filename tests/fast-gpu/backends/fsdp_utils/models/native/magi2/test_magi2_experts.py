@@ -182,5 +182,21 @@ def test_attention_head_scale_matches_eager(heads):
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize(("n", "scale"), [(4503, 1.0), (4504, 0.2), (5076, 8.0)])
+def test_magi2_sinkhorn_preserves_both_sum_orders(n, scale):
+    from miles.backends.fsdp_utils.models.native.magi2.sinkhorn import NormalizeMix
+
+    torch.manual_seed(303)
+    x = ((torch.randn(n, 4, 4, device="cuda") * scale).softmax(-1) + 1e-12).requires_grad_()
+    dy = torch.randn_like(x)
+    ref = x
+    for _ in range(20):
+        ref = ref / (ref.sum(-2, keepdim=True) + 1e-12)
+        ref = ref / (ref.sum(-1, keepdim=True) + 1e-12)
+    actual = NormalizeMix.apply(x)
+    torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual, x, dy), torch.autograd.grad(ref, x, dy), atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
