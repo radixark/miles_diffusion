@@ -73,10 +73,10 @@ def frozen_experts(rows, gate_up, down, counts):
         or gate_up.shape[1:] != (4096, 512)
         or down.shape[1:] != (512, 2048)
         or len(counts) >= 1024
-        or not 0 < rows.shape[0] < 2**19
+        or not 0 < rows.shape[0] < 2**20
     ):
         raise ValueError(
-            "Frozen expert cache requires MAGI-2 Base BF16 on CUDA, <1024 local experts and 1..524287 routed rows per rank"
+            "Frozen expert cache requires MAGI-2 Base BF16 on CUDA, <1024 local experts and 1..1048575 routed rows per rank"
         )
     return _ExpertsInputGrad.apply(rows, gate_up, down, counts.cumsum(0).int())
 
