@@ -33,3 +33,54 @@ def select_experts(scores, bias):
     ids = torch.empty_like(out, dtype=torch.long)
     _select[(scores.numel() // 256,)](scores, bias, out, ids, scores.size(1), num_warps=1)
     return ids.gather(-1, out.sort(-1, descending=True).indices)
+
+
+@triton.jit
+def _router_dx(Indices, Weight, Grad, Out, Rows: tl.constexpr):
+    # sigmoid_backward is zero outside top-8. Preserve the increasing expert order of
+    # the dense FP32 contraction, then round just once at the BF16 input boundary.
+    h = tl.program_id(1)
+    row = tl.program_id(0)
+    col = tl.arange(0, 512)
+    acc = tl.full((512,), 0.0, tl.float32)
+    for i in tl.static_range(8):
+        choice = (h * Rows + row) * 8 + i
+        index = tl.load(Indices + choice).to(tl.int32)
+        g = tl.load(Grad + choice)
+        w = tl.load(Weight + (h * 256 + index) * 512 + col)
+        acc = tl.fma(g, w, acc)
+    tl.store(Out + (row * 2 + h) * 512 + col, acc)
+
+
+class _Selected(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, weight, bias):
+        # All 256 experts compete. Bias affects which scores win, never their values.
+        x = rows.view(-1, 2, 512).float().transpose(0, 1)
+        scores = torch.bmm(x, weight.view(2, 256, 512).mT).sigmoid()
+        ids = select_experts(scores, bias)
+        selected = scores.gather(-1, ids)
+        ordered, order = ids.sort(dim=-1)
+        ctx.mark_non_differentiable(ordered, order)
+        ctx.save_for_backward(weight, selected, ordered, order)
+        return selected, ordered, order
+
+    @staticmethod
+    def backward(ctx, grad, _ids, _order):
+        weight, selected, ids, order = ctx.saved_tensors
+        values = torch.ops.aten.sigmoid_backward(grad, selected).gather(-1, order)
+        n = ids.size(1)
+        dx = weight.new_empty(n * 2, 512, dtype=torch.bfloat16)
+        _router_dx[(n, 2)](ids, weight, values, dx, n, num_warps=4, enable_reflect_ftz=False)
+        return dx, None, None
+
+
+def local_choices(rows, router, rank):
+    """Route two complete heads locally. Normalize in score order before sorting by expert id."""
+    weight = router.weight.narrow(0, rank * 512, 512).contiguous()
+    bias = router.expert_bias.narrow(0, rank * 512, 512).contiguous()
+    selected, ids, order = _Selected.apply(rows, weight, bias)
+    weights = torch.nn.functional.normalize(selected, p=1, dim=-1, eps=1e-12) * router.route_scale
+    scores = weights.gather(-1, order)
+    ids = ids + torch.arange(2, device=ids.device)[:, None, None] * 256
+    return ids.transpose(0, 1).reshape(-1, 8), scores.transpose(0, 1).reshape(-1, 8)

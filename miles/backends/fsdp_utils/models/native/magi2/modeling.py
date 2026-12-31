@@ -411,7 +411,7 @@ class MultiHeadMoE(nn.Module):
 
             if self.num_heads != 16 or self.router.experts_per_head != 256:
                 raise ValueError("Direct EP8 exchange requires 16 heads with 256 experts each")
-            return retain_once(self, self._route, x, run_by_head)
+            return retain_once(self, run_by_head, x, self.router, self.experts)
         return self._route(x, run_experts)
 
     def _route(self, x, run):
