@@ -16,14 +16,31 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _activation(X, Y, DY, DX, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr, LUT=None):
+def _activation(
+    X,
+    Y,
+    DY,
+    DX,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    LUT=None,
+    PAIRED: tl.constexpr = False,
+):
     # One tile of one expert row. Both halves are contiguous on the last axis.
     start = tl.program_id(0).to(tl.int64) * BLOCK
     i = start + tl.arange(0, BLOCK)
     j = i + (start // DIM) * DIM
-    bits = tl.load(X + j)
+    if PAIRED:
+        # The fused forward stores adjacent (gate, up) pairs. Split in registers, then
+        # write the gradient as two contiguous halves for the original projection weight.
+        pair = tl.load(X + 2 * start + tl.arange(0, BLOCK * 2))
+        bits, upper = tl.split(tl.reshape(pair, (BLOCK, 2)))
+    else:
+        bits = tl.load(X + j)
+        upper = tl.load(X + j + DIM)
     raw = bits.to(tl.float32)
-    up = tl.load(X + j + DIM).to(tl.float32)
+    up = upper.to(tl.float32)
     gate = tl.minimum(raw, 7.0)
     value = tl.maximum(-7.0, tl.minimum(up, 7.0)) + 1.0
     if LUT is None:
@@ -150,18 +167,18 @@ class _ExpertsInputGrad(torch.autograd.Function):
             raise ValueError("Retained gate/up requires a layer without checkpoint replay")
         if result is not None and result.output is not None:
             return result.output.view_as(x)
-        if quack and not retain_gate_up:
+        if quack:
             from .quack_experts import activated
 
-            h = activated(x, gate_up, offsets)
+            h, z = activated(x, gate_up, offsets, retain=retain_gate_up)
         else:
             z = _project(x, gate_up.mT, offsets, quack)
-            if retain_gate_up:
-                ctx.save_for_backward(None, gate_up, down, offsets, None, by_choice, z)
             h = x.new_empty((x.size(0), 2048))
             _activation[(len(h),)](
                 z, h, None, None, 2048, 2048, False, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
             )
+        if retain_gate_up:
+            ctx.save_for_backward(None, gate_up, down, offsets, None, by_choice, z)
         y = torch._grouped_mm(h, down.mT, offs=offsets[1:] if quack else offsets)
         if result is not None:
             result.output = y.detach()
@@ -170,6 +187,7 @@ class _ExpertsInputGrad(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, gate_up, down, offsets, source, by_choice, z = ctx.saved_tensors
+        paired = ctx.quack and z is not None
         if z is None:
             if source is not None:
                 x = _gather(x, source, ctx.quack)
@@ -181,8 +199,20 @@ class _ExpertsInputGrad(torch.autograd.Function):
 
             lut = gate_table(z, False)
         dz = torch.empty_like(z)
-        _activation[(dh.numel() // 1024,)](
-            z, None, dh, dz, 2048, 1024, True, lut, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
+        block = 512 if paired else 1024
+        _activation[(dh.numel() // block,)](
+            z,
+            None,
+            dh,
+            dz,
+            2048,
+            block,
+            True,
+            lut,
+            paired,
+            num_warps=2,
+            enable_fp_fusion=False,
+            enable_reflect_ftz=False,
         )
         dx = _project(dz, gate_up, offsets, ctx.quack)
         if by_choice is not None:

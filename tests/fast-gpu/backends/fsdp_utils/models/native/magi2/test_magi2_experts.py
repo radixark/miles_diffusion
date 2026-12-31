@@ -380,5 +380,37 @@ def test_quack_experts_match_grouped_mm_with_unequal_expert_counts():
             assert torch.equal(expected, actual)
 
 
+@pytest.mark.parametrize("retain", [True, False])
+def test_quack_saved_pairs_match_raw_bf16_projection(retain):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100/SM103 only")
+    pytest.importorskip("quack.gemm_interface")
+    from miles.backends.fsdp_utils.models.native.magi2.frozen_experts import _activation
+    from miles.backends.fsdp_utils.models.native.magi2.quack_experts import activated, gate_table
+
+    torch.manual_seed(2903)
+    offsets = torch.tensor([0, 1, 1, 256, 769], dtype=torch.int32, device="cuda")
+    x = torch.randn(769, 512, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(4, 4096, 512, device="cuda", dtype=torch.bfloat16) * 0.25
+    z = torch._grouped_mm(x, w.mT, offs=offsets[1:])
+    h, pairs = activated(x, w, offsets, retain=retain)
+    ref = torch.empty_like(h)
+    opts = dict(num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False)
+    _activation[(len(x),)](z, ref, None, None, 2048, 2048, False, **opts)
+    assert torch.equal(h, ref)
+    if not retain:
+        assert pairs is None
+        return
+
+    assert pairs.dtype == torch.bfloat16 and pairs.is_contiguous()
+    assert torch.equal(pairs.view(len(x), 2048, 2).transpose(1, 2), z.view(len(x), 2, 2048))
+    dh = torch.randn_like(h)
+    dz, expected = torch.empty_like(z), torch.empty_like(z)
+    lut = gate_table(z, False)
+    _activation[(dh.numel() // 1024,)](z, None, dh, expected, 2048, 1024, True, lut, **opts)
+    _activation[(dh.numel() // 512,)](pairs, None, dh, dz, 2048, 512, True, lut, True, **opts)
+    assert torch.equal(dz, expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -40,7 +40,7 @@ def _gate_up(acc, table):
 
 
 _GATE_CONFIG = GemmConfig(
-    tile_m=256, tile_n=256, cluster_m=2, cluster_n=1, pingpong=False, device_capacity=10, is_dynamic_persistent=False
+    tile_m=128, tile_n=256, cluster_m=1, cluster_n=1, pingpong=False, device_capacity=10, is_dynamic_persistent=False
 )
 
 
@@ -50,26 +50,28 @@ def gate_table(rows, hidden):
     return table
 
 
-def activated(rows, weight, offsets):
-    """Return only the gated projection. The unactivated 4096-wide tensor is never written to HBM."""
+def activated(rows, weight, offsets, *, retain=False):
+    """Optionally save the interleaved BF16 gate/up pairs in the same epilogue that produces the activation."""
     if torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("Fused MAGI-2 expert projections require SM100 or SM103")
     table = gate_table(rows, True)
     hidden = rows.new_empty(len(rows), 2048)
+    # concat_layout interleaves the columns of B. The raw D output has the same order.
+    pairs = rows.new_empty(len(rows), 4096) if retain else None
     _gate_up(
         rows,
         weight.mT,
         None,
         table=table.data_ptr(),
-        out={"hidden": hidden},
-        store_d=False,
+        out={"hidden": hidden, "D": pairs} if retain else {"hidden": hidden},
+        store_d=retain,
         cu_seqlens_m=offsets,
         config=_GATE_CONFIG,
         tuned=False,
         dynamic_scheduler=False,
         concat_layout=("B",),
     )
-    return hidden
+    return hidden, pairs
 
 
 def project(rows, weight, offsets):
