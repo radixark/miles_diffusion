@@ -211,9 +211,17 @@ class Attention(nn.Module):
         rows_per_modality = order.rows_per_modality
         x = self.pre_norm.branch_input(x, rows_per_modality)
         gate = torch.sigmoid(self.linear_g(x.to(WIDE_DTYPE), rows_per_modality))
+        projected = self.linear_qkv(x, rows_per_modality)
+        group, ring = self.sequence_parallel_groups
+        if self.fast_replay and group is not None and ring is None and dist.get_world_size(group) == 8:
+            from .frozen_experts import retain_once
+            from .head_scale import ScaleHeads
+
+            packed = retain_once(self, self._packed_attention, projected, rope, order, num_valid)
+            out = ScaleHeads.apply(packed, gate, order.to_modality)
+            return self.linear_proj(out.flatten(1), rows_per_modality)
         query, key, value = (
-            part.unflatten(-1, (-1, self.head_dim))
-            for part in self.linear_qkv(x, rows_per_modality).split(self.qkv_sizes, dim=-1)
+            part.unflatten(-1, (-1, self.head_dim)) for part in projected.split(self.qkv_sizes, dim=-1)
         )
         if self.fast_replay:
             from .normalization import rotate
@@ -238,6 +246,22 @@ class Attention(nn.Module):
         else:
             out = (out.to(WIDE_DTYPE) * gate[..., None]).to(HIDDEN_DTYPE)
         return self.linear_proj(out.flatten(1), rows_per_modality)
+
+    def _packed_attention(self, x, rope, order, valid):
+        """Joint SP8 input exchange. Slice away the padded tokens before full attention."""
+        from miles.backends.fsdp_utils.sequence_parallel.attention import _AllToAllSingle
+
+        from .head_scale import attend_with_sinks
+        from .normalization import pack_qkv
+
+        group, _ = self.sequence_parallel_groups
+        projected = pack_qkv(x, self.q_norm, self.k_norm, rope, order)
+        received = _AllToAllSingle.apply(projected, group)
+        q, k, v = received.view(1, -1, 10, 128)[:, :valid].split((8, 1, 1), dim=2)
+        sink = self.sinks.chunk(8)[dist.get_rank(group)]
+        out = attend_with_sinks(q, k, v, sink)
+        padded = F.pad(out, (0, 0, 0, 0, 0, len(x) * 8 - valid))
+        return _AllToAllSingle.apply(padded.view(8, len(x), 8, 128), group)
 
     def _attend_valid_rows(self, query, key, value, num_valid: int) -> torch.Tensor:
         """Padding, the rows after ``num_valid``, neither attends nor is attended to, and gets zeros."""

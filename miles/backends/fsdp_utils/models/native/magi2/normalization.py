@@ -138,7 +138,9 @@ def _rotate(val, cos, sin, idx, BWD: tl.constexpr):
 
 
 @triton.jit
-def _qk(X, W, C, S, ORDER, G, Y, A, B, H: tl.constexpr, STRIDE: tl.constexpr, BWD: tl.constexpr):
+def _qk(
+    X, W, C, S, ORDER, G, Y, A, B, H: tl.constexpr, STRIDE: tl.constexpr, BWD: tl.constexpr, ROWS: tl.constexpr = 0
+):
     bid = tl.program_id(0)
     seq = bid // H
     h = bid % H
@@ -150,16 +152,30 @@ def _qk(X, W, C, S, ORDER, G, Y, A, B, H: tl.constexpr, STRIDE: tl.constexpr, BW
     c = tl.load(C + seq * 48 + j % 48)
     s = tl.load(S + seq * 48 + j % 48)
     r = libdevice.rsqrt(_sum128(x * x) * (1.0 / 128.0) + 1e-6)
+    if ROWS:
+        # At each destination, an eight-head query group shares one K and one V head.
+        if H == 64:
+            dst = ((h // 8 * ROWS + seq) * 10 + h % 8) * 128 + j
+        else:
+            dst = ((h * ROWS + seq) * 10 + 8) * 128 + j
+        back = src * STRIDE + h * 128 + j
+    else:
+        dst = bid * 128 + j
+        back = (src * H + h) * 128 + j
     if BWD:
-        g = tl.load(G + bid * 128 + j).to(tl.float32)
+        g = tl.load(G + dst).to(tl.float32)
         dy = _rotate(g, c, s, j, True) * w
         dr = _sum128(dy * x)
         a = -0.5 * dr * ((r * r) * r) / 128.0
         dx = libdevice.add_rn(libdevice.mul_rn(dy, r), libdevice.mul_rn(2.0 * x, a))
-        tl.store(Y + (src * H + h) * 128 + j, dx)
+        tl.store(Y + back, dx)
+        if ROWS and H == 8:
+            tl.store(Y + back + 1024, tl.load(G + dst + 128))
     else:
         y = _rotate(libdevice.mul_rn(libdevice.mul_rn(x, r), w), c, s, j, False)
-        tl.store(Y + bid * 128 + j, y)
+        tl.store(Y + dst, y)
+        if ROWS and H == 8:
+            tl.store(Y + dst + 128, tl.load(X + back + 1024))
 
 
 class _Rotate(torch.autograd.Function):
@@ -244,3 +260,72 @@ def rotate(x, layer, rope, order):
         raise ValueError("Expected MAGI-2 Base BF16 heads and contiguous FP32 rotary tables")
     bounds = _boundaries(layer, len(x), order.rows_per_modality, 128)
     return _Rotate.apply(x, layer.weight, *rope, order.to_sequence, *bounds)
+
+
+class _Pack(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, q, k, c, s, order, a, b):
+        ctx.save_for_backward(x, q, k, c, s, order)
+        ctx.bounds = a, b
+        packed = x.new_empty(8, len(x), 10, 128)
+        for w, h, offset in ((q, 64, 0), (k, 8, 8192)):
+            _qk[(len(x) * h,)](
+                x[:, offset:],
+                w,
+                c,
+                s,
+                order,
+                None,
+                packed,
+                a,
+                b,
+                h,
+                10240,
+                False,
+                len(x),
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+        return packed
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, q, k, c, s, order = ctx.saved_tensors
+        a, b = ctx.bounds
+        packed = grad.contiguous()
+        out = torch.empty_like(x)
+        for w, h, offset in ((q, 64, 0), (k, 8, 8192)):
+            _qk[(len(x) * h,)](
+                x[:, offset:],
+                w,
+                c,
+                s,
+                order,
+                packed,
+                out[:, offset:],
+                a,
+                b,
+                h,
+                10240,
+                True,
+                len(x),
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+        return out, None, None, None, None, None, None, None
+
+
+def pack_qkv(x, q, k, rope, order):
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.shape[1:] != (10240,)
+        or not x.is_contiguous()
+        or not 0 < len(x) <= 65535
+        or q.num_modalities != k.num_modalities
+        or not all(t.shape == (len(x), 48) and t.dtype == torch.float32 and t.is_contiguous() for t in rope)
+    ):
+        raise ValueError("Expected MAGI-2 Base contiguous BF16 QKV and matching FP32 rotary tables")
+    bounds = _boundaries(q, len(x), order.rows_per_modality, 128)
+    _boundaries(k, len(x), order.rows_per_modality, 128)
+    return _Pack.apply(x, q.weight, k.weight, *rope, order.to_sequence, *bounds)
