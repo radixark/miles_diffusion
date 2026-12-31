@@ -31,7 +31,6 @@ from miles.backends.fsdp_utils.models.diffusers.installed_flash_attn import INST
 from miles.backends.fsdp_utils.models.native_lora import Adapted, merge
 from miles.backends.fsdp_utils.sequence_parallel.attention import usp_attention
 
-
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITIES = 3
 
@@ -258,6 +257,17 @@ class Attention(nn.Module):
             out = run(query[:, :num_queries], key[:, :num_valid], value[:, :num_valid], sinks)
             return F.pad(out, (0, 0, 0, 0, 0, query.shape[1] - num_queries))
 
+        if self.fast_replay and ulysses_group is not None and ring_group is None:
+            from miles.backends.fsdp_utils.sequence_parallel.attention import (
+                ulysses_input_all_to_all,
+                ulysses_output_all_to_all,
+            )
+
+            # MAGI-2 pads to a multiple of SP before sharding. No length collective or device-to-host
+            # synchronization is needed here. attend() still slices away the padding for FA4.
+            q, k, v = (ulysses_input_all_to_all(x[None], ulysses_group) for x in (query, key, value))
+            return ulysses_output_all_to_all(attend(q, k, v), ulysses_group)[0]
+
         return usp_attention(
             *(x[None] for x in (query, key, value)),
             ulysses_group=ulysses_group,
@@ -465,7 +475,6 @@ class HyperConnection(nn.Module):
     def forward(self, streams: torch.Tensor, rows_per_modality: list[int], branch) -> torch.Tensor:
         if self.fast_replay:
             from .frozen_experts import retain_once
-
             from .residual import AddBranch, SplitStreams
 
             pre, post, mix = retain_once(self, self._weights, streams, rows_per_modality)
