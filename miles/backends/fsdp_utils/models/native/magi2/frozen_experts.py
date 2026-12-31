@@ -122,8 +122,8 @@ class _ExpertsInputGrad(torch.autograd.Function):
             return result.output.view_as(x)
         z = torch._grouped_mm(x, gate_up.transpose(1, 2), offs=offsets)
         h = x.new_empty((x.size(0), 2048))
-        _activation[(h.numel() // 1024,)](
-            z, h, None, None, 2048, 1024, False, enable_fp_fusion=False, enable_reflect_ftz=False
+        _activation[(len(h),)](
+            z, h, None, None, 2048, 2048, False, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
         )
         y = torch._grouped_mm(h, down.transpose(1, 2), offs=offsets)
         if result is not None:
@@ -139,7 +139,7 @@ class _ExpertsInputGrad(torch.autograd.Function):
         dh = torch._grouped_mm(dy.contiguous(), down, offs=offsets)
         dz = torch.empty_like(z)
         _activation[(dh.numel() // 1024,)](
-            z, None, dh, dz, 2048, 1024, True, enable_fp_fusion=False, enable_reflect_ftz=False
+            z, None, dh, dz, 2048, 1024, True, num_warps=2, enable_fp_fusion=False, enable_reflect_ftz=False
         )
         dx = torch._grouped_mm(dz, gate_up, offs=offsets)
         if by_choice is not None:
