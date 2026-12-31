@@ -204,5 +204,30 @@ def test_refused_arguments(refused, message):
         Magi2TrainPipelineConfig.validate_args(Namespace(**ACCEPTED | refused))
 
 
+def test_fast_replay_requires_attention_only_ulysses8():
+    args = dict(
+        ACCEPTED,
+        loss_type="sft_loss",
+        use_lora=True,
+        lora_target_modules=["linear_qkv", "linear_proj"],
+        fsdp_flow_shift={"visual": 7.0, "audio": 3.0},
+        fsdp_attention_backend="_flash_4",
+        sequence_parallel_size=8,
+        expert_parallel_size=8,
+        gradient_checkpointing=True,
+        magi2_cache_frozen_experts=True,
+        magi2_fast_replay=True,
+    )
+    Magi2TrainPipelineConfig.validate_args(Namespace(**args))
+    for change in [
+        dict(magi2_cache_frozen_experts=False),
+        dict(lora_target_modules=["shared_down_proj"]),
+        dict(fsdp_attention_backend="_flash_3"),
+        dict(ulysses_degree=2, ring_algorithm="gather"),
+    ]:
+        with pytest.raises(ValueError, match="--magi2-fast-replay"):
+            Magi2TrainPipelineConfig.validate_args(Namespace(**args | change))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

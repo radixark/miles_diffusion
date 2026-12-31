@@ -33,5 +33,28 @@ def test_every_row_goes_through_its_own_expert():
         assert torch.equal(parameter.grad.flatten(1).any(dim=1), rows_per_expert > 0)
 
 
+def test_checkpoint_does_not_replay_retained_projection():
+    from torch.utils.checkpoint import checkpoint
+
+    from miles.backends.fsdp_utils.models.native.magi2.frozen_experts import checkpoint_contexts, retain_once
+
+    layer = torch.nn.Linear(32, 16, device="cuda")
+    x = torch.randn(24, 32, device="cuda", requires_grad=True)
+
+    def step(x):
+        return retain_once(layer, layer, x.sin()).square().sum()
+
+    ref = step(x)
+    grads = torch.autograd.grad(ref, (x, layer.weight, layer.bias))
+    calls = []
+    layer.register_forward_hook(lambda *_: calls.append(1))
+    for _ in range(2):
+        out = checkpoint(step, x, use_reentrant=False, context_fn=checkpoint_contexts)
+        assert torch.equal(ref, out)
+        for actual, expected in zip(torch.autograd.grad(out, (x, layer.weight, layer.bias)), grads, strict=True):
+            assert torch.equal(actual, expected)
+    assert len(calls) == 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

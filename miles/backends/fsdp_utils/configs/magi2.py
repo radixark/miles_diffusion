@@ -9,7 +9,14 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import get_timestep_embedding
 
 from miles.backends.fsdp_utils.models.native.magi2.lora import TARGETS
-from miles.backends.fsdp_utils.models.native.magi2.modeling import TEXT, Experts
+from miles.backends.fsdp_utils.models.native.magi2.modeling import (
+    TEXT,
+    Attention,
+    Experts,
+    HyperConnection,
+    ModalityLinear,
+    MultiHeadMoE,
+)
 from miles.utils.types import CondKwargs
 
 from .train_pipeline_config import TrainPipelineConfig, register_train_pipeline_config
@@ -43,6 +50,15 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             and "experts" not in args.lora_target_modules
         ):
             raise ValueError("--magi2-cache-frozen-experts requires SP8/EP8 checkpointed LoRA SFT with frozen experts")
+        if getattr(args, "magi2_fast_replay", False) and not (
+            getattr(args, "magi2_cache_frozen_experts", False)
+            and args.fsdp_attention_backend == "_flash_4"
+            and args.ulysses_degree in (0, 8)
+            and set(args.lora_target_modules) <= {"linear_qkv", "linear_proj"}
+        ):
+            raise ValueError(
+                "--magi2-fast-replay requires --magi2-cache-frozen-experts, FA4, Ulysses 8 and attention-only LoRA"
+            )
         if args.micro_batch_size != 1:
             raise ValueError("MAGI-2 packs one sample per forward: pass --micro-batch-size 1")
         if (args.diffusion_forward_dtype, args.fsdp_master_dtype) != ("bf16", "fp32"):
@@ -76,6 +92,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
 
     def configure(self, args: Namespace) -> None:
         self.sequence_parallel_size = args.sequence_parallel_size
+        self.fast_replay = getattr(args, "magi2_fast_replay", False)
         self.cache_frozen_experts = getattr(args, "magi2_cache_frozen_experts", False)
 
     def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
@@ -84,6 +101,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             for module in model.modules():
                 if isinstance(module, Experts):
                     module.cache_output = True
+                if self.fast_replay and isinstance(module, (Attention, MultiHeadMoE, ModalityLinear, HyperConnection)):
+                    module.fast_replay = True
 
     def prepare_cond_kwargs(self, cond: CondKwargs | None, device: torch.device) -> dict:
         if cond is None or cond.magi2_packed_sequence is None:

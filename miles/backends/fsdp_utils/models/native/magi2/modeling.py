@@ -100,6 +100,8 @@ class ModalityRMSNorm(nn.Module):
 class ModalityLinear(Adapted):
     """A linear without bias, with one weight per modality or one for all rows, on rows sorted by modality."""
 
+    fast_replay = False
+
     def __init__(self, in_features: int, out_features: int, num_modalities: int = 1):
         super().__init__()
         self.num_modalities = num_modalities
@@ -109,6 +111,13 @@ class ModalityLinear(Adapted):
         return {"weight": (self.num_modalities, self.weight.shape[0] // self.num_modalities, self.weight.shape[1])}
 
     def forward(self, x: torch.Tensor, rows_per_modality: list[int]) -> torch.Tensor:
+        if self.fast_replay and self.lora_scaling is not None:
+            from .frozen_experts import retain_once
+
+            return retain_once(self, self._project, x, rows_per_modality)
+        return self._project(x, rows_per_modality)
+
+    def _project(self, x, rows_per_modality):
         weight = self.weight
         if (adapter := self.adapter("weight")) is not None:
             weight = merge(weight.unflatten(0, (self.num_modalities, -1)), *adapter, self.lora_scaling).flatten(0, 1)
@@ -162,6 +171,8 @@ def _rotate(x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.T
 class Attention(nn.Module):
     """Grouped-query attention over every valid row, with a sink per query head and a sigmoid gate per output head."""
 
+    fast_replay = False
+
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, head_dim: int, num_modalities: int):
         super().__init__()
         self.head_dim = head_dim
@@ -186,7 +197,14 @@ class Attention(nn.Module):
         )
         query = _rotate(self.q_norm(query, rows_per_modality)[order.to_sequence], rope)
         key = _rotate(self.k_norm(key, rows_per_modality)[order.to_sequence], rope)
-        out = self._attend_valid_rows(query, key, value[order.to_sequence], num_valid)[order.to_modality]
+        value = value[order.to_sequence]
+        if self.fast_replay:
+            from .frozen_experts import retain_once
+
+            out = retain_once(self, self._attend_valid_rows, query, key, value, num_valid)
+        else:
+            out = self._attend_valid_rows(query, key, value, num_valid)
+        out = out[order.to_modality]
         return self.linear_proj((out.to(WIDE_DTYPE) * gate[..., None]).to(HIDDEN_DTYPE).flatten(1), rows_per_modality)
 
     def _attend_valid_rows(self, query, key, value, num_valid: int) -> torch.Tensor:

@@ -7,7 +7,7 @@ just that projection, with the FP32 activation derivative fused into one pass ov
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import triton
@@ -43,6 +43,7 @@ def _activation(X, Y, DY, DX, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: 
 class _LayerCache:
     # MAGI-2 has exactly one routed expert block per MoE layer.
     output: torch.Tensor | None = None
+    retained: dict[torch.nn.Module, torch.Tensor] = field(default_factory=dict)
 
 
 _cache: ContextVar[_LayerCache | None] = ContextVar("magi2_expert_result", default=None)
@@ -61,6 +62,24 @@ def checkpoint_contexts():
     """Scope the shared result to this layer's forward and its matching checkpoint replay."""
     cache = _LayerCache()
     return _use_cache(cache), _use_cache(cache)
+
+
+def retain_once(module, fn, *args):
+    """Save this subgraph normally instead of replaying it in the layer checkpoint.
+
+    Each such module runs once per layer. Its first autograd graph owns the saved tensors for backward.
+    Only the detached output is needed to reconstruct downstream operations in the checkpoint replay.
+    Detaching packed tensors avoids a reference cycle with their own autograd nodes.
+    """
+    state = _cache.get()
+    if state is None:
+        return fn(*args)
+    if module in state.retained:
+        return state.retained[module]
+    with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, lambda tensor: tensor):
+        result = fn(*args)
+    state.retained[module] = result.detach().requires_grad_(result.requires_grad)
+    return result
 
 
 def frozen_experts(rows, gate_up, down, counts):

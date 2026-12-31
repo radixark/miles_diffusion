@@ -58,6 +58,8 @@ class FSDPArgs:
     expert_parallel_size: int = 1
     # Reuse the frozen MAGI-2 MoE results during gradient checkpoint replay.
     magi2_cache_frozen_experts: bool = False
+    # Cache full attention and use direct EP8 head exchange during MAGI-2 Base LoRA SFT.
+    magi2_fast_replay: bool = False
     # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
     # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
     expert_fsdp_size: int = 1
