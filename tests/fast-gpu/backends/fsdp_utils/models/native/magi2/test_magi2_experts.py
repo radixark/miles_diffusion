@@ -281,6 +281,33 @@ def test_attention_weight_merge_matches_forward_and_gradients(modes, dtype, dims
         assert torch.equal(left, right)
 
 
+@pytest.mark.parametrize("counts", [(127,), (56, 42, 29), (0, 127, 0)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_rank16_adapter_gradients(counts, dtype):
+    from miles.backends.fsdp_utils.models.native.magi2.adapter_gradient import project
+
+    torch.manual_seed(303)
+    x = torch.randn(sum(counts), 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    base = torch.randn(len(counts), 256, 512, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(len(counts), 16, 512, device="cuda", dtype=dtype, requires_grad=True)
+    b = torch.randn(len(counts), 256, 16, device="cuda", dtype=dtype, requires_grad=True)
+    out = project(x, base, a, b, counts)
+    dy = torch.randn_like(out)
+    dx, da, db = torch.autograd.grad(out, (x, a, b), dy)
+    with torch.no_grad():
+        merged = base.float().baddbmm_(b.float(), a.float(), alpha=2).bfloat16()
+        rows = x.split(counts)
+        grads = dy.split(counts)
+        assert torch.equal(out, torch.cat([u @ w.T for u, w in zip(rows, merged, strict=True)]))
+        assert torch.equal(dx, torch.cat([g @ w for g, w in zip(grads, merged, strict=True)]))
+        dw = torch.stack([g.double().T @ u.double() for g, u in zip(grads, rows, strict=True)])
+        expected = [2 * b.double().mT @ dw, 2 * dw @ a.double().mT]
+        for grad, ref in zip((da, db), expected, strict=True):
+            err = (grad.float() - ref.to(dtype).float()).flatten(1).norm(dim=1)
+            rel = err / ref.flatten(1).norm(dim=1).clamp_min(1e-20)
+            assert (rel < (0.0015 if dtype == torch.bfloat16 else 0.0001)).all(), rel
+
+
 @pytest.mark.parametrize("rows", [4503, 4504])
 def test_top8_keeps_source_order_at_the_cutoff(rows):
     from miles.backends.fsdp_utils.models.native.magi2.select_experts import select_experts

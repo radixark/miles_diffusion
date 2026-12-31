@@ -1,0 +1,58 @@
+"""Contract MAGI-2 attention LoRA gradients through the rank dimension.
+
+Keep the merged weight for both forward and input gradient. Only the two adapter gradients
+change reduction order. An intermediate [tokens, rank] replaces the [out, in] weight gradient.
+"""
+
+import torch
+from torch.nn import functional as F
+
+
+def _contract(x, y, factor):
+    """Compute (x @ factor).T @ y without rounding a full-size weight gradient to BF16."""
+    if factor.dtype == torch.float32:
+        return (x.float() @ factor).T @ y.float()
+
+    projected = torch.mm(x, factor, out_dtype=torch.float32)
+    # Keep two BF16 parts of each projected value and sum their products in FP32.
+    high = projected.bfloat16()
+    low = (projected - high).bfloat16()
+    return torch.mm(high.T, y, out_dtype=torch.float32) + torch.mm(low.T, y, out_dtype=torch.float32)
+
+
+class _Projection(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, merged, a, b):
+        ctx.save_for_backward(x, merged, a, b)
+        return F.linear(x, merged)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, merged, a, b = ctx.saved_tensors
+        dx = grad @ merged if ctx.needs_input_grad[0] else None
+        da = 2.0 * _contract(grad, x, b)
+        db = 2.0 * _contract(x, grad, a.T).T
+        return dx, None, da.to(a.dtype), db.to(b.dtype)
+
+
+def project(x, base, a, b, counts):
+    """Forward uses the same BF16 weight and FP32 rank-16 merge as the regular fast path."""
+    if (
+        base.requires_grad
+        or base.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or a.dtype != b.dtype
+        or a.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise ValueError("Expected a frozen BF16 base and BF16 or FP32 LoRA factors")
+    with torch.no_grad():
+        merged = base.float().baddbmm_(b.float(), a.float(), alpha=2).bfloat16()
+    if len(base) == 1:
+        return _Projection.apply(x, merged[0], a[0], b[0])
+    # UnbindBackward inserts zero gradients for modes that are absent on this rank.
+    parts = [
+        _Projection.apply(rows, w, ai, bi)
+        for rows, w, ai, bi in zip(x.split(counts), merged.unbind(), a.unbind(), b.unbind(), strict=True)
+        if len(rows)
+    ]
+    return torch.cat(parts) if len(parts) > 1 else parts[0]
