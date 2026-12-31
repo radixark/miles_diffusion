@@ -281,6 +281,39 @@ def test_attention_weight_merge_matches_forward_and_gradients(modes, dtype, dims
         assert torch.equal(left, right)
 
 
+@pytest.mark.parametrize("counts", [(4504,), (0, 127, 0), (4312, 135, 56)])
+@pytest.mark.parametrize("dims", [(6144, 10240), (8192, 6144)])
+def test_split_lora_gradient_with_fp32_adapters(counts, dims):
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityLinear
+
+    torch.manual_seed(229)
+    n, m = dims
+    layer = ModalityLinear(n, m, len(counts)).cuda().bfloat16().requires_grad_(False)
+    layer.weight.normal_(0, 0.02)
+    a = torch.nn.Parameter(torch.randn(len(counts), 16, n, device="cuda") * 0.01)
+    b = torch.nn.Parameter(torch.randn(len(counts), m, 16, device="cuda") * 0.001)
+    layer.lora_A_weight = a
+    layer.lora_B_weight = b
+    layer.lora_scaling = 2
+    x = torch.randn(sum(counts), n, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    layer.fast_replay = True
+    ref = layer(x, counts)
+    dy = torch.randn_like(ref)
+    dx, da, db = torch.autograd.grad(ref, (x, a, b), dy)
+    layer.split_lora_grad = True
+    out = layer(x, counts)
+    assert torch.equal(out, ref)
+    gx, ga, gb = torch.autograd.grad(out, (x, a, b), dy)
+    assert torch.equal(gx, dx)
+    for got, expected in ((ga, da), (gb, db)):
+        assert got.dtype == torch.float32
+        for actual, target, rows in zip(got, expected, counts, strict=True):
+            if rows:
+                assert (actual - target).norm() < 5e-5 * target.norm()
+            else:
+                assert torch.count_nonzero(actual) == 0
+
+
 @pytest.mark.parametrize("counts", [(127,), (56, 42, 29), (0, 127, 0)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_rank16_adapter_gradients(counts, dtype):

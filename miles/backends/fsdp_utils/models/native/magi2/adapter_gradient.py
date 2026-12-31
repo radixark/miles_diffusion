@@ -1,7 +1,7 @@
-"""Contract MAGI-2 attention LoRA gradients through the rank dimension.
+"""Optional MAGI-2 LoRA gradient paths. Both keep the merged weight for forward and input gradients.
 
-Keep the merged weight for both forward and input gradient. Only the two adapter gradients
-change reduction order. An intermediate [tokens, rank] replaces the [out, in] weight gradient.
+Factored mode contracts through the rank dimension. Split mode keeps the full BF16 weight
+gradient and splits the adapter factors into two BF16 tensors for the last two products.
 """
 
 import torch
@@ -20,9 +20,22 @@ def _contract(x, y, factor):
     return torch.mm(high.T, y, out_dtype=torch.float32) + torch.mm(low.T, y, out_dtype=torch.float32)
 
 
+def _split_product(x, factor):
+    """Multiply a BF16 weight gradient by a narrow factor. Accumulate both contributions in FP32."""
+    if factor.dtype == torch.bfloat16:
+        return torch.mm(x, factor, out_dtype=torch.float32)
+    high = factor.bfloat16()
+    low = (factor - high).bfloat16()
+    # Share the read of the large weight gradient across both products.
+    packed = torch.cat((high, low), dim=1)
+    first, second = torch.mm(x, packed, out_dtype=torch.float32).chunk(2, dim=1)
+    return first + second
+
+
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, merged, a, b):
+    def forward(ctx, x, merged, a, b, split):
+        ctx.split = split
         ctx.save_for_backward(x, merged, a, b)
         return F.linear(x, merged)
 
@@ -30,12 +43,17 @@ class _Projection(torch.autograd.Function):
     def backward(ctx, grad):
         x, merged, a, b = ctx.saved_tensors
         dx = grad @ merged if ctx.needs_input_grad[0] else None
-        da = 2.0 * _contract(grad, x, b)
-        db = 2.0 * _contract(x, grad, a.T).T
-        return dx, None, da.to(a.dtype), db.to(b.dtype)
+        if ctx.split:
+            dw = grad.T @ x
+            da = 2.0 * _split_product(dw.T, b).T
+            db = 2.0 * _split_product(dw, a.T)
+        else:
+            da = 2.0 * _contract(grad, x, b)
+            db = 2.0 * _contract(x, grad, a.T).T
+        return dx, None, da.to(a.dtype), db.to(b.dtype), None
 
 
-def project(x, base, a, b, counts):
+def project(x, base, a, b, counts, *, split=False):
     """Forward uses the same BF16 weight and FP32 rank-16 merge as the regular fast path."""
     if (
         base.requires_grad
@@ -50,10 +68,10 @@ def project(x, base, a, b, counts):
     with torch.no_grad():
         merged = merge_attention(base, a, b)
     if len(base) == 1:
-        return _Projection.apply(x, merged[0], a[0], b[0])
+        return _Projection.apply(x, merged[0], a[0], b[0], split)
     # UnbindBackward inserts zero gradients for modes that are absent on this rank.
     parts = [
-        _Projection.apply(rows, w, ai, bi)
+        _Projection.apply(rows, w, ai, bi, split)
         for rows, w, ai, bi in zip(x.split(counts), merged.unbind(), a.unbind(), b.unbind(), strict=True)
         if len(rows)
     ]

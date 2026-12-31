@@ -111,6 +111,7 @@ class ModalityLinear(Adapted):
 
     fast_replay = False
     factored_lora_grad = False
+    split_lora_grad = False
 
     def __init__(self, in_features: int, out_features: int, num_modalities: int = 1):
         super().__init__()
@@ -133,10 +134,10 @@ class ModalityLinear(Adapted):
             by_mode = weight.unflatten(0, (self.num_modalities, -1))
             a, b = adapter
             if self.fast_replay and a.size(1) == 16 and self.lora_scaling == 2 and weight.dtype == torch.bfloat16:
-                if self.factored_lora_grad:
+                if self.factored_lora_grad or self.split_lora_grad:
                     from .adapter_gradient import project
 
-                    return project(x, by_mode, a, b, rows_per_modality)
+                    return project(x, by_mode, a, b, rows_per_modality, split=self.split_lora_grad)
                 from .adapter_merge import merge_attention
 
                 weight = merge_attention(by_mode, a, b)

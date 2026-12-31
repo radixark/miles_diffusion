@@ -70,6 +70,8 @@ class FSDPArgs:
     magi2_overlap_shared: bool = False
     # Compute attention LoRA gradients via the rank dimension. Changes adapter-gradient reduction order.
     magi2_factored_lora_grad: bool = False
+    # Keep full BF16 weight gradients and use two BF16 components per FP32 factor for adapter gradients.
+    magi2_split_lora_grad: bool = False
     # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
     # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
     expert_fsdp_size: int = 1

@@ -244,6 +244,16 @@ def test_fast_replay_requires_attention_only_ulysses8():
     for change in [dict(lora_rank=8), dict(lora_alpha=16), dict(magi2_fast_replay=False, gradient_checkpointing=True)]:
         with pytest.raises(ValueError, match="--magi2-factored-lora-grad"):
             Magi2TrainPipelineConfig.validate_args(Namespace(**(factored | change)))
+    split = dict(keep, magi2_split_lora_grad=True, lora_rank=16, lora_alpha=32)
+    Magi2TrainPipelineConfig.validate_args(Namespace(**split))
+    for change in [
+        dict(lora_rank=8),
+        dict(lora_alpha=16),
+        dict(magi2_fast_replay=False, gradient_checkpointing=True),
+        dict(magi2_factored_lora_grad=True),
+    ]:
+        with pytest.raises(ValueError, match="--magi2-split-lora-grad"):
+            Magi2TrainPipelineConfig.validate_args(Namespace(**(split | change)))
     replicated = dict(keep, magi2_replicate_frozen=True)
     Magi2TrainPipelineConfig.validate_args(Namespace(**replicated))
     for change in [dict(offload_train=True), dict(fsdp_frozen_params_in_forward_dtype=False)]:
