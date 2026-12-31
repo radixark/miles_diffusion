@@ -47,6 +47,19 @@ class _Projection(torch.autograd.Function):
             dw = grad.T @ x
             da = 2.0 * _split_product(dw.T, b).T
             db = 2.0 * _split_product(dw, a.T)
+        elif (
+            x.is_cuda
+            and x.dtype == grad.dtype == torch.bfloat16
+            and a.dtype == b.dtype == torch.float32
+            and a.shape == (16, x.size(1))
+            and b.shape == (grad.size(1), 16)
+            and 0 < x.size(0) <= 65536
+            and (x.size(1), grad.size(1)) in ((6144, 10240), (8192, 6144))
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+        ):
+            from .rank16 import factor_gradients
+
+            da, db = factor_gradients(x.contiguous(), grad.contiguous(), a.contiguous(), b.contiguous())
         else:
             da = 2.0 * _contract(grad, x, b)
             db = 2.0 * _contract(x, grad, a.T).T

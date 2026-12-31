@@ -472,6 +472,26 @@ def test_quack_saved_pairs_match_raw_bf16_projection(retain):
     assert torch.equal(dz, expected)
 
 
+@pytest.mark.parametrize("rows", [1, 49, 57, 135, 4312, 4319, 4503, 4504])
+@pytest.mark.parametrize("dims", [(6144, 10240), (8192, 6144)])
+def test_attention_factor_gradients(rows, dims):
+    from miles.backends.fsdp_utils.models.native.magi2.rank16 import factor_gradients
+
+    torch.manual_seed(238)
+    n, m = dims
+    x = torch.randn(rows, n, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(rows, m, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(16, n, device="cuda") * 0.01
+    b = torch.randn(m, 16, device="cuda") * 0.001
+    expected = (2 * (g.float() @ b).T @ x.float(), 2 * g.float().T @ (x.float() @ a.T))
+    actual = factor_gradients(x, g, a, b)
+    repeat = factor_gradients(x, g, a, b)
+    for result, other, ref in zip(actual, repeat, expected, strict=True):
+        assert result.dtype == torch.float32
+        assert torch.equal(result, other)
+        assert (result - ref).norm() < 5e-5 * ref.norm()
+
+
 @pytest.mark.parametrize("rows", [4312, 4319, 4503, 4504])
 def test_stream_projection_matches_full_precision_reductions(rows):
     import os
