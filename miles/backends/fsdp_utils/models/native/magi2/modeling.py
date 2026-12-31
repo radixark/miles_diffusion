@@ -352,6 +352,7 @@ class Experts(StackedExperts, Adapted):
         super().__init__(num_experts)
         self.cache_output = False
         self.retain_gate_up = False
+        self.quack_experts = False
         self.W_gate_up = nn.Parameter(torch.empty(num_experts, 2 * intermediate_size, head_dim))
         self.W_down = nn.Parameter(torch.empty(num_experts, head_dim, intermediate_size))
 
@@ -373,6 +374,7 @@ class Experts(StackedExperts, Adapted):
                 rows_per_expert,
                 routing=routing,
                 retain_gate_up=self.retain_gate_up,
+                quack=self.quack_experts,
             )
 
         adapters = [half for name in ("W_gate_up", "W_down") for half in self.adapter(name) or ()]

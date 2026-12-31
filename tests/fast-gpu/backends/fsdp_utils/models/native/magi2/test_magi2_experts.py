@@ -318,5 +318,36 @@ def test_retained_gate_up_skips_projection_without_changing_input_gradient(monke
         assert torch.equal(ref, actual)
 
 
+def test_quack_experts_match_grouped_mm_with_unequal_expert_counts():
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100/SM103 only")
+    pytest.importorskip("quack.gemm_interface")
+    from miles.backends.fsdp_utils.models.native.magi2.frozen_experts import frozen_experts
+
+    torch.manual_seed(3937)
+
+    def sample(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.25
+
+    x = sample(513, 512).requires_grad_()
+    gate, down = sample(10, 4096, 512), sample(10, 512, 2048)
+    # Keep one expert empty, and assign each row to eight of the other nine.
+    ids = torch.rand(513, 9, device="cuda").argsort(1)[:, :8].sort(1).values
+    perm = ids.flatten().argsort(stable=True)
+    counts = torch.bincount(ids.flatten(), minlength=10)
+    routing = (perm // 8, perm.argsort())
+    dy = sample(len(perm), 512)
+
+    def run(use_quack, keep):
+        y = frozen_experts(x, gate, down, counts, routing=routing, retain_gate_up=keep, quack=use_quack)
+        return y.detach(), torch.autograd.grad(y, x, dy)[0]
+
+    ref = run(False, False)
+    for retain in (False, True):
+        for expected, actual in zip(ref, run(True, retain), strict=True):
+            assert torch.isfinite(actual).all()
+            assert torch.equal(expected, actual)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

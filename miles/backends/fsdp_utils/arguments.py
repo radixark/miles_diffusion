@@ -64,6 +64,8 @@ class FSDPArgs:
     magi2_replicate_frozen: bool = False
     # Keep gate/up outputs of the last N routed layers for backward. Zero recomputes every projection.
     magi2_retain_expert_layers: int = 0
+    # Fuse the frozen expert gate projection and activation via Quack on Blackwell.
+    magi2_quack_experts: bool = False
     # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
     # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
     expert_fsdp_size: int = 1

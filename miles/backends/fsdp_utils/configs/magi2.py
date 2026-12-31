@@ -62,6 +62,8 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             raise ValueError(
                 "--magi2-fast-replay requires --magi2-cache-frozen-experts, FA4, Ulysses 8 and attention-only LoRA"
             )
+        if getattr(args, "magi2_quack_experts", False) and not getattr(args, "magi2_fast_replay", False):
+            raise ValueError("--magi2-quack-experts requires --magi2-fast-replay")
         retained = getattr(args, "magi2_retain_expert_layers", 0)
         if retained and not (
             1 <= retained <= 36 and getattr(args, "magi2_fast_replay", False) and not args.gradient_checkpointing
@@ -111,6 +113,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     def configure(self, args: Namespace) -> None:
         self.sequence_parallel_size = args.sequence_parallel_size
         self.fast_replay = getattr(args, "magi2_fast_replay", False)
+        self.quack_experts = getattr(args, "magi2_quack_experts", False)
         self.retain_expert_layers = getattr(args, "magi2_retain_expert_layers", 0)
         self.cache_frozen_experts = getattr(args, "magi2_cache_frozen_experts", False)
 
@@ -126,6 +129,7 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             for module in model.modules():
                 if isinstance(module, Experts):
                     module.cache_output = True
+                    module.quack_experts = self.quack_experts
                 if self.fast_replay and isinstance(
                     module, (Attention, MultiHeadMoE, ModalityLinear, HyperConnection, ModalityRMSNorm)
                 ):
