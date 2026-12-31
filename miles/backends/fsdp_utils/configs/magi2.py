@@ -44,13 +44,15 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
         if getattr(args, "magi2_cache_frozen_experts", False) and not (
             args.loss_type == "sft_loss"
             and args.use_lora
-            and args.gradient_checkpointing
+            and (args.gradient_checkpointing or getattr(args, "magi2_fast_replay", False))
             and args.expert_parallel_size == 8
             and args.sequence_parallel_size == 8
             and args.lora_target_modules
             and "experts" not in args.lora_target_modules
         ):
-            raise ValueError("--magi2-cache-frozen-experts requires SP8/EP8 checkpointed LoRA SFT with frozen experts")
+            raise ValueError(
+                "--magi2-cache-frozen-experts requires SP8/EP8 LoRA SFT, frozen experts and checkpointing or fast replay"
+            )
         if getattr(args, "magi2_fast_replay", False) and not (
             getattr(args, "magi2_cache_frozen_experts", False)
             and args.fsdp_attention_backend == "_flash_4"
@@ -59,6 +61,14 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
         ):
             raise ValueError(
                 "--magi2-fast-replay requires --magi2-cache-frozen-experts, FA4, Ulysses 8 and attention-only LoRA"
+            )
+        if getattr(args, "magi2_replicate_frozen", False) and not (
+            getattr(args, "magi2_fast_replay", False)
+            and args.fsdp_frozen_params_in_forward_dtype
+            and not args.offload_train
+        ):
+            raise ValueError(
+                "--magi2-replicate-frozen needs fast replay and frozen weights in forward dtype without offload"
             )
         if args.micro_batch_size != 1:
             raise ValueError("MAGI-2 packs one sample per forward: pass --micro-batch-size 1")

@@ -289,6 +289,9 @@ def apply_fsdp2(
             cast_forward_inputs=False,
         )
 
+    replicate_frozen = getattr(args, "magi2_replicate_frozen", False)
+    if replicate_frozen and (cpu_offload or getattr(args, "diffusion_model_family", None) != "magi2" or not experts):
+        raise ValueError("Replicating frozen block weights requires MAGI-2 EP without CPU offload")
     for module, wrap_map in zip(wraps, param_dtype_maps.wrap_maps, strict=True):
         wrap_kwargs = fsdp_kwargs
         if module in experts:
@@ -298,6 +301,18 @@ def apply_fsdp2(
             wrap_kwargs = fsdp_kwargs | {
                 "mesh": expert_mesh[expert_mesh.mesh_dim_names[:-1]],
                 "shard_placement_fn": lambda parameter: Shard(1),
+            }
+        elif replicate_frozen:
+            # The EP modules already own their sharded weights. All remaining frozen block
+            # parameters are read as ordinary local tensors by the per-rank safetensors loader.
+            local_frozen = {
+                p
+                for p in module.parameters()
+                if not p.requires_grad and not isinstance(p, torch.distributed.tensor.DTensor)
+            }
+            wrap_kwargs = fsdp_kwargs | {"ignored_params": local_frozen}
+            wrap_map = {
+                name: dtype for name, dtype in wrap_map.items() if module.get_parameter(name) not in local_frozen
             }
         fully_shard(module, mp_policy=make_mp_policy(wrap_map), **wrap_kwargs)
 
