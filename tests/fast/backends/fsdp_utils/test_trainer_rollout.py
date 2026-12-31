@@ -479,6 +479,7 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
         d = dict(
             rollout_denoise_backend="trainer",
             rollout_trainer_micro_batch_size=1,
+            rollout_trainer_wave_groups=None,
             train_only=False,
             debug_rollout_only=False,
             custom_generate_function_path=None,
@@ -628,6 +629,15 @@ def test_validate_trainer_rollout_args_skip_flags_and_guards():
     with pytest.raises(ValueError, match="--sglang-enable-cfg-parallel"):
         validate_trainer_rollout_args(_base(sglang_enable_cfg_parallel=True), H3TrainPipelineConfig)
 
+    # --rollout-trainer-wave-groups requires positive int and --rollout-denoise-backend trainer.
+    validate_trainer_rollout_args(_base(rollout_trainer_wave_groups=4), H3TrainPipelineConfig)
+    with pytest.raises(ValueError, match="--rollout-trainer-wave-groups must be >= 1"):
+        validate_trainer_rollout_args(_base(rollout_trainer_wave_groups=0), H3TrainPipelineConfig)
+    with pytest.raises(ValueError, match="--rollout-trainer-wave-groups requires --rollout-denoise-backend trainer"):
+        validate_trainer_rollout_args(
+            _base(rollout_denoise_backend="engine", rollout_trainer_wave_groups=4), H3TrainPipelineConfig
+        )
+
 
 def test_async_training_rejects_trainer_rollout():
     import train_diffusion_async
@@ -766,7 +776,7 @@ def test_dispatch_trainer_denoise_boxes_fallback_ref(monkeypatch):
             args,
             [(sample, None, None, None)],
             evaluation=True,
-            audio_log_budget=0,
+            keep_media_indices=frozenset(),
             offload_after=True,
             train_pipeline_config_cls=None,
         )
@@ -1100,6 +1110,162 @@ def test_actor_rollout_denoise_barriers_even_when_decode_raises(monkeypatch):
     assert barriers == ["barrier"]
 
 
+def test_actor_rollout_offload_after_and_ema_lifecycle(monkeypatch):
+    """offload_after=False keeps DiT, EMA, and the CUDA cache pool warm across waves and into train()."""
+    from contextlib import nullcontext
+
+    from miles.backends.fsdp_utils import actor as actor_mod
+    from miles.backends.fsdp_utils import decoder_hub as decoder_hub_mod
+
+    events: list[tuple] = []
+    monkeypatch.setattr(actor_mod.dist, "barrier", lambda group=None: events.append(("barrier",)))
+    monkeypatch.setattr(actor_mod, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(actor_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(actor_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(actor_mod.ray, "get", lambda x: x)
+    monkeypatch.setattr(actor_mod, "print_memory", lambda *_a, **_kw: None)
+    monkeypatch.setattr(actor_mod, "move_model", lambda _m, dev: events.append(("move_model", dev)))
+    monkeypatch.setattr(
+        actor_mod,
+        "move_optimizer",
+        lambda opt, dev: events.append(("move_opt", opt.name, dev)),
+    )
+    monkeypatch.setattr(
+        actor_mod,
+        "clear_memory",
+        lambda *, collect_garbage=True, **_kw: events.append(("actor_clear_memory", collect_garbage)),
+    )
+    monkeypatch.setattr(
+        decoder_hub_mod,
+        "clear_memory",
+        lambda *, collect_garbage=True, **_kw: events.append(("decoder_clear_memory", collect_garbage)),
+    )
+
+    def _fake_denoise(**_kw):
+        events.append(("denoise",))
+        return [TrainerRolloutResult(sample_index=0)], {0: {"visual": torch.zeros(1)}}
+
+    monkeypatch.setattr(actor_mod, "run_trainer_rollout_denoise", _fake_denoise)
+
+    class _FakeDecoder(decoder_hub_mod.TrainerMediaDecoder):
+        def load_on_cpu(self, *, need_audio: bool = False) -> None:
+            del need_audio
+
+        def move_to(self, device, *, include_audio: bool = False) -> None:
+            del include_audio
+            events.append(("vae_move", torch.device(device).type))
+
+        def decode_one(self, task, final_latents, *, device, decode_audio: bool):
+            del task, final_latents, device, decode_audio
+            return decoder_hub_mod.DecodedMedia(visual=torch.zeros(3, 1, 2, 2))
+
+    class _FakeOpt:
+        def __init__(self, name: str):
+            self.name = name
+
+        def zero_grad(self, set_to_none: bool = True):
+            del set_to_none
+
+        def use_weights(self, _model):
+            return nullcontext()
+
+    actor = object.__new__(actor_mod.FSDPTrainRayActor)
+    actor.parallel_state = SimpleNamespace(dp_rank=0, sp_rank=0)
+    actor.args = Namespace(
+        use_output_store=False,
+        rollout_weights="ema",
+        offload_train=True,
+        fsdp_cpu_offload=False,
+        rollout_video_dtype="fp32",
+    )
+    actor.model = object()
+    actor.models = {}
+    actor.actor_models_to_sleep = [actor.model]
+    actor.frozen_models_to_sleep = []
+    actor.frozen_parameter_host_copies_by_model = {}
+    actor.optimizer = _FakeOpt("adam")
+    actor.ema_optimizer = _FakeOpt("ema")
+    actor.train_pipeline_config = None
+    actor.sde_backends = {}
+    actor._actor_weights_on_gpu = False
+    actor._ema_on_gpu = False
+    actor._train_state_on_gpu = False
+    actor._trainer_decoder = _FakeDecoder(actor.args)
+
+    task = TrainerRolloutTask(
+        sample_index=0,
+        seed=0,
+        initial_latents={"visual": torch.zeros(1)},
+        uncut_sigmas={"visual": torch.tensor([1.0, 0.0])},
+        uncut_timesteps={"visual": torch.tensor([1000.0])},
+        denoising_env=DenoisingEnv(pos_cond_kwargs=CondKwargs()),
+        decode_media=True,
+    )
+
+    # Wave 0 (offload_after=False): wakes DiT + EMA, keeps both and CUDA cache warm across VAE decode.
+    actor.rollout_denoise([[task]], SimpleNamespace(inner=task), offload_after=False)
+    assert events == [
+        ("move_model", "cuda"),
+        ("move_opt", "ema", "cuda"),
+        ("barrier",),
+        ("denoise",),
+        ("vae_move", "cuda"),
+        ("vae_move", "cpu"),
+        ("barrier",),
+    ]
+    assert (actor._actor_weights_on_gpu, actor._ema_on_gpu, actor._train_state_on_gpu) == (True, True, False)
+
+    # Wave 1 (offload_after=False): already resident -> zero weight/EMA moves and zero clear_memory calls.
+    events.clear()
+    actor.rollout_denoise([[task]], SimpleNamespace(inner=task), offload_after=False)
+    assert events == [
+        ("denoise",),
+        ("vae_move", "cuda"),
+        ("vae_move", "cpu"),
+        ("barrier",),
+    ]
+
+    # train()'s wake_up() skips both DiT and already-resident EMA, waking only the optimizer.
+    events.clear()
+    actor.wake_up()
+    assert events == [
+        ("move_opt", "adam", "cuda"),
+        ("barrier",),
+    ]
+    assert (actor._actor_weights_on_gpu, actor._ema_on_gpu, actor._train_state_on_gpu) == (True, True, True)
+
+    # Direct sleep() offloads DiT, optimizer, and EMA cleanly.
+    events.clear()
+    actor.sleep()
+    assert events == [
+        ("move_model", "cpu"),
+        ("move_opt", "adam", "cpu"),
+        ("move_opt", "ema", "cpu"),
+        ("actor_clear_memory", True),
+        ("barrier",),
+    ]
+    assert (actor._actor_weights_on_gpu, actor._ema_on_gpu, actor._train_state_on_gpu) == (False, False, False)
+
+    # offload_after=True sleeps DiT + EMA before VAE decode and clears CUDA cache after VAE decode.
+    events.clear()
+    actor.rollout_denoise([[task]], SimpleNamespace(inner=task), offload_after=True)
+    assert events == [
+        ("move_model", "cuda"),
+        ("move_opt", "ema", "cuda"),
+        ("barrier",),
+        ("denoise",),
+        ("move_model", "cpu"),
+        ("move_opt", "ema", "cpu"),
+        ("actor_clear_memory", True),
+        ("barrier",),
+        ("vae_move", "cuda"),
+        ("vae_move", "cpu"),
+        ("decoder_clear_memory", True),
+        ("barrier",),
+    ]
+    assert (actor._actor_weights_on_gpu, actor._ema_on_gpu, actor._train_state_on_gpu) == (False, False, False)
+
+
 def test_eval_rollout_async_and_store_cleanup(monkeypatch):
     import asyncio
 
@@ -1134,9 +1300,9 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
         group[0].denoising_env = DenoisingEnv(pos_cond_kwargs=CondKwargs())
         return group, [(group[0], None, None, None)]
 
-    def _fake_dispatch(args, controls, *, evaluation, audio_log_budget, offload_after, train_pipeline_config_cls):
+    def _fake_dispatch(args, controls, *, evaluation, keep_media_indices, offload_after, train_pipeline_config_cls):
         del args, train_pipeline_config_cls
-        events.append(("dispatch", evaluation, audio_log_budget, offload_after, len(controls)))
+        events.append(("dispatch", evaluation, sorted(keep_media_indices), offload_after, len(controls)))
         if fail_dispatch[0]:
             raise RuntimeError("denoise boom")
         for sample, *_ in controls:
@@ -1192,7 +1358,7 @@ def test_eval_rollout_async_and_store_cleanup(monkeypatch):
         assert [s.seed for s in out.data["ds0"]["samples"]] == [42, 43]
         assert all(s.denoising_env is None and s.rollout_store_ref is None for s in out.data["ds0"]["samples"])
         assert [r.key for r in deleted_refs] == ["eval_key_0", "eval_key_1"]
-        assert events == [("onload",), ("offload",), ("dispatch", True, 2, True, 2), ("reset",)]
+        assert events == [("onload",), ("offload",), ("dispatch", True, [0, 1], True, 2), ("reset",)]
 
         # Output-store refs are still deleted in finally when trainer denoise raises.
         deleted_refs.clear()
@@ -1337,7 +1503,7 @@ def test_needs_decoded_audio_routing_and_inline_media_release(monkeypatch):
             dispatch_args,
             [(s0, None, None, None), (s1, None, None, None)],
             evaluation=False,
-            audio_log_budget=0,
+            keep_media_indices=frozenset(),
             offload_after=True,
             train_pipeline_config_cls=None,
         )
@@ -1402,23 +1568,476 @@ def test_needs_decoded_audio_routing_and_inline_media_release(monkeypatch):
     )
     assert _needs_decoded_audio(qwen, evaluation=True, decode_media=True, log_media=True) is False
 
-    # Inline decoded media tensors are freed beyond media_outputs_left unless debug dump is enabled.
+    # Inline decoded media tensors are freed beyond keep_media_indices unless debug dump is enabled.
     samples = [
-        Sample(prompt=f"p{i}", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8))
+        Sample(index=i, prompt=f"p{i}", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8))
         for i in range(3)
     ]
-    fake_state = SimpleNamespace(media_outputs_left=1)
-    _release_inline_generated_outputs(Namespace(save_debug_rollout_data=None), fake_state, samples)
-    assert fake_state.media_outputs_left == 0
+    _release_inline_generated_outputs(
+        Namespace(save_debug_rollout_data=None),
+        samples,
+        keep_media_indices=frozenset({0}),
+    )
     assert samples[0].generated_output is not None and samples[0].generated_audio is not None
     assert samples[1].generated_output is None and samples[1].generated_audio is None
     assert samples[2].generated_output is None and samples[2].generated_audio is None
 
     # Debug rollout dump preserves all inline tensors.
-    debug_sample = Sample(prompt="d", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8))
+    debug_sample = Sample(
+        index=0, prompt="d", generated_output=torch.zeros(3, 1, 4, 4), generated_audio=torch.zeros(2, 8)
+    )
     _release_inline_generated_outputs(
         Namespace(save_debug_rollout_data="/tmp/dbg_{rollout_id}.pt"),
-        SimpleNamespace(media_outputs_left=0),
         [debug_sample],
+        keep_media_indices=frozenset(),
     )
     assert debug_sample.generated_output is not None and debug_sample.generated_audio is not None
+
+
+def test_generate_rollout_wave_pipeline_overlaps_rm_and_bounds_inflight(monkeypatch):
+    """Wave i+1 denoising starts while wave i RM is still running, and wave i+1 RM waits for wave i RM."""
+    import asyncio
+    import threading
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
+
+    events: list[tuple] = []
+    dispatched_modes: list[tuple[int, bool, list[int]]] = []
+    score_concurrency_flags: list[bool] = []
+    wave0_rm_started = threading.Event()
+    allow_wave0_rm_finish: asyncio.Event | None = None
+
+    class _FakeState:
+        def __init__(self):
+            self.train_pipeline_config_cls = None
+            self.media_outputs_left = 0
+
+        def reset(self):
+            events.append(("reset",))
+
+    async def _fake_encode_group(args, group, encode_params, *, evaluation: bool):
+        del args, encode_params, evaluation
+        return group, [(s, None, None, None) for s in group]
+
+    def _fake_dispatch(args, controls, *, evaluation, keep_media_indices, offload_after, train_pipeline_config_cls):
+        del args, evaluation, train_pipeline_config_cls
+        sample_ids = [s.index for s, *_ in controls]
+        wave_id = sample_ids[0] // 4
+        dispatched_modes.append((wave_id, offload_after, sorted(keep_media_indices)))
+        events.append(("denoise_start", wave_id))
+        if wave_id == 1:
+            # Wave 0 RM must already be in flight while Wave 1 denoises (proves overlap).
+            assert wave0_rm_started.wait(timeout=2.0), "Wave 0 RM did not start before Wave 1 denoise"
+            events.append(("wave1_saw_wave0_rm_inflight",))
+        for sample, *_ in controls:
+            sample.generated_output = torch.zeros(3, 1, 4, 4)
+        events.append(("denoise_end", wave_id))
+
+    async def _fake_score(args, state, groups, *, evaluation: bool, keep_media_indices=frozenset(), concurrent=False):
+        del state, evaluation
+        score_concurrency_flags.append(concurrent)
+        wave_id = groups[0][0].index // 4
+        events.append(("rm_start", wave_id))
+        if wave_id == 0:
+            wave0_rm_started.set()
+            assert allow_wave0_rm_finish is not None
+            await allow_wave0_rm_finish.wait()
+        for group in groups:
+            for sample in group:
+                sample.reward = float(sample.index)
+            tdr._release_inline_generated_outputs(args, group, keep_media_indices=keep_media_indices)
+        events.append(("rm_end", wave_id))
+
+    async def _run():
+        nonlocal allow_wave0_rm_finish
+        allow_wave0_rm_finish = asyncio.Event()
+
+        def _data_source(n_groups: int):
+            groups = []
+            idx = 0
+            for g in range(n_groups):
+                groups.append([Sample(index=idx + j, group_index=g, prompt=f"p{g}") for j in range(2)])
+                idx += 2
+            return groups
+
+        async def _release_wave0_once_wave1_denoise_ends():
+            while ("denoise_end", 1) not in events:
+                await asyncio.sleep(0.005)
+            allow_wave0_rm_finish.set()
+
+        releaser = asyncio.create_task(_release_wave0_once_wave1_denoise_ends())
+        try:
+            out = await tdr.generate_rollout_async(args, rollout_id=0, data_source=_data_source)
+        finally:
+            await releaser
+        return out
+
+    fake_state = _FakeState()
+
+    class _FakeGenerateState:
+        require_trainer_rollout_runtime = staticmethod(GenerateState.require_trainer_rollout_runtime)
+
+        def __new__(cls, _args):
+            return fake_state
+
+    monkeypatch.setattr(tdr, "GenerateState", _FakeGenerateState)
+    monkeypatch.setattr(tdr, "logs_rollout_media", lambda _args, _rid: True)
+    monkeypatch.setattr(tdr, "compute_trainer_configs", lambda _args: [SimpleNamespace(role="actor")])
+    monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda _args, *, evaluation: {})
+    monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
+    monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _fake_dispatch)
+    monkeypatch.setattr(tdr, "_score_groups", _fake_score)
+
+    args = Namespace(
+        rollout_global_dataset=True,
+        wandb_log_num_images=3,
+        dynamic_sampling_filter_path=None,
+        rollout_batch_size=6,
+        over_sampling_batch_size=6,
+        n_samples_per_prompt=2,
+        rollout_trainer_wave_groups=2,
+        offload_rollout=False,
+        rm_type="pickscore",
+        reward_weights_by_stream_view={"joint": {"pickscore": 1.0}},
+        custom_rm_path=None,
+        save_debug_rollout_data=None,
+        rollout_sample_filter_path=None,
+    )
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        GenerateState.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[object()],
+                dp_size=1,
+                offload_engines=lambda: None,
+                onload_engines=lambda: None,
+            )
+        )
+        out = asyncio.run(_run())
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+    # 3 waves of 2 groups: every wave keeps DiT and CUDA cache resident straight into train().
+    assert dispatched_modes == [
+        (0, False, [0, 1, 2]),
+        (1, False, [0, 1, 2]),
+        (2, False, [0, 1, 2]),
+    ]
+    assert score_concurrency_flags == [True, True, True]
+    assert ("wave1_saw_wave0_rm_inflight",) in events
+    # Back-pressure: Wave 0 RM completes before Wave 1 RM starts.
+    assert events.index(("rm_end", 0)) < events.index(("rm_start", 1))
+    assert events.index(("denoise_start", 1)) < events.index(("rm_end", 0))
+    # Deterministic kept media indices (0, 1, 2) regardless of overlap.
+    flat_samples = [s for g in out.samples for s in g]
+    assert [s.index for s in flat_samples] == list(range(12))
+    assert [s.index for s in flat_samples if s.generated_output is not None] == [0, 1, 2]
+    assert fake_state.media_outputs_left == 0
+
+    # Offload decision: single-wave rounds sleep on decode/colocated RM;
+    # multi-wave rounds sleep on the last wave only when dynamic_filter or multiple train groups exist.
+    assert (
+        tdr._should_offload_after_wave(
+            is_last_wave=True,
+            has_multiple_waves=False,
+            must_sleep_after_round=False,
+            must_offload_single_wave=True,
+        )
+        is True
+    )
+    assert (
+        tdr._should_offload_after_wave(
+            is_last_wave=True,
+            has_multiple_waves=True,
+            must_sleep_after_round=True,
+            must_offload_single_wave=True,
+        )
+        is True
+    )
+    assert (
+        tdr._should_offload_after_wave(
+            is_last_wave=False,
+            has_multiple_waves=True,
+            must_sleep_after_round=True,
+            must_offload_single_wave=True,
+        )
+        is False
+    )
+    assert (
+        tdr._should_offload_after_wave(
+            is_last_wave=True,
+            has_multiple_waves=True,
+            must_sleep_after_round=False,
+            must_offload_single_wave=True,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("wave_groups", [None, 4, 8])
+def test_generate_rollout_single_wave_offloads_and_scores_sequentially(monkeypatch, wave_groups):
+    """Both unset --rollout-trainer-wave-groups and wave_groups >= rollout_batch_size keep single-wave semantics."""
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
+
+    class _FakeState:
+        def __init__(self):
+            self.train_pipeline_config_cls = None
+            self.media_outputs_left = 0
+
+        def reset(self):
+            pass
+
+    async def _fake_encode_group(args, group, encode_params, *, evaluation: bool):
+        del args, encode_params, evaluation
+        return group, [(s, None, None, None) for s in group]
+
+    dispatched: list[tuple[bool, int]] = []
+    score_calls: list[tuple[bool, int]] = []
+
+    def _fake_dispatch(args, controls, *, evaluation, keep_media_indices, offload_after, train_pipeline_config_cls):
+        del args, evaluation, keep_media_indices, train_pipeline_config_cls
+        dispatched.append((offload_after, len(controls)))
+
+    async def _fake_score(args, state, groups, *, evaluation: bool, keep_media_indices=frozenset(), concurrent=False):
+        del args, state, evaluation, keep_media_indices
+        score_calls.append((concurrent, len(groups)))
+        for group in groups:
+            for sample in group:
+                sample.reward = 1.0
+
+    fake_state = _FakeState()
+
+    class _FakeGenerateState:
+        require_trainer_rollout_runtime = staticmethod(GenerateState.require_trainer_rollout_runtime)
+
+        def __new__(cls, _args):
+            return fake_state
+
+    monkeypatch.setattr(tdr, "GenerateState", _FakeGenerateState)
+    monkeypatch.setattr(tdr, "logs_rollout_media", lambda _args, _rid: False)
+    monkeypatch.setattr(tdr, "compute_trainer_configs", lambda _args: [SimpleNamespace(role="actor")])
+    monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda _args, *, evaluation: {})
+    monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
+    monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _fake_dispatch)
+    monkeypatch.setattr(tdr, "_score_groups", _fake_score)
+
+    args = Namespace(
+        rollout_global_dataset=True,
+        wandb_log_num_images=0,
+        dynamic_sampling_filter_path=None,
+        rollout_batch_size=4,
+        over_sampling_batch_size=4,
+        n_samples_per_prompt=2,
+        rollout_trainer_wave_groups=wave_groups,
+        offload_rollout=False,
+        rm_type="pickscore",
+        reward_weights_by_stream_view={"joint": {"pickscore": 1.0}},
+        custom_rm_path=None,
+        save_debug_rollout_data=None,
+        rollout_sample_filter_path=None,
+    )
+
+    def _data_source(n_groups: int):
+        return [[Sample(index=g * 2 + j, group_index=g, prompt=f"p{g}") for j in range(2)] for g in range(n_groups)]
+
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        GenerateState.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[object()],
+                dp_size=1,
+                offload_engines=lambda: None,
+                onload_engines=lambda: None,
+            )
+        )
+        out = asyncio.run(tdr.generate_rollout_async(args, rollout_id=0, data_source=_data_source))
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+    assert len(out.samples) == 4
+    assert dispatched == [(True, 8)]
+    assert score_calls == [(False, 4)]
+
+
+def test_generate_rollout_wave_pipeline_propagates_rm_error_and_cancels_inflight_rm(monkeypatch):
+    """Background RM errors propagate on back-pressure drain before Wave i+2; denoise errors cancel & drain RM."""
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+    from miles.rollout.sglang_diffusion_rollout import GenerateState
+
+    class _FakeState:
+        def __init__(self):
+            self.train_pipeline_config_cls = None
+            self.media_outputs_left = 0
+
+        def reset(self):
+            pass
+
+    async def _fake_encode_group(args, group, encode_params, *, evaluation: bool):
+        del args, encode_params, evaluation
+        return group, [(s, None, None, None) for s in group]
+
+    def _data_source(n_groups: int):
+        return [[Sample(index=g, group_index=g, prompt=f"p{g}")] for g in range(n_groups)]
+
+    base_args = Namespace(
+        rollout_global_dataset=True,
+        wandb_log_num_images=0,
+        dynamic_sampling_filter_path=None,
+        rollout_batch_size=3,
+        over_sampling_batch_size=3,
+        n_samples_per_prompt=1,
+        rollout_trainer_wave_groups=1,
+        offload_rollout=False,
+        rm_type="pickscore",
+        reward_weights_by_stream_view={"joint": {"pickscore": 1.0}},
+        custom_rm_path=None,
+        save_debug_rollout_data=None,
+        rollout_sample_filter_path=None,
+    )
+
+    class _FakeGenerateState:
+        require_trainer_rollout_runtime = staticmethod(GenerateState.require_trainer_rollout_runtime)
+
+        def __new__(cls, _args):
+            return _FakeState()
+
+    monkeypatch.setattr(tdr, "GenerateState", _FakeGenerateState)
+    monkeypatch.setattr(tdr, "logs_rollout_media", lambda _args, _rid: False)
+    monkeypatch.setattr(tdr, "compute_trainer_configs", lambda _args: [SimpleNamespace(role="actor")])
+    monkeypatch.setattr(tdr, "_build_encode_only_sampling_params", lambda _args, *, evaluation: {})
+    monkeypatch.setattr(tdr, "_encode_group_via_sglang", _fake_encode_group)
+
+    prev_runtime = GenerateState._trainer_rollout_runtime
+    try:
+        GenerateState.set_trainer_rollout_runtime(
+            tdr.TrainerRolloutRuntime(
+                actors=[object()],
+                dp_size=1,
+                offload_engines=lambda: None,
+                onload_engines=lambda: None,
+            )
+        )
+
+        # Case 1: Wave 0 RM fails -> error propagates on back-pressure drain after Wave 1 denoise, stopping Wave 2.
+        seen_waves: list[int] = []
+
+        def _dispatch_ok(args, controls, **_kw):
+            del args
+            seen_waves.append(controls[0][0].index)
+
+        async def _rm_boom(args, state, groups, **_kw):
+            del args, state, groups
+            raise RuntimeError("rm actor oom")
+
+        monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _dispatch_ok)
+        monkeypatch.setattr(tdr, "_score_groups", _rm_boom)
+        with pytest.raises(RuntimeError, match="rm actor oom"):
+            asyncio.run(tdr.generate_rollout_async(base_args, rollout_id=0, data_source=_data_source))
+        assert seen_waves == [0, 1]
+
+        # Case 2: Wave 1 denoise raises while Wave 0 RM is blocked -> Wave 0 RM task is cancelled and drained.
+        wave0_cancelled = [False]
+
+        def _dispatch_fail_wave1(args, controls, **_kw):
+            del args
+            if controls[0][0].index == 1:
+                raise RuntimeError("denoise oom")
+
+        async def _rm_hang_until_cancelled(args, state, groups, **_kw):
+            del args, state, groups
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                wave0_cancelled[0] = True
+                raise
+
+        monkeypatch.setattr(tdr, "_dispatch_trainer_denoise", _dispatch_fail_wave1)
+        monkeypatch.setattr(tdr, "_score_groups", _rm_hang_until_cancelled)
+        with pytest.raises(RuntimeError, match="denoise oom"):
+            asyncio.run(tdr.generate_rollout_async(base_args, rollout_id=1, data_source=_data_source))
+        assert wave0_cancelled[0] is True
+    finally:
+        GenerateState.set_trainer_rollout_runtime(prev_runtime)
+
+
+def test_score_groups_sequential_default_and_concurrent_wave_mode(monkeypatch):
+    """_score_groups is sequential by default (single-wave/eval) and overlaps groups when concurrent=True."""
+    import asyncio
+
+    from miles.rollout import trainer_diffusion_rollout as tdr
+
+    async def _noop_release(_state, _group):
+        pass
+
+    monkeypatch.setattr(tdr, "release_generated_outputs", _noop_release)
+    monkeypatch.setattr(tdr, "check_generated_resolution", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tdr, "check_generated_num_frames", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tdr, "label_generated_video_fps", lambda *_a, **_kw: None)
+
+    args = Namespace(group_rm=False, video_fps=25.0, save_debug_rollout_data=None)
+    state = SimpleNamespace(train_pipeline_config_cls=None)
+
+    # Default concurrent=False runs groups strictly one at a time in order.
+    seq_order: list[int] = []
+    seq_in_flight = 0
+    seq_max_in_flight = 0
+
+    async def _fake_rm_seq(rm_args, group):
+        del rm_args
+        nonlocal seq_in_flight, seq_max_in_flight
+        seq_in_flight += 1
+        seq_max_in_flight = max(seq_max_in_flight, seq_in_flight)
+        seq_order.append(group[0].index)
+        await asyncio.sleep(0)
+        seq_in_flight -= 1
+        return [1.0 for _ in group]
+
+    monkeypatch.setattr(tdr, "batched_async_rm", _fake_rm_seq)
+    seq_groups = [
+        [Sample(index=0, prompt="a"), Sample(index=1, prompt="a")],
+        [Sample(index=2, prompt="b"), Sample(index=3, prompt="b")],
+    ]
+    asyncio.run(tdr._score_groups(args, state, seq_groups, evaluation=False, keep_media_indices=frozenset()))
+    assert seq_max_in_flight == 1
+    assert seq_order == [0, 2]
+
+    # concurrent=True overlaps RM calls across prompt groups without merging samples across groups.
+    seen_batch_sizes: list[int] = []
+    in_flight = 0
+    max_in_flight = 0
+    both_entered: asyncio.Event | None = None
+
+    async def _fake_rm_concurrent(rm_args, group):
+        del rm_args
+        nonlocal in_flight, max_in_flight
+        assert both_entered is not None
+        seen_batch_sizes.append(len(group))
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        in_flight -= 1
+        return [1.0 for _ in group]
+
+    monkeypatch.setattr(tdr, "batched_async_rm", _fake_rm_concurrent)
+    groups = [
+        [Sample(index=0, prompt="a"), Sample(index=1, prompt="a")],
+        [Sample(index=2, prompt="b"), Sample(index=3, prompt="b")],
+    ]
+
+    async def _run():
+        nonlocal both_entered
+        both_entered = asyncio.Event()
+        await tdr._score_groups(args, state, groups, evaluation=False, keep_media_indices=frozenset(), concurrent=True)
+
+    asyncio.run(_run())
+    assert max_in_flight == 2
+    assert seen_batch_sizes == [2, 2]
+    assert all(s.reward == 1.0 for g in groups for s in g)

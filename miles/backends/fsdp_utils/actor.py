@@ -266,6 +266,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
         checkpoint.finalize_load(self, checkpoint_payload)
         self._actor_weights_on_gpu = True
+        self._ema_on_gpu = self.ema_optimizer is not None and not self.args.fsdp_cpu_offload
         self._train_state_on_gpu = True
         self._trainer_decoder = None
 
@@ -290,9 +291,10 @@ class FSDPTrainRayActor(TrainRayActor):
             for model in self.frozen_models_to_sleep:
                 sleep_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
             move_optimizer(self.optimizer, "cpu")
-            if self.ema_optimizer is not None:
-                move_optimizer(self.ema_optimizer, "cpu")
             self._train_state_on_gpu = False
+        if self._ema_on_gpu and self.ema_optimizer is not None:
+            move_optimizer(self.ema_optimizer, "cpu")
+            self._ema_on_gpu = False
         clear_memory()
         dist.barrier(group=get_gloo_group())
         print_memory("after sleep DiT")
@@ -311,29 +313,35 @@ class FSDPTrainRayActor(TrainRayActor):
                 wake_up_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
             if not self.args.fsdp_cpu_offload:
                 move_optimizer(self.optimizer, "cuda")
-                if self.ema_optimizer is not None:
-                    move_optimizer(self.ema_optimizer, "cuda")
             self._train_state_on_gpu = True
+        if self.ema_optimizer is not None and not self._ema_on_gpu and not self.args.fsdp_cpu_offload:
+            move_optimizer(self.ema_optimizer, "cuda")
+            self._ema_on_gpu = True
         dist.barrier(group=get_gloo_group())
         print_memory("after wake_up DiT")
 
     @timer
     def _wake_up_for_rollout(self) -> None:
-        """Wake only actor DiT weights (and EMA if --rollout-weights ema), leaving optimizer/teacher/ref on CPU."""
+        """Wake only actor DiT weights (and EMA if `--rollout-weights ema`), leaving optimizer/teacher/ref on CPU."""
         if not self.args.offload_train:
             return
+        moved = False
         if not self._actor_weights_on_gpu:
             for model in self.actor_models_to_sleep:
                 move_model(model, "cuda")
             self._actor_weights_on_gpu = True
+            moved = True
         if (
             self.args.rollout_weights == "ema"
             and self.ema_optimizer is not None
-            and not self._train_state_on_gpu
+            and not self._ema_on_gpu
             and not self.args.fsdp_cpu_offload
         ):
             move_optimizer(self.ema_optimizer, "cuda")
-        dist.barrier(group=get_gloo_group())
+            self._ema_on_gpu = True
+            moved = True
+        if moved:
+            dist.barrier(group=get_gloo_group())
 
     @timer
     def _sleep_after_rollout(self) -> None:
@@ -343,13 +351,9 @@ class FSDPTrainRayActor(TrainRayActor):
             for model in self.actor_models_to_sleep:
                 move_model(model, "cpu")
             self._actor_weights_on_gpu = False
-        if (
-            self.args.rollout_weights == "ema"
-            and self.ema_optimizer is not None
-            and not self._train_state_on_gpu
-            and not self.args.fsdp_cpu_offload
-        ):
+        if self._ema_on_gpu and self.ema_optimizer is not None and not self._train_state_on_gpu:
             move_optimizer(self.ema_optimizer, "cpu")
+            self._ema_on_gpu = False
         clear_memory()
         dist.barrier(group=get_gloo_group())
 
@@ -361,6 +365,7 @@ class FSDPTrainRayActor(TrainRayActor):
         final_latents_by_sample: dict[int, dict[str, torch.Tensor]],
         *,
         device: torch.device,
+        clear_cache: bool = True,
     ) -> None:
         """Lazily load and run the family VAE decoder once per batch (CPU -> GPU -> CPU)."""
         task_by_index = {task.sample_index: task for task in local_tasks}
@@ -377,6 +382,7 @@ class FSDPTrainRayActor(TrainRayActor):
             [(task, latents) for _res, task, latents in decode_entries],
             device=device,
             video_dtype=self.args.rollout_video_dtype,
+            clear_cache=clear_cache,
         )
         for (result, _task, _latents), (media, elapsed_s) in zip(decode_entries, decoded_outputs, strict=True):
             result.generated_output = media.visual
@@ -436,18 +442,10 @@ class FSDPTrainRayActor(TrainRayActor):
             if offload_after:
                 # Sleep actor DiT BEFORE waking VAE so peak GPU memory is max(DiT, VAE), not DiT + VAE.
                 self._sleep_after_rollout()
-            elif (
-                self.args.offload_train
-                and self.args.rollout_weights == "ema"
-                and self.ema_optimizer is not None
-                and not self._train_state_on_gpu
-                and not self.args.fsdp_cpu_offload
-            ):
-                # Keep actor weights hot for immediate train(), return EMA until wake_up() restores full train state.
-                move_optimizer(self.ema_optimizer, "cpu")
-                clear_memory()
 
         # Decode on sp_rank == 0 only (every SP rank holds the same full final latents, avoiding redundant work).
+        # When offload_after is False, keep the CUDA caching-allocator pool warm so VAE decode reuses freed
+        # FSDP scratch blocks and the next wave / train() avoids expandable-segment unmap/remap overhead.
         any_decode = any(task.decode_media for task in local_tasks)
         try:
             if any_decode and sp_rank == 0:
@@ -456,6 +454,7 @@ class FSDPTrainRayActor(TrainRayActor):
                     results,
                     final_latents_by_sample,
                     device=device,
+                    clear_cache=offload_after,
                 )
         finally:
             # Ensure every rank clears the barrier even if a decoding rank raises, so sibling ranks never deadlock.

@@ -1142,6 +1142,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "--rollout-denoise-backend trainer. Defaults to 1 (required for packed-sequence families like H3)."
                 ),
             )
+            parser.add_argument(
+                "--rollout-trainer-wave-groups",
+                type=int,
+                default=None,
+                help=(
+                    "Prompt groups denoised and decoded per wave under --rollout-denoise-backend trainer. "
+                    "When set, wave i's reward scoring overlaps wave i+1's denoising while actor DiT weights "
+                    "stay resident on GPU across waves. Unset runs the full round in one wave."
+                ),
+            )
             return parser
 
         def add_algo_arguments(parser):
@@ -2843,7 +2853,11 @@ def resolve_trainer_rollout_args(args, cfg_cls) -> None:
         raise ValueError(
             f"--rollout-trainer-micro-batch-size must be >= 1, got {args.rollout_trainer_micro_batch_size}"
         )
+    if args.rollout_trainer_wave_groups is not None and args.rollout_trainer_wave_groups < 1:
+        raise ValueError(f"--rollout-trainer-wave-groups must be >= 1, got {args.rollout_trainer_wave_groups}")
     if not uses_trainer_rollout(args):
+        if args.rollout_trainer_wave_groups is not None:
+            raise ValueError("--rollout-trainer-wave-groups requires --rollout-denoise-backend trainer")
         args.rollout_vae_load_mode = "full"
         return
     if args.rollout_trainer_micro_batch_size != 1 and not cfg_cls.supports_batched_forward:
