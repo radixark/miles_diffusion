@@ -377,6 +377,7 @@ class HyperConnection(nn.Module):
     each stream, and of the mix between streams, which Sinkhorn's iterations make doubly stochastic.
     """
 
+    fast_replay = False
     SINKHORN_ITERATIONS = 20
     EPS = 1e-12
 
@@ -400,6 +401,12 @@ class HyperConnection(nn.Module):
             return weights.to(HIDDEN_DTYPE).to(WIDE_DTYPE)
 
         wide_streams = streams.to(WIDE_DTYPE)
+        if self.fast_replay:
+            from .residual import CollapseStreams, CombineStreams
+
+            out = branch(CollapseStreams.apply(wide_streams, rounded(pre.sigmoid())))
+
+            return CombineStreams.apply(wide_streams, rounded(2 * post.sigmoid()), rounded(mix), out)
         out = branch(torch.bmm(rounded(pre.sigmoid())[:, None], wide_streams)[:, 0].to(HIDDEN_DTYPE))
         spread = rounded(2 * post.sigmoid())[..., None] * out.to(WIDE_DTYPE)[:, None]
         return (torch.bmm(rounded(mix), wide_streams) + spread).to(HIDDEN_DTYPE)

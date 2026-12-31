@@ -75,5 +75,27 @@ def test_checkpoint_does_not_replay_retained_projection():
     assert len(calls) == 2
 
 
+def test_fast_hyper_connection_matches_eager():
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import HyperConnection
+
+    torch.manual_seed(2184)
+    layer = HyperConnection(4, 6144, 1).cuda().requires_grad_(False)
+    for param in layer.parameters():
+        param.normal_(0, 0.005)
+    x = torch.randn(107, 4, 6144, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn_like(x)
+
+    def run(enabled):
+        layer.fast_replay = enabled
+        out = layer(x, [len(x)], lambda branch: branch.sin())
+        (dx,) = torch.autograd.grad(out, x, grad)
+        return out.detach(), dx
+
+    ref = run(False)
+    for _ in range(2):
+        for expected, actual in zip(ref, run(True), strict=True):
+            assert torch.equal(expected, actual)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
