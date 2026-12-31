@@ -7,13 +7,15 @@ __all__ = ["check_reward_nonzero_std"]
 
 
 def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
+    if not samples:
+        return DynamicFilterOutput(keep=False, reason="empty_group")
     stream_view_names = tuple(args.reward_weights_by_stream_view)
     is_multi_stream_view = len(stream_view_names) > 1
     nonzero_by_stream_view: dict[str, bool] = {}
     zero_reasons: list[str] = []
     for stream_view_name in stream_view_names:
         rewards = [sample.get_reward_value(args, stream_view_name) for sample in samples]
-        nonzero = bool(torch.tensor(rewards, dtype=torch.float).std() > 0.0)
+        nonzero = len(rewards) == 1 or bool(torch.tensor(rewards, dtype=torch.float).std() > 0.0)
         nonzero_by_stream_view[stream_view_name] = nonzero
         if not nonzero:
             rounded = round(rewards[0], 1)
