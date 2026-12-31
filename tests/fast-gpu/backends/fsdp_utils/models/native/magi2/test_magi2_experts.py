@@ -200,7 +200,7 @@ def test_magi2_sinkhorn_preserves_both_sum_orders(n, scale):
 
 @pytest.mark.parametrize("n", [107, 4096, 4503, 4504, 5076])
 def test_stream_mix_matches_reference_and_all_gradients(n):
-    from miles.backends.fsdp_utils.models.native.magi2.residual import AddBranch, SplitStreams
+    from miles.backends.fsdp_utils.models.native.magi2.residual import run_branch
 
     torch.manual_seed(8)
 
@@ -214,11 +214,42 @@ def test_stream_mix_matches_reference_and_all_gradients(n):
     wide = x.float()
     projected = torch.bmm(pre[:, None], wide)[:, 0].bfloat16()
     ref = (torch.bmm(mix, wide) + post[..., None] * (branch + projected).float()[:, None]).bfloat16()
-    h, residual = SplitStreams.apply(x, pre, mix)
-    output = AddBranch.apply(residual, post, branch + h)
+    output = run_branch(x, pre, post, mix, lambda h: branch + h)
     assert torch.equal(ref, output)
     inputs = [x, pre, post, mix, branch]
     for a, b in zip(torch.autograd.grad(ref, inputs, dy), torch.autograd.grad(output, inputs, dy), strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("train_input", [True, False])
+@pytest.mark.parametrize("n", [257, 4503])
+def test_four_stream_skip_across_checkpoint(train_input, n):
+    from torch.utils.checkpoint import checkpoint
+
+    from miles.backends.fsdp_utils.models.native.magi2.residual import run_branch
+
+    torch.manual_seed(133)
+
+    def sample(*shape):
+        return torch.randn(n, *shape, device="cuda", dtype=torch.bfloat16)
+
+    x = sample(4, 6144).requires_grad_(train_input)
+    pre, post, mix = (v.float().requires_grad_(train_input) for v in (sample(4), sample(4), sample(4, 4)))
+    # First adapted layer has a trainable branch but no gradients through its input and mixing weights.
+    w = sample(6144).requires_grad_()
+    inputs = [x, pre, post, mix, w] if train_input else [w]
+
+    def op(h):
+        return h * w
+
+    wide = x.float()
+    hidden = torch.bmm(pre[:, None], wide)[:, 0].bfloat16()
+    ref = (torch.bmm(mix, wide) + post[..., None] * op(hidden)[:, None].float()).bfloat16()
+    out = checkpoint(run_branch, x, pre, post, mix, op, use_reentrant=False)
+    assert torch.equal(out, ref)
+    dy = sample(6144, 4).transpose(1, 2)
+    assert not dy.is_contiguous()
+    for a, b in zip(torch.autograd.grad(ref, inputs, dy), torch.autograd.grad(out, inputs, dy), strict=True):
         assert torch.equal(a, b)
 
 

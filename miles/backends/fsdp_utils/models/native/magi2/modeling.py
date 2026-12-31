@@ -520,11 +520,10 @@ class HyperConnection(nn.Module):
     def forward(self, streams: torch.Tensor, rows_per_modality: list[int], branch) -> torch.Tensor:
         if self.fast_replay:
             from .frozen_experts import retain_once
-            from .residual import AddBranch, SplitStreams
+            from .residual import run_branch
 
             pre, post, mix = retain_once(self, self._weights, streams, rows_per_modality)
-            hidden, residual = SplitStreams.apply(streams, pre, mix)
-            return AddBranch.apply(residual, post, branch(hidden))
+            return run_branch(streams, pre, post, mix, branch)
 
         pre, post, mix = self._weights(streams, rows_per_modality)
         wide_streams = streams.to(WIDE_DTYPE)

@@ -1,4 +1,8 @@
-"""MAGI-2 Base: split the four streams together, then add back one BF16 branch."""
+"""Mix MAGI-2's four residual streams after computing the branch.
+
+Keep the skip tensor and its incoming gradient in BF16. Each complete weighted sum
+still accumulates in FP32, with the original multiply/add order and a single final cast.
+"""
 
 import torch
 import triton
@@ -7,121 +11,108 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _split(X, W, Mix, H, Y, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
+def _collapse(X, W, H, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    base = row * 4 * D + col
-    if BACKWARD:
-        grad = tl.load(H + row * D + col).to(tl.float32)
-    else:
-        out = tl.full([BLOCK], 0.0, tl.float32)
-        for k in tl.static_range(4):
-            v = tl.load(X + base + k * D).to(tl.float32)
-            p = tl.load(W + row * 4 + k)
-            out = libdevice.add_rn(out, libdevice.mul_rn(v, p))
-        tl.store(H + row * D + col, out)
+    total = tl.full([BLOCK], 0.0, tl.float32)
     for i in tl.static_range(4):
-        total = tl.full([BLOCK], 0.0, tl.float32)
-        for k in tl.static_range(4):
-            idx = k * 4 + i if BACKWARD else i * 4 + k
-            m = tl.load(Mix + row * 16 + idx)
-            v = tl.load(X + base + k * D).to(tl.float32)
-            total = libdevice.add_rn(total, libdevice.mul_rn(m, v))
-        if BACKWARD:
-            p = tl.load(W + row * 4 + i)
-            total = libdevice.add_rn(total, libdevice.mul_rn(p, grad))
-        tl.store(Y + base + i * D, total)
+        v = tl.load(X + (row * 4 + i) * 6144 + col).to(tl.float32)
+        w = tl.load(W + row * 4 + i)
+        total = libdevice.add_rn(total, libdevice.mul_rn(w, v))
+    tl.store(H + row * 6144 + col, total)
 
 
 @triton.jit
-def _branch(X, W, H, Y, D: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr):
+def _mix_add(X, W, Mix, H, Y, TRANSPOSE: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    if BACKWARD:
-        grad = tl.full([BLOCK], 0.0, tl.float32)
-    else:
-        h = tl.load(H + row * D + col).to(tl.float32)
+    h = tl.load(H + row * 6144 + col).to(tl.float32)
     for i in tl.static_range(4):
-        idx = (row * 4 + i) * D + col
-        p = tl.load(W + row * 4 + i)
-        v = tl.load(X + idx).to(tl.float32)
-        if BACKWARD:
-            if Y is not None:
-                tl.store(Y + idx, v)
-            grad = libdevice.add_rn(grad, libdevice.mul_rn(p, v))
-        else:
-            tl.store(Y + idx, libdevice.add_rn(v, libdevice.mul_rn(p, h)))
-    if BACKWARD:
-        tl.store(H + row * D + col, grad)
+        total = tl.full([BLOCK], 0.0, tl.float32)
+        for k in tl.static_range(4):
+            idx = k * 4 + i if TRANSPOSE else i * 4 + k
+            m = tl.load(Mix + row * 16 + idx)
+            v = tl.load(X + (row * 4 + k) * 6144 + col).to(tl.float32)
+            total = libdevice.add_rn(total, libdevice.mul_rn(m, v))
+        w = tl.load(W + row * 4 + i)
+        tl.store(Y + (row * 4 + i) * 6144 + col, libdevice.add_rn(total, libdevice.mul_rn(w, h)))
 
 
-class SplitStreams(torch.autograd.Function):
-    """Compute pre @ x and mix @ x in one pass, keeping the latter in FP32 until the branch returns.
+def _combine(x, w, mix, h, transpose):
+    y = torch.empty_like(x)
+    _mix_add[(len(x), 12)](x, w, mix, h, y, transpose, 512, enable_fp_fusion=False)
+    return y
 
-    Both paths share the same FP32 input in eager mode. Add their gradients in FP32 before rounding once
-    to BF16. MAGI-2 rounds pre, post and mix to BF16 and widens them to FP32 in HyperConnection._weights.
-    """
 
+def _reduce(x, w):
+    h = x.new_empty(len(x), 6144)
+    _collapse[(len(x), 12)](x, w, h, 512, enable_fp_fusion=False)
+    return h
+
+
+class _BranchInput(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, pre, mix):
-        if (
-            x.dtype != torch.bfloat16
-            or x.shape[1:] != (4, 6144)
-            or not all(t.is_contiguous() for t in (x, pre, mix))
-            or not 0 < len(x) <= 65535
-            or pre.shape != (len(x), 4)
-            or mix.shape != (len(x), 4, 4)
-            or pre.dtype != torch.float32
-            or mix.dtype != torch.float32
-        ):
-            raise ValueError("Expected four contiguous BF16 streams and FP32 mixing weights")
         ctx.save_for_backward(x, pre, mix)
-        h = x.new_empty(len(x), 6144)
-        residual = torch.empty_like(x, dtype=torch.float32)
-        _split[(len(x), 12)](x, pre, mix, h, residual, 6144, 512, False, enable_fp_fusion=False)
-        return h, residual
+        return _reduce(x, pre), x
 
     @staticmethod
-    def backward(ctx, dh, dy):
-        x, pre, mix = ctx.saved_tensors
-        dh, dy = dh.contiguous(), dy.contiguous()
-        dx = torch.empty_like(x)
-        _split[(len(x), 12)](dy, pre, mix, dh, dx, 6144, 512, True, enable_fp_fusion=False)
+    def backward(ctx, dh, g):
         from .stream_gradients import stream_weight_grads
 
-        dpre, dmix = stream_weight_grads(x, dh, dy)
+        x, pre, mix = ctx.saved_tensors
+        # A transposed upstream gradient selects a different eager BMM reduction order.
+        if not g.is_contiguous():
+            dy, dh = g.float(), dh.float()
+            xt = x.float().mT
+            dx = torch.bmm(mix.mT, dy) + pre[..., None] * dh[:, None]
+            return dx.bfloat16(), torch.bmm(dh[:, None], xt)[:, 0], torch.bmm(dy, xt)
+        dh = dh.contiguous()
+        dx = _combine(g, pre, mix, dh, True)
+        dpre, dmix = stream_weight_grads(x, dh, g)
         return dx, dpre, dmix
 
 
-class AddBranch(torch.autograd.Function):
-    """Add the post-weighted branch to the residual, preserving the FP32 sum before the output cast."""
-
+class _BranchOutput(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual, post, branch):
-        if (
-            residual.shape[1:] != (4, 6144)
-            or residual.dtype != torch.float32
-            or not all(t.is_contiguous() for t in (residual, post, branch))
-            or not 0 < len(branch) <= 65535
-            or branch.shape != (len(residual), 6144)
-            or post.shape != (len(branch), 4)
-            or post.dtype != torch.float32
-            or branch.dtype != torch.bfloat16
-        ):
-            raise ValueError("Expected FP32 residuals and post weights and a contiguous BF16 branch")
+    def forward(ctx, skip, post, mix, branch):
+        if branch.shape != (len(skip), 6144) or branch.dtype != torch.bfloat16 or not branch.is_contiguous():
+            raise ValueError("Expected a contiguous BF16 branch with 6144 channels")
         ctx.save_for_backward(post, branch)
-        out = torch.empty_like(residual, dtype=torch.bfloat16)
-        _branch[(len(out), 12)](residual, post, branch, out, 6144, 512, False, enable_fp_fusion=False)
-        return out
+        return _combine(skip, post, mix, branch, False)
 
     @staticmethod
     def backward(ctx, g):
         from .normalization import _row_dot
 
         post, branch = ctx.saved_tensors
-        db = torch.empty_like(branch)
-        g = g.contiguous()
-        dy = torch.empty_like(g, dtype=torch.float32) if ctx.needs_input_grad[0] else None
-        _branch[(len(g), 12)](g, post, db, dy, 6144, 512, True, enable_fp_fusion=False)
+        if not g.is_contiguous():
+            # Preserve strides through both sums and on the private skip edge.
+            dy = g.float()
+            db = (dy * post[..., None]).sum(1).bfloat16()
+            dp = (dy * branch.float()[:, None]).sum(2) if ctx.needs_input_grad[1] else None
+            return g, dp, None, db
+        db = _reduce(g, post)
         dp = _row_dot(g, branch, group=4).view_as(post) if ctx.needs_input_grad[1] else None
-        return dy, dp, db
+        return g, dp, None, db
+
+
+def run_branch(x, pre, post, mix, branch):
+    """Defer mix @ x to the branch output, and its derivative to the branch input.
+
+    The private skip edge carries x forward and the unmodified output gradient back.
+    _BranchInput owns both gradients of mix @ x so dx is rounded only after adding pre * dh.
+    """
+    if (
+        x.dtype != torch.bfloat16
+        or x.shape[1:] != (4, 6144)
+        or not 0 < len(x) <= 65535
+        or pre.shape != (len(x), 4)
+        or post.shape != pre.shape
+        or mix.shape != (len(x), 4, 4)
+        or not x.is_contiguous()
+        or not all(w.is_contiguous() and w.dtype == torch.float32 for w in (pre, post, mix))
+    ):
+        raise ValueError("Expected four contiguous BF16 streams and FP32 mixing weights")
+    hidden, skip = _BranchInput.apply(x, pre, mix)
+    return _BranchOutput.apply(skip, post, mix.detach(), branch(hidden))
