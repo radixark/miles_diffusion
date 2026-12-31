@@ -62,6 +62,13 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             raise ValueError(
                 "--magi2-fast-replay requires --magi2-cache-frozen-experts, FA4, Ulysses 8 and attention-only LoRA"
             )
+        retained = getattr(args, "magi2_retain_expert_layers", 0)
+        if retained and not (
+            1 <= retained <= 36 and getattr(args, "magi2_fast_replay", False) and not args.gradient_checkpointing
+        ):
+            raise ValueError(
+                "--magi2-retain-expert-layers requires 1..36 routed layers with fast replay and no layer checkpoints"
+            )
         if getattr(args, "magi2_replicate_frozen", False) and not (
             getattr(args, "magi2_fast_replay", False)
             and args.fsdp_frozen_params_in_forward_dtype
@@ -104,11 +111,18 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
     def configure(self, args: Namespace) -> None:
         self.sequence_parallel_size = args.sequence_parallel_size
         self.fast_replay = getattr(args, "magi2_fast_replay", False)
+        self.retain_expert_layers = getattr(args, "magi2_retain_expert_layers", 0)
         self.cache_frozen_experts = getattr(args, "magi2_cache_frozen_experts", False)
 
     def postprocess_model_after_build(self, model: torch.nn.Module) -> None:
         if self.cache_frozen_experts:
             model.cache_frozen_experts = True
+            if self.retain_expert_layers:
+                routed = [m for m in model.modules() if isinstance(m, Experts)]
+                if len(routed) < self.retain_expert_layers:
+                    raise ValueError("More retained expert projections requested than routed layers")
+                for module in routed[-self.retain_expert_layers :]:
+                    module.retain_gate_up = True
             for module in model.modules():
                 if isinstance(module, Experts):
                     module.cache_output = True

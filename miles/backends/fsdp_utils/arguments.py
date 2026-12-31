@@ -62,6 +62,8 @@ class FSDPArgs:
     magi2_fast_replay: bool = False
     # On large-memory EP8 hosts keep frozen non-expert block weights on every GPU.
     magi2_replicate_frozen: bool = False
+    # Keep gate/up outputs of the last N routed layers for backward. Zero recomputes every projection.
+    magi2_retain_expert_layers: int = 0
     # Ranks over which each expert-parallel rank's experts are sharded. The ranks left over by this and
     # expert_parallel_size hold whole copies of the experts, whatever dp_replicate_size is.
     expert_fsdp_size: int = 1

@@ -284,5 +284,39 @@ def test_router_choices_leave_normalized_weights_and_input_gradient_unchanged():
     assert torch.equal(torch.autograd.grad(weights, x, grad)[0], torch.autograd.grad(fast_weights, x, grad)[0])
 
 
+def test_retained_gate_up_skips_projection_without_changing_input_gradient(monkeypatch):
+    from miles.backends.fsdp_utils.models.native.magi2.frozen_experts import frozen_experts
+
+    torch.manual_seed(470)
+
+    def sample(*dims):
+        return torch.randn(*dims, device="cuda", dtype=torch.bfloat16) * 0.02
+
+    x = sample(512, 512).requires_grad_()
+    gate, down = sample(8, 4096, 512), sample(8, 512, 2048)
+    counts = torch.full((8,), 512, device="cuda")
+    source = torch.arange(512, device="cuda").repeat(8)
+    order = torch.arange(4096, device="cuda").view(8, 512).T.contiguous().view(-1)
+    dy = sample(4096, 512)
+    op = torch._grouped_mm
+    calls = []
+
+    def count(*args, **kw):
+        calls.append(args[0].shape)
+        return op(*args, **kw)
+
+    monkeypatch.setattr(torch, "_grouped_mm", count)
+
+    def run(keep):
+        calls.clear()
+        out = frozen_experts(x, gate, down, counts, routing=(source, order), retain_gate_up=keep)
+        (dx,) = torch.autograd.grad(out, x, dy)
+        assert len(calls) == (4 if keep else 5)
+        return out, dx
+
+    for ref, actual in zip(run(False), run(True), strict=True):
+        assert torch.equal(ref, actual)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

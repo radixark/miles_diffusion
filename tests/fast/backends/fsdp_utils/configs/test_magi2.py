@@ -221,6 +221,14 @@ def test_fast_replay_requires_attention_only_ulysses8():
     Magi2TrainPipelineConfig.validate_args(Namespace(**args))
     keep = dict(args, gradient_checkpointing=False, offload_train=False, fsdp_frozen_params_in_forward_dtype=True)
     Magi2TrainPipelineConfig.validate_args(Namespace(**keep))
+    Magi2TrainPipelineConfig.validate_args(Namespace(**keep, magi2_retain_expert_layers=4))
+    for change in [
+        dict(magi2_retain_expert_layers=-1),
+        dict(magi2_retain_expert_layers=37),
+        dict(magi2_retain_expert_layers=1, gradient_checkpointing=True),
+    ]:
+        with pytest.raises(ValueError, match="--magi2-retain-expert-layers"):
+            Magi2TrainPipelineConfig.validate_args(Namespace(**(keep | change)))
     replicated = dict(keep, magi2_replicate_frozen=True)
     Magi2TrainPipelineConfig.validate_args(Namespace(**replicated))
     for change in [dict(offload_train=True), dict(fsdp_frozen_params_in_forward_dtype=False)]:
