@@ -250,5 +250,39 @@ def test_attention_weight_merge_matches_forward_and_gradients(modes, dtype, dims
         assert torch.equal(left, right)
 
 
+@pytest.mark.parametrize("rows", [4503, 4504])
+def test_top8_keeps_source_order_at_the_cutoff(rows):
+    from miles.backends.fsdp_utils.models.native.magi2.select_experts import select_experts
+
+    torch.manual_seed(728)
+    scores = torch.randn(16, rows, 256, device="cuda").sigmoid()
+    bias = torch.randn(16, 256, device="cuda") * 0.1
+    scores[:4] = (scores[:4] * 8).round() - 4
+    bias[:4].zero_()
+    scores[0].fill_(-0.0)
+    scores[0, :, 1::2] = 0.0
+    bias[0].fill_(-0.0)
+    scores[1, :, 7:9] = float("nan")
+    scores[1, :, 3:7] = float("inf")
+    expected = (scores + bias[:, None]).topk(8, dim=-1).indices
+    assert torch.equal(select_experts(scores, bias.flatten()), expected)
+
+
+def test_router_choices_leave_normalized_weights_and_input_gradient_unchanged():
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import Router
+
+    torch.manual_seed(363)
+    router = Router(16, 256, 512, 8, 5.16).cuda().requires_grad_(False)
+    router.weight.normal_(0, 0.04)
+    router.expert_bias.normal_(0, 0.2)
+    x = torch.randn(153, 16, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    idx, weights = router(x)
+    fast_idx, fast_weights = router(x, fast=True)
+    assert torch.equal(idx, fast_idx)
+    assert torch.equal(weights, fast_weights)
+    grad = torch.randn_like(weights)
+    assert torch.equal(torch.autograd.grad(weights, x, grad)[0], torch.autograd.grad(fast_weights, x, grad)[0])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

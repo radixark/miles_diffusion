@@ -305,13 +305,26 @@ class Router(nn.Module):
         self.weight = nn.Parameter(torch.empty(num_heads * experts_per_head, head_dim))
         self.register_buffer("expert_bias", torch.zeros(num_heads * experts_per_head))
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, *, fast: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Ids over the experts of all heads, and weights, both [rows * heads, top_k], of ``x`` [rows, heads, D]."""
         by_head = (self.num_heads, self.experts_per_head)
         scores = torch.bmm(
             x.to(WIDE_DTYPE).transpose(0, 1), self.weight.unflatten(0, by_head).transpose(1, 2)
         ).sigmoid()
-        expert_ids = (scores + self.expert_bias.view(self.num_heads, 1, -1)).topk(self.top_k, dim=-1).indices
+        if (
+            fast
+            and by_head == (16, 256)
+            and self.top_k == 8
+            and scores.is_cuda
+            and scores.dtype == self.expert_bias.dtype == torch.float32
+            and scores.is_contiguous()
+            and self.expert_bias.is_contiguous()
+        ):
+            from .select_experts import select_experts
+
+            expert_ids = select_experts(scores, self.expert_bias)
+        else:
+            expert_ids = (scores + self.expert_bias.view(self.num_heads, 1, -1)).topk(self.top_k, dim=-1).indices
         weights = F.normalize(scores.gather(-1, expert_ids), p=1, dim=-1, eps=1e-12) * self.route_scale
         first_expert = torch.arange(self.num_heads, device=x.device) * self.experts_per_head
         expert_ids = expert_ids + first_expert[:, None, None]
@@ -395,7 +408,7 @@ class MultiHeadMoE(nn.Module):
 
     def _route(self, x, run):
         by_head = x.unflatten(-1, (self.num_heads, -1))
-        expert_ids, weights = self.router(by_head)
+        expert_ids, weights = self.router(by_head, fast=self.fast_replay)
         return run(by_head.flatten(0, 1), expert_ids, weights, self.experts).view_as(x)
 
 
