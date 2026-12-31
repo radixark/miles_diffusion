@@ -461,9 +461,9 @@ class HyperConnection(nn.Module):
         if self.fast_replay:
             from .residual import CollapseStreams, CombineStreams
 
-            out = branch(CollapseStreams.apply(wide_streams, pre))
+            out = branch(CollapseStreams.apply(wide_streams, pre, streams))
 
-            return CombineStreams.apply(wide_streams, post, mix, out)
+            return CombineStreams.apply(wide_streams, post, mix, out, streams)
         out = branch(torch.bmm(pre[:, None], wide_streams)[:, 0].to(HIDDEN_DTYPE))
         spread = post[..., None] * out.to(WIDE_DTYPE)[:, None]
         return (torch.bmm(mix, wide_streams) + spread).to(HIDDEN_DTYPE)

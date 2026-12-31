@@ -27,7 +27,7 @@ def _combine_streams(x, post, mix, branch, result, D: tl.constexpr, BLOCK: tl.co
 
 class CombineStreams(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, streams, post, mix, branch):
+    def forward(ctx, streams, post, mix, branch, source):
         if (
             streams.dtype != torch.float32
             or streams.shape[1:] != (4, 6144)
@@ -41,7 +41,9 @@ class CombineStreams(torch.autograd.Function):
             or mix.dtype != torch.float32
         ):
             raise ValueError("Expected contiguous MAGI-2 Base streams and a BF16 branch")
-        ctx.save_for_backward(streams, post, mix, branch)
+        # Both residual paths differentiate the same FP32 cast. Keep its BF16 source
+        # for backward, so the 40 layers do not retain another set of wide streams.
+        ctx.save_for_backward(source, post, mix, branch)
         result = torch.empty_like(streams, dtype=torch.bfloat16)
         _combine_streams[(len(streams), 6144 // 512)](
             streams, post, mix, branch, result, 6144, 512, False, enable_fp_fusion=False
@@ -50,7 +52,8 @@ class CombineStreams(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        streams, post, mix, branch = ctx.saved_tensors
+        source, post, mix, branch = ctx.saved_tensors
+        streams = source.float()
         dy = grad.float()
         dx = torch.empty_like(streams)
         _combine_streams[(len(streams), 6144 // 512)](
@@ -59,7 +62,7 @@ class CombineStreams(torch.autograd.Function):
         dpost = (dy * branch.float()[:, None]).sum(-1)
         dmix = torch.bmm(dy, streams.transpose(1, 2))
         dbranch = (dy * post[..., None]).sum(1).to(branch.dtype)
-        return dx, dpost, dmix, dbranch
+        return dx, dpost, dmix, dbranch, None
 
 
 @triton.jit
@@ -76,7 +79,7 @@ def _collapse(X, W, Out, D: tl.constexpr, BLOCK: tl.constexpr):
 
 class CollapseStreams(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, streams, pre):
+    def forward(ctx, streams, pre, source):
         if (
             streams.shape[1:] != (4, 6144)
             or not (pre.is_contiguous() and streams.is_contiguous())
@@ -86,14 +89,15 @@ class CollapseStreams(torch.autograd.Function):
             or pre.dtype != torch.float32
         ):
             raise ValueError("Expected four contiguous MAGI-2 Base streams")
-        ctx.save_for_backward(streams, pre)
+        ctx.save_for_backward(source, pre)
         out = streams.new_empty((len(streams), 6144), dtype=torch.bfloat16)
         _collapse[(len(streams), 6144 // 512)](streams, pre, out, 6144, 512, enable_fp_fusion=False)
         return out
 
     @staticmethod
     def backward(ctx, grad):
-        streams, pre = ctx.saved_tensors
+        source, pre = ctx.saved_tensors
+        streams = source.float()
         grad = grad.float()[:, None]
         dpre = torch.bmm(grad, streams.transpose(1, 2))[:, 0]
-        return pre[..., None] * grad, dpre
+        return pre[..., None] * grad, dpre, None
