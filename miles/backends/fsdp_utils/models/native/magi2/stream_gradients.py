@@ -35,7 +35,8 @@ def _sum_lanes(x):
 
 @triton.jit
 def _stream_dots(X, G, Out, N, MIX: tl.constexpr):
-    ROWS: tl.constexpr = 2 if MIX else 4
+    # B300 at ~4,500 rows. Give each mix row one warp to limit register pressure.
+    ROWS: tl.constexpr = 8 if MIX else 2
     TILE: tl.constexpr = 256 if MIX else 512
     p = tl.arange(0, 64 * ROWS)
     base = tl.program_id(0) * ROWS
@@ -47,7 +48,7 @@ def _stream_dots(X, G, Out, N, MIX: tl.constexpr):
     d1 = d0
     d2 = d0
     d3 = d0
-    for k in tl.range(6144 // TILE, num_stages=2):
+    for k in tl.range(6144 // TILE, num_stages=1):
         s0 = tl.full((64 * ROWS,), 0.0, tl.float32)
         s1 = s0
         s2 = s0
@@ -58,9 +59,9 @@ def _stream_dots(X, G, Out, N, MIX: tl.constexpr):
             g = G + g_offset + pos
             s0 = tl.fma(x, tl.load(g, row < N, other=0.0).to(tl.float32), s0)
             if MIX:
-                s1 = tl.fma(x, tl.load(g + 6144, row < N, other=0.0), s1)
-                s2 = tl.fma(x, tl.load(g + 12288, row < N, other=0.0), s2)
-                s3 = tl.fma(x, tl.load(g + 18432, row < N, other=0.0), s3)
+                s1 = tl.fma(x, tl.load(g + 6144, row < N, other=0.0).to(tl.float32), s1)
+                s2 = tl.fma(x, tl.load(g + 12288, row < N, other=0.0).to(tl.float32), s2)
+                s3 = tl.fma(x, tl.load(g + 18432, row < N, other=0.0).to(tl.float32), s3)
         d0 += s0
         if MIX:
             d1 += s1
@@ -82,13 +83,13 @@ def stream_weight_grads(x, dh, dy):
     # cuBLAS changes its reduction order for short rows of batched products.
     if n < 4096:
         xt = x.float().mT
-        return torch.bmm(dh.float()[:, None], xt)[:, 0], torch.bmm(dy, xt)
+        return torch.bmm(dh.float()[:, None], xt)[:, 0], torch.bmm(dy.float(), xt)
     pre = x.new_empty(n, 4, dtype=torch.float32)
     mix = x.new_empty(n, 4, 4, dtype=torch.float32)
-    _stream_dots[(triton.cdiv(n, 4),)](
+    _stream_dots[(triton.cdiv(n, 2),)](
         x, dh, pre, n, False, num_warps=1, enable_fp_fusion=False, enable_reflect_ftz=False
     )
-    _stream_dots[(triton.cdiv(n, 2),)](
-        x, dy, mix, n, True, num_warps=1, enable_fp_fusion=False, enable_reflect_ftz=False
+    _stream_dots[(triton.cdiv(n, 8),)](
+        x, dy, mix, n, True, num_warps=8, enable_fp_fusion=False, enable_reflect_ftz=False
     )
     return pre, mix
