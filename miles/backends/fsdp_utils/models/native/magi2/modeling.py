@@ -84,6 +84,15 @@ def _rms_normalize(x: torch.Tensor) -> torch.Tensor:
 class ModalityRMSNorm(nn.Module):
     """RMSNorm with one weight per modality, or one for all rows, on rows sorted by modality."""
 
+    fast_replay = False
+
+    def branch_input(self, x, rows_per_modality):
+        if self.fast_replay:
+            from .normalization import normalize
+
+            return normalize(x, self, rows_per_modality)
+        return self(x, rows_per_modality).to(HIDDEN_DTYPE)
+
     def __init__(self, dim: int, num_modalities: int = 1):
         super().__init__()
         self.num_modalities = num_modalities
@@ -390,9 +399,16 @@ class HyperConnection(nn.Module):
         self.proj = ModalityLinear(num_streams * hidden_size, num_logits, num_modalities)
         self.bias = nn.Parameter(torch.empty(num_logits))
 
-    def forward(self, streams: torch.Tensor, rows_per_modality: list[int], branch) -> torch.Tensor:
+    def _weights(self, streams, rows_per_modality):
         n = self.num_streams
-        logits = self.proj(_rms_normalize(streams.flatten(1)), rows_per_modality) + self.bias
+        if self.fast_replay:
+            from .normalization import normalize
+
+            features = normalize(streams.flatten(1))
+        else:
+            features = _rms_normalize(streams.flatten(1))
+        logits = self.proj(features, rows_per_modality) + self.bias
+        del features
         pre, post, mix = logits.split((n, n, n * n), dim=-1)
         mix = mix.unflatten(-1, (n, n)).softmax(dim=-1) + self.EPS
         for _ in range(self.SINKHORN_ITERATIONS):
@@ -402,16 +418,25 @@ class HyperConnection(nn.Module):
         def rounded(weights):
             return weights.to(HIDDEN_DTYPE).to(WIDE_DTYPE)
 
+        return rounded(pre.sigmoid()), rounded(2 * post.sigmoid()), rounded(mix)
+
+    def forward(self, streams: torch.Tensor, rows_per_modality: list[int], branch) -> torch.Tensor:
+        if self.fast_replay:
+            from .frozen_experts import retain_once
+
+            pre, post, mix = retain_once(self, self._weights, streams, rows_per_modality)
+        else:
+            pre, post, mix = self._weights(streams, rows_per_modality)
         wide_streams = streams.to(WIDE_DTYPE)
         if self.fast_replay:
             from .residual import CollapseStreams, CombineStreams
 
-            out = branch(CollapseStreams.apply(wide_streams, rounded(pre.sigmoid())))
+            out = branch(CollapseStreams.apply(wide_streams, pre))
 
-            return CombineStreams.apply(wide_streams, rounded(2 * post.sigmoid()), rounded(mix), out)
-        out = branch(torch.bmm(rounded(pre.sigmoid())[:, None], wide_streams)[:, 0].to(HIDDEN_DTYPE))
-        spread = rounded(2 * post.sigmoid())[..., None] * out.to(WIDE_DTYPE)[:, None]
-        return (torch.bmm(rounded(mix), wide_streams) + spread).to(HIDDEN_DTYPE)
+            return CombineStreams.apply(wide_streams, post, mix, out)
+        out = branch(torch.bmm(pre[:, None], wide_streams)[:, 0].to(HIDDEN_DTYPE))
+        spread = post[..., None] * out.to(WIDE_DTYPE)[:, None]
+        return (torch.bmm(mix, wide_streams) + spread).to(HIDDEN_DTYPE)
 
 
 class TransformerLayer(nn.Module):

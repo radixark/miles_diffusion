@@ -43,7 +43,7 @@ def _activation(X, Y, DY, DX, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: 
 class _LayerCache:
     # MAGI-2 has exactly one routed expert block per MoE layer.
     output: torch.Tensor | None = None
-    retained: dict[torch.nn.Module, torch.Tensor] = field(default_factory=dict)
+    retained: dict[torch.nn.Module, torch.Tensor | tuple[torch.Tensor, ...]] = field(default_factory=dict)
 
 
 _cache: ContextVar[_LayerCache | None] = ContextVar("magi2_expert_result", default=None)
@@ -78,7 +78,11 @@ def retain_once(module, fn, *args):
         return state.retained[module]
     with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, lambda tensor: tensor):
         result = fn(*args)
-    state.retained[module] = result.detach().requires_grad_(result.requires_grad)
+
+    def detached(tensor):
+        return tensor.detach().requires_grad_(tensor.requires_grad)
+
+    state.retained[module] = tuple(detached(t) for t in result) if isinstance(result, tuple) else detached(result)
     return result
 
 

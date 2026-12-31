@@ -85,9 +85,15 @@ def test_fast_hyper_connection_matches_eager():
     x = torch.randn(107, 4, 6144, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     grad = torch.randn_like(x)
 
+    from torch.utils.checkpoint import checkpoint
+
+    from miles.backends.fsdp_utils.models.native.magi2.frozen_experts import checkpoint_contexts
+
     def run(enabled):
         layer.fast_replay = enabled
-        out = layer(x, [len(x)], lambda branch: branch.sin())
+        out = checkpoint(
+            layer, x, [len(x)], lambda branch: branch.sin(), use_reentrant=False, context_fn=checkpoint_contexts
+        )
         (dx,) = torch.autograd.grad(out, x, grad)
         return out.detach(), dx
 
@@ -95,6 +101,23 @@ def test_fast_hyper_connection_matches_eager():
     for _ in range(2):
         for expected, actual in zip(ref, run(True), strict=True):
             assert torch.equal(expected, actual)
+
+
+@pytest.mark.parametrize("groups", [1, 3])
+def test_branch_rms_keeps_bf16_rounding(groups):
+    from miles.backends.fsdp_utils.models.native.magi2.modeling import ModalityRMSNorm
+
+    torch.manual_seed(153)
+    counts = [4460, 0, 43]
+    x = torch.randn(sum(counts), 6144, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    norm = ModalityRMSNorm(6144, groups).cuda().requires_grad_(False)
+    norm.weight.normal_()
+    ref = norm.branch_input(x, counts)
+    norm.fast_replay = True
+    fast = norm.branch_input(x, counts)
+    dy = torch.randn_like(ref)
+    assert torch.equal(fast, ref)
+    assert torch.equal(torch.autograd.grad(ref, x, dy)[0], torch.autograd.grad(fast, x, dy)[0])
 
 
 def test_backward_sums_in_expert_id_order():

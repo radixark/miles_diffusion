@@ -15,6 +15,7 @@ from miles.backends.fsdp_utils.models.native.magi2.modeling import (
     Experts,
     HyperConnection,
     ModalityLinear,
+    ModalityRMSNorm,
     MultiHeadMoE,
 )
 from miles.utils.types import CondKwargs
@@ -101,7 +102,9 @@ class Magi2TrainPipelineConfig(TrainPipelineConfig):
             for module in model.modules():
                 if isinstance(module, Experts):
                     module.cache_output = True
-                if self.fast_replay and isinstance(module, (Attention, MultiHeadMoE, ModalityLinear, HyperConnection)):
+                if self.fast_replay and isinstance(
+                    module, (Attention, MultiHeadMoE, ModalityLinear, HyperConnection, ModalityRMSNorm)
+                ):
                     module.fast_replay = True
 
     def prepare_cond_kwargs(self, cond: CondKwargs | None, device: torch.device) -> dict:
