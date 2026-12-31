@@ -22,7 +22,7 @@ from miles.rollout.rm_hub import create_colocated_reward_pools
 from miles.rollout.rm_hub.core import ColocatedRewardSlots, bundle_deal_order
 from miles.rollout.sft_rollout import SftEncodePool
 from miles.utils import tracking_utils
-from miles.utils.arguments import rollout_merges_lora
+from miles.utils.arguments import rollout_merges_lora, uses_trainer_rollout
 from miles.utils.health_monitor import RolloutHealthMonitor
 from miles.utils.http_utils import _wrap_ipv6, find_available_port, get_host_info, init_http_client
 from miles.utils.iter_utils import group_by
@@ -112,7 +112,13 @@ class RolloutManager:
         # pools outlive every rollout call, so the manager seats them and the rm functions find them as singletons
         _, bundle_indices, gpu_ids = pg
         self.reward_slots = ColocatedRewardSlots(
-            bundle_deal_order(bundle_indices, gpu_ids, args.num_gpus_per_node, args.rollout_num_gpus_per_engine)
+            bundle_deal_order(
+                bundle_indices,
+                gpu_ids,
+                args.num_gpus_per_node,
+                args.rollout_num_gpus_per_engine,
+                sp_size=args.sequence_parallel_size if uses_trainer_rollout(args) else 1,
+            )
         )
         self.reward_pools = create_colocated_reward_pools(args, pg, self.reward_slots)
         logger.info("RolloutManager colocated reward slots: %s", self.reward_slots)
