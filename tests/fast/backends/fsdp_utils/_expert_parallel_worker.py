@@ -153,11 +153,22 @@ def check_loaded_model_gradients(ep_size, no_split_modules, reduce_dtype):
         assert (parameter.grad.full_tensor() - expected.grad).abs().max() < tolerance * scale, label
 
 
+def check_split_isolates_world_group(world):
+    assert world.get_group() is dist.group.WORLD
+    first, second = ToyExperts(), ToyExperts()
+    split_experts(first, world)
+    split_experts(second, world)
+    assert first.ep_group is not dist.group.WORLD
+    assert first.ep_group is second.ep_group
+    assert dist.get_process_group_ranks(first.ep_group) == list(range(dist.get_world_size()))
+
+
 def main():
     dist.init_process_group("gloo")
     torch.set_default_dtype(torch.float64)
     mixed_precision._SUPPORTED_DTYPES["fp64"] = torch.float64
     world = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=("world",))
+    check_split_isolates_world_group(world)
     for ep_size in (1, 2, 4):
         for case in ("uneven", "one_rank_empty", "one_expert"):
             check_matches_unrouted(world, ep_size, case)

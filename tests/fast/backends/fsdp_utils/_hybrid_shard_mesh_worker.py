@@ -2,10 +2,12 @@
 
 import os
 import sys
+from datetime import timedelta
 
 import torch.distributed as dist
 
-from miles.backends.fsdp_utils.parallel import build_fsdp_meshes, build_sp_groups
+from miles.backends.fsdp_utils.parallel import build_fsdp_meshes, build_sp_groups, isolate_from_default_group
+from miles.utils.distributed_utils import group_timeout, init_gloo_group
 
 # (dp_replicate, dp_shard, ring, ulysses) over 4 ranks
 CONFIGS = [
@@ -14,6 +16,8 @@ CONFIGS = [
     (2, 1, 1, 2),  # hybrid sharding x Ulysses
     (2, 1, 2, 1),  # hybrid sharding x Ring
     (1, 1, 2, 2),  # full USP, no replicate
+    (1, 1, 1, 4),  # full-world Ulysses (sp == world_size)
+    (1, 1, 4, 1),  # full-world Ring (sp == world_size)
 ]
 
 
@@ -45,7 +49,11 @@ def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree)
         )
         assert dist.get_rank(ulysses_group) == sp_rank % ulysses_degree
         if ring_degree == 1:
-            assert ulysses_group is sp_mesh.get_group()
+            if sp_size == world_size:
+                assert sp_mesh.get_group() is dist.group.WORLD
+                assert ulysses_group is not dist.group.WORLD
+            else:
+                assert ulysses_group is sp_mesh.get_group()
     else:
         assert ulysses_group is None
     if ring_degree > 1:
@@ -53,7 +61,11 @@ def check(rank, world_size, dp_replicate, dp_shard, ring_degree, ulysses_degree)
         assert dist.get_process_group_ranks(ring_group) == list(range(ring_start, sp_start + sp_size, ulysses_degree))
         assert dist.get_rank(ring_group) == sp_rank // ulysses_degree
         if ulysses_degree == 1:
-            assert ring_group is sp_mesh.get_group()
+            if sp_size == world_size:
+                assert sp_mesh.get_group() is dist.group.WORLD
+                assert ring_group is not dist.group.WORLD
+            else:
+                assert ring_group is sp_mesh.get_group()
     else:
         assert ring_group is None
 
@@ -93,9 +105,21 @@ def check_expert_view(rank, world_size):
     experts = build_fsdp_meshes("cpu", world_size, dp_replicate=2, sp_size=1, ep_size=4, expert_fsdp_size=1)["experts"]
     assert mesh_group_ranks(experts["ep"]) == list(range(world_size))
 
+    # Isolating the default world group caches one dedicated PG and inherits the world timeout.
+    isolated_a = isolate_from_default_group(dist.group.WORLD)
+    isolated_b = isolate_from_default_group(dist.group.WORLD)
+    assert isolated_a is not dist.group.WORLD
+    assert isolated_a is isolated_b
+    assert dist.get_process_group_ranks(isolated_a) == list(range(world_size))
+    assert group_timeout(isolated_a) == timedelta(minutes=42)
+
+    gloo_pg = init_gloo_group()
+    assert gloo_pg is not dist.group.WORLD
+    assert group_timeout(gloo_pg) == timedelta(minutes=42)
+
 
 def main():
-    dist.init_process_group("gloo")
+    dist.init_process_group("gloo", timeout=timedelta(minutes=42))
     rank, world_size = dist.get_rank(), dist.get_world_size()
     for config in CONFIGS:
         assert config[0] * config[1] * config[2] * config[3] == world_size, config

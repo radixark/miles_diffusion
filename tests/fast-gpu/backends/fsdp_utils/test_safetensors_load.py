@@ -7,7 +7,7 @@
 
 from tests.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, suite="stage-b-5-gpu-h200", labels=["fsdp"])
+register_cuda_ci(est_time=120, suite="stage-b-5-gpu-h200", labels=["fsdp"])
 
 import os
 import subprocess
@@ -19,7 +19,8 @@ import torch
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
-def test_ranks_read_their_own_shards(tmp_path):
+@pytest.mark.parametrize("backend", ["nccl", "cpu:gloo,cuda:nccl"])
+def test_ranks_read_their_own_shards(tmp_path, backend):
     result = subprocess.run(
         [
             sys.executable,
@@ -30,6 +31,7 @@ def test_ranks_read_their_own_shards(tmp_path):
             "--nproc_per_node=2",
             str(Path(__file__).with_name("_safetensors_load_worker.py")),
             str(tmp_path),
+            backend,
         ],
         # The worker imports the CPU test's harness from the `tests` package at the repository root.
         env={

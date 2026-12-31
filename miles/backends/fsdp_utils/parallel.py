@@ -1,14 +1,39 @@
 import logging
 from argparse import Namespace
+from weakref import WeakKeyDictionary
 
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import get_gloo_group, group_timeout
 
 from ..training_utils.parallel import ParallelState
 
 logger = logging.getLogger(__name__)
+
+_ISOLATED_ALL_TO_ALL_GROUPS: WeakKeyDictionary[dist.ProcessGroup, dist.ProcessGroup] = WeakKeyDictionary()
+
+
+def isolate_from_default_group(group: dist.ProcessGroup) -> dist.ProcessGroup:
+    """Return a dedicated process group when ``group`` aliases ``dist.group.WORLD``.
+
+    ``DeviceMesh._unflatten`` reuses the default world group whenever an axis spans every rank. Running
+    ``all_to_all_single`` on that shared communicator after a 1-to-all collective on the default group can deadlock in
+    NCCL's lazy P2P setup across nodes when ``NCCL_CUMEM_ENABLE=0``. Caching one replacement group per default group
+    keeps all-to-all traffic off ``dist.group.WORLD`` without allocating redundant communicators across layers or
+    between full-world EP and SP.
+    """
+    if group is not dist.group.WORLD or dist.get_world_size(group) <= 1:
+        return group
+    isolated = _ISOLATED_ALL_TO_ALL_GROUPS.get(group)
+    if isolated is None:
+        isolated = dist.new_group(
+            ranks=list(range(dist.get_world_size(group))),
+            timeout=group_timeout(group),
+            group_desc="isolated_all_to_all",
+        )
+        _ISOLATED_ALL_TO_ALL_GROUPS[group] = isolated
+    return isolated
 
 
 def build_fsdp_meshes(
@@ -52,9 +77,9 @@ def build_sp_groups(
 
     sp_group = sp_mesh.get_group()
     if ring_degree == 1:
-        return sp_group, None
+        return isolate_from_default_group(sp_group), None
     if ulysses_degree == 1:
-        return None, sp_group
+        return None, isolate_from_default_group(sp_group)
     usp_mesh = sp_mesh._unflatten(0, (ring_degree, ulysses_degree), ("ring", "ulysses"))
     return usp_mesh["ulysses"].get_group(), usp_mesh["ring"].get_group()
 
