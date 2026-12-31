@@ -412,5 +412,27 @@ def test_quack_saved_pairs_match_raw_bf16_projection(retain):
     assert torch.equal(dz, expected)
 
 
+@pytest.mark.parametrize("rows", [4312, 4319, 4503, 4504])
+def test_stream_projection_matches_full_precision_reductions(rows):
+    import os
+
+    from miles.backends.fsdp_utils.models.native.magi2.normalization import _rms_backward, _row_dot
+    from miles.backends.fsdp_utils.models.native.magi2.stream_projection import _SPLITS, _Project
+
+    if torch.cuda.get_device_capability() != (10, 3) or os.getenv("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":
+        pytest.skip("Projection split matches the SM103 deterministic workspace")
+    torch.manual_seed(521)
+    x = torch.randn(rows, 24576, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    weight = torch.randn(24, 24576, device="cuda") * 0.01
+    g = torch.randn(rows, 24, device="cuda")
+    with torch.no_grad():
+        r = torch.rsqrt(_row_dot(x) * (1.0 / 24576) + 1e-6)
+        logits = (x.float() * r) @ weight.T
+        dx = _rms_backward(x, g @ weight, None, r, 0, 0)
+    actual = _Project.apply(x, weight, _SPLITS[rows])
+    assert torch.equal(actual, logits)
+    assert torch.equal(torch.autograd.grad(actual, x, g)[0], dx)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
