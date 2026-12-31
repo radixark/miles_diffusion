@@ -40,6 +40,7 @@ jobs:
   build-and-push:
     # A non-GPU builder: the arm64 half runs under QEMU for most of an hour, which must not hold a GPU runner.
     runs-on: ["docker-build"]
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     timeout-minutes: 180
     steps:
       # Every runner on this host shares one ~/.docker; a per-job config keeps setup-buildx's builder and the Docker

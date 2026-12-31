@@ -34,12 +34,7 @@ on:
         type: string
         default: ''
 
-permissions:
-  contents: write
-  # The image preflight lists docker-build.yml runs.
-  actions: read
-  # report-ci-status stamps the release-ci commit status release-tag.yml checks.
-  statuses: write
+permissions: {}
 
 concurrency:
   # A re-dispatch on the same branch (after a cherry-pick) supersedes the
@@ -51,6 +46,12 @@ concurrency:
 jobs:
   cut-release-branch:
     if: github.repository == 'radixark/miles_diffusion'
+    environment: release
+    permissions:
+      contents: write
+      actions: read  # The image preflight lists docker-build.yml runs.
+    env:
+      BRANCH_NAME: ${{ inputs.branch_name }}
     runs-on: ubuntu-latest
     outputs:
       ci_image_tag: ${{ steps.freeze.outputs.ci_image_tag }}
@@ -59,21 +60,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: refs/heads/main
           fetch-depth: 0
 
       - name: Validate inputs
         id: validate
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if [[ ! "$BRANCH_NAME" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Branch name must match 'release/vX.Y.Z', got '$BRANCH_NAME'"
             exit 1
           fi
-          COMMIT_SHA="${{ github.event.inputs.commit_sha }}"
           [ -z "$COMMIT_SHA" ] && COMMIT_SHA=$(git rev-parse HEAD)
-          if ! git merge-base --is-ancestor "$COMMIT_SHA" main; then
-            echo "::error::Commit '$COMMIT_SHA' is not on main"
+          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$COMMIT_SHA" HEAD; then
+            echo "::error::Expected a full commit SHA on main, got '$COMMIT_SHA'"
             exit 1
           fi
           echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
@@ -81,7 +82,6 @@ jobs:
       - name: Check if branch already exists
         id: check_exists
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if git ls-remote --exit-code --heads origin "$BRANCH_NAME" > /dev/null 2>&1; then
             echo "Branch '$BRANCH_NAME' exists; skipping creation, re-running tests"
             echo "branch_exists=true" >> "$GITHUB_OUTPUT"
@@ -130,11 +130,10 @@ jobs:
           DEV_IMAGE_TAG: ${{ steps.preflight.outputs.dev_image_tag }}
           DEV_IMAGE_DIGEST: ${{ steps.preflight.outputs.dev_image_digest }}
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if [ "${{ steps.check_exists.outputs.branch_exists }}" = "true" ]; then
             # Existing branch: reuse its committed lockfile for the CI image tag.
-            git fetch origin "$BRANCH_NAME"
-            git checkout "$BRANCH_NAME"
+            git fetch origin "refs/heads/$BRANCH_NAME"
+            git checkout --detach FETCH_HEAD
             if [ ! -f release-lock.json ]; then
               echo "::error::$BRANCH_NAME has no release-lock.json; only branches created by this workflow can be re-tested"
               exit 1
@@ -198,7 +197,7 @@ jobs:
         run: |
           {
             echo "## Release Branch Cut"
-            echo "- Branch: \`${{ github.event.inputs.branch_name }}\`"
+            echo "- Branch: \`$BRANCH_NAME\`"
             echo "- Tested SHA: \`${{ steps.freeze.outputs.tested_sha }}\`"
             echo "- CI image: \`radixark/miles_diffusion:${{ steps.freeze.outputs.ci_image_tag }}\`"
             echo "- Once fully green, confirm the branch still points to the tested SHA, keep it frozen, then tag:"
@@ -227,6 +226,8 @@ jobs:
   # re-dispatch stamps nothing; a re-dispatch on the same SHA overwrites the
   # same context (newest status per context wins).
   report-ci-status:
+    permissions:
+      statuses: write
     needs: [cut-release-branch, run-tests]
     if: always() && !cancelled() && needs.cut-release-branch.result == 'success'
     runs-on: ubuntu-latest

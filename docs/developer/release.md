@@ -38,6 +38,15 @@ sources, not byte-identical images.
 
 ## Before you start
 
+- A repository admin must protect the [`release` environment](https://github.com/radixark/miles_diffusion/settings/environments).
+  Select branches `main`, `release/*` and tag `v*`, and require a release maintainer or team to
+  review deployments. Naming the environment in YAML alone does not enforce approval.
+  Approve the branch cut and any cherry-pick in Actions. Tagging and Docker publishing each
+  require a separate approval.
+- Both rolling Docker builds (cu129 and cu13) use `release` for manual dispatches. For automatic
+  builds, restrict the `publish` environment to the `main` branch without required reviewers or
+  a wait timer so a merge can still publish the CI images unattended.
+
 - Authenticate `gh` to `radixark/miles_diffusion` with permission to run workflows, push release
   refs, and open pull requests. GitHub Actions in this repository cannot open pull requests, so
   the bump PR is yours.
@@ -157,7 +166,7 @@ that is the operator check above.
 
 ## 5. Verify the published image
 
-`release-docker.yml` checks out `v${EXACT_VERSION}`, reads its `release-lock.json`, and builds
+`release-docker.yml` checks out `refs/tags/v${EXACT_VERSION}`, reads its `release-lock.json`, and builds
 `radixark/miles_diffusion:v${EXACT_VERSION}` on the self-hosted runner with
 `SGLANG_IMAGE_TAG=<tag>@<digest>`, `SGLANG_DIFFUSION_COMMIT=<locked>` and
 `MILES_DIFFUSION_COMMIT=<tagged commit>`. It never moves `latest`.
@@ -168,11 +177,11 @@ docker run --rm "radixark/miles_diffusion:v${EXACT_VERSION}" \
   bash -c 'git -C /root/miles_diffusion rev-parse HEAD; git -C /sgl-workspace/sglang rev-parse HEAD'
 ```
 
-Both SHAs must match the tag and the lockfile. To retry a failed build, keep the two inputs
-paired to the same tag:
+Both SHAs must match the tag and the lockfile. Retry with the exact version. If you also
+supply `ref`, it must equal `v${EXACT_VERSION}`. Branches and other tags are rejected.
 
 ```bash
-gh workflow run release-docker.yml -f version="${EXACT_VERSION}" -f ref="v${EXACT_VERSION}"
+gh workflow run release-docker.yml -f version="${EXACT_VERSION}"
 ```
 
 Never alter a published tag; a shipped bug gets a new exact version (`.postN`) through steps
