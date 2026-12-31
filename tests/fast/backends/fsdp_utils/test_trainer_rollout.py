@@ -6,12 +6,14 @@ from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=["fsdp"])
 
+import logging
 from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+import miles.backends.fsdp_utils.trainer_rollout as trainer_rollout_mod
 from miles.backends.fsdp_utils.configs.cosmos3 import Cosmos3TrainPipelineConfig
 from miles.backends.fsdp_utils.configs.flux3_image import Flux3ImageTrainPipelineConfig
 from miles.backends.fsdp_utils.configs.h3 import H3TrainPipelineConfig
@@ -25,12 +27,14 @@ from miles.backends.fsdp_utils.trainer_rollout import (
     TrainerRolloutResult,
     TrainerRolloutTask,
     _GroupDenoiseState,
+    _log_lockstep_forward_stats,
     run_trainer_rollout_denoise,
     shard_trainer_rollout_tasks,
     truncate_rollout_schedule,
 )
 from miles.ray.data_conversion_hub.dmd2 import expand_samples_to_train_pairs as expand_dmd2_pairs
 from miles.ray.data_conversion_hub.flow_grpo import expand_samples_to_train_pairs as expand_grpo_pairs
+from miles.rollout.step_strategy_hub import stop_at_balanced_step
 from miles.rollout.trainer_diffusion_rollout import _apply_trainer_result_to_sample
 from miles.utils.arguments import (
     rollout_merges_lora,
@@ -180,6 +184,174 @@ def test_lpt_sharding_balances_variable_costs():
     shards = shard_trainer_rollout_tasks(tasks, dp_size=2, primary_stream="visual")
     steps_per_rank = [sum(t.stop_step_index + 1 for t in shard) for shard in shards]
     assert steps_per_rank == [5, 5]
+
+
+@pytest.mark.parametrize(
+    "step_counts, dp_size, expected_sorted_loads",
+    [
+        # LPT alone yields [5, 7]; 1-for-1 swap tightens to [6, 6].
+        ([3, 3, 2, 2, 2], 2, [6, 6]),
+        # LPT alone yields [7, 8, 9]; 1-for-1 swap tightens to [8, 8, 8].
+        ([4, 4, 4, 3, 3, 2, 2, 2], 3, [8, 8, 8]),
+        # LPT alone yields [8, 10]; 1-for-1 swap tightens to [9, 9].
+        ([5, 4, 3, 3, 3], 2, [9, 9]),
+        # LPT yields [13, 13, 17]; pass 1 swaps to [13, 15, 15], pass 2 1-moves to [14, 14, 15].
+        ([7, 7, 7, 5, 5, 5, 5, 1, 1], 3, [14, 14, 15]),
+    ],
+    ids=["dp2-33222-swap", "dp3-44433222-swap", "dp2-54333-swap", "dp3-777555511-swap-and-move"],
+)
+def test_sharding_refinement_tightens_non_optimal_lpt_partitions(step_counts, dp_size, expected_sorted_loads):
+    """Local 1-move/1-swap refinement must close gaps where greedy LPT stops above the optimal makespan."""
+    max_steps = max(step_counts)
+    tasks = [
+        TrainerRolloutTask(
+            sample_index=idx,
+            seed=idx,
+            initial_latents={"visual": torch.zeros(2, 4)},
+            uncut_sigmas={"visual": torch.linspace(1.0, 0.0, max_steps + 1)},
+            uncut_timesteps={"visual": torch.linspace(1000.0, 100.0, max_steps)},
+            denoising_env=DenoisingEnv(),
+            stop_step_index=steps - 1,
+        )
+        for idx, steps in enumerate(step_counts)
+    ]
+    shards = shard_trainer_rollout_tasks(tasks, dp_size=dp_size, primary_stream="visual")
+    assigned_indices = sorted(t.sample_index for shard in shards for t in shard)
+    assert assigned_indices == list(range(len(tasks)))
+    steps_per_rank = sorted(sum(t.stop_step_index + 1 for t in shard) for shard in shards)
+    assert steps_per_rank == expected_sorted_loads
+
+
+@pytest.mark.parametrize(
+    "num_steps, dp_size, batch_size, rollout_seed",
+    [
+        # Each config misses the integer remainder floor under greedy LPT alone.
+        (4, 8, 22, 2),
+        (4, 8, 23, 0),
+        (6, 3, 8, 2),
+        (8, 4, 12, 0),
+    ],
+    ids=["s4-dp8-b22", "s4-dp8-b23", "s6-dp3-b8", "s8-dp4-b12"],
+)
+def test_sharding_refinement_hits_integer_floor_on_non_divisible_balanced_rollouts(
+    num_steps, dp_size, batch_size, rollout_seed
+):
+    """Non-divisible rollout sizes under stop_at_balanced_step must reach the integer remainder floor."""
+    args = Namespace(rollout_seed=rollout_seed)
+    tasks = []
+    for idx in range(batch_size):
+        _, _, stop = stop_at_balanced_step(args, Sample(group_index=idx), num_steps=num_steps, seed=idx)
+        tasks.append(
+            TrainerRolloutTask(
+                sample_index=idx,
+                seed=idx,
+                initial_latents={"visual": torch.zeros(2, 4)},
+                uncut_sigmas={"visual": torch.linspace(1.0, 0.0, num_steps + 1)},
+                uncut_timesteps={"visual": torch.linspace(1000.0, 100.0, num_steps)},
+                denoising_env=DenoisingEnv(),
+                stop_step_index=stop,
+            )
+        )
+    shards = shard_trainer_rollout_tasks(tasks, dp_size=dp_size, primary_stream="visual")
+    steps_per_rank = [sum(t.stop_step_index + 1 for t in shard) for shard in shards]
+    total_steps = sum(steps_per_rank)
+    theoretical_floor = max((total_steps + dp_size - 1) // dp_size, max(t.stop_step_index + 1 for t in tasks))
+    assert max(steps_per_rank) == theoretical_floor
+
+
+def test_sharding_refinement_preserves_lockstep_step_ceiling_on_mixed_sequence_lengths():
+    """Refining heterogeneous steps * seq_len cost must never raise max per-rank forward steps."""
+    # LPT produces cost=[150k, 130k] with steps=[10, 10]; an unguarded swap would equalize cost to
+    # [140k, 140k] while regressing lockstep forwards to [8, 12].
+    specs = [(3, 10_000), (2, 20_000), (4, 10_000), (1, 20_000), (3, 10_000), (1, 20_000), (2, 10_000), (4, 20_000)]
+    seq_len_by_index = {idx: seq_len for idx, (_steps, seq_len) in enumerate(specs)}
+    tasks = [
+        TrainerRolloutTask(
+            sample_index=idx,
+            seed=idx,
+            initial_latents={"visual": torch.zeros(2, 4)},
+            uncut_sigmas={"visual": torch.linspace(1.0, 0.0, 5)},
+            uncut_timesteps={"visual": torch.tensor([1000.0, 750.0, 500.0, 250.0])},
+            denoising_env=DenoisingEnv(),
+            stop_step_index=steps - 1,
+        )
+        for idx, (steps, _seq_len) in enumerate(specs)
+    ]
+    shards = shard_trainer_rollout_tasks(
+        tasks,
+        dp_size=2,
+        primary_stream="visual",
+        cost_fn=lambda task: float((task.stop_step_index + 1) * seq_len_by_index[task.sample_index]),
+    )
+    steps_per_rank = [sum(t.stop_step_index + 1 for t in shard) for shard in shards]
+    assert max(steps_per_rank) == 10
+
+
+@pytest.mark.parametrize("scale", [1e-10, 1e9], ids=["tiny-1e-10", "large-1e9"])
+def test_sharding_refinement_is_scale_invariant_for_custom_costs(scale):
+    """Relative tolerance and linear tie-breaking must work identically across tiny and large cost scales."""
+    step_counts = [3, 3, 2, 2, 2]
+    tasks = [
+        TrainerRolloutTask(
+            sample_index=idx,
+            seed=idx,
+            initial_latents={"visual": torch.zeros(2, 4)},
+            uncut_sigmas={"visual": torch.linspace(1.0, 0.0, 5)},
+            uncut_timesteps={"visual": torch.tensor([1000.0, 750.0, 500.0, 250.0])},
+            denoising_env=DenoisingEnv(),
+            stop_step_index=steps - 1,
+        )
+        for idx, steps in enumerate(step_counts)
+    ]
+    shards = shard_trainer_rollout_tasks(
+        tasks,
+        dp_size=2,
+        primary_stream="visual",
+        cost_fn=lambda task: float(task.stop_step_index + 1) * scale,
+    )
+    steps_per_rank = [sum(t.stop_step_index + 1 for t in shard) for shard in shards]
+    assert steps_per_rank == [6, 6]
+
+
+def test_log_lockstep_forward_stats_reports_sp_invariant_bubble_on_rank_zero(monkeypatch, caplog):
+    """Rank 0 logs sp-invariant lockstep stats using the Gloo group; other ranks and 0-step runs stay silent."""
+    fake_group = object()
+    state = {"rank": 0, "world_size": 4, "reduced": (50, 2)}
+
+    def _fake_all_reduce(tensor, op, group):
+        assert group is fake_group
+        assert op == torch.distributed.ReduceOp.SUM
+        tensor[0], tensor[1] = state["reduced"]
+
+    def _fake_get_rank(group=None):
+        assert group is fake_group
+        return state["rank"]
+
+    def _fake_get_world_size(group=None):
+        assert group is fake_group
+        return state["world_size"]
+
+    monkeypatch.setattr(trainer_rollout_mod, "get_gloo_group", lambda: fake_group)
+    monkeypatch.setattr(trainer_rollout_mod.dist, "all_reduce", _fake_all_reduce)
+    monkeypatch.setattr(trainer_rollout_mod.dist, "get_rank", _fake_get_rank)
+    monkeypatch.setattr(trainer_rollout_mod.dist, "get_world_size", _fake_get_world_size)
+
+    with caplog.at_level(logging.INFO, logger=trainer_rollout_mod.__name__):
+        _log_lockstep_forward_stats(13, 0, distributed=True)
+    assert any("lockstep=13 mean_useful=12.50 mean_dummy=0.50 bubble=3.85%" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    state["rank"] = 1
+    with caplog.at_level(logging.INFO, logger=trainer_rollout_mod.__name__):
+        _log_lockstep_forward_stats(12, 1, distributed=True)
+    assert caplog.records == []
+
+    caplog.clear()
+    state["rank"] = 0
+    state["reduced"] = (0, 0)
+    with caplog.at_level(logging.INFO, logger=trainer_rollout_mod.__name__):
+        _log_lockstep_forward_stats(0, 0, distributed=True)
+    assert caplog.records == []
 
 
 def test_dmd2_multistream_trainer_rollout_and_data_conversion():

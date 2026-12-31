@@ -8,11 +8,12 @@ call, and ``SdeStepBackend`` dynamics/log-prob formulas as training.
 
 from __future__ import annotations
 
+import logging
 import time
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -24,6 +25,8 @@ from miles.backends.fsdp_utils.sde_step_backend import SdeStepBackend
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.hash_utils import stable_hash
 from miles.utils.types import DenoisingEnv, DiTTrajectory, RolloutDebugTensors, RolloutStreamData
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -110,6 +113,100 @@ def task_num_denoise_steps(task: TrainerRolloutTask, primary_stream: str) -> int
     return int(task.uncut_timesteps[primary_stream].shape[0])
 
 
+class _ShardedTaskEntry(NamedTuple):
+    cost: float
+    steps: int
+    pos: int
+    task: TrainerRolloutTask
+
+
+def _refine_shard_balance(
+    shard_entries: list[list[_ShardedTaskEntry]],
+    rank_costs: list[float],
+    rank_steps: list[int],
+) -> None:
+    dp_size = len(shard_entries)
+    total_tasks = sum(len(entries) for entries in shard_entries)
+    if dp_size <= 1 or total_tasks <= dp_size:
+        return
+
+    max_passes = total_tasks * dp_size
+    for _ in range(max_passes):
+        max_cost = max(rank_costs)
+        if max_cost <= 0.0:
+            break
+        max_steps = max(rank_steps)
+        eps = 1e-9 * max_cost
+        heavy_ranks = [rank for rank, cost in enumerate(rank_costs) if cost >= max_cost - eps]
+        best_score = (0.0, 0.0)
+        best_action: tuple[int, int, int, int | None] | None = None
+
+        def _consider(
+            cost_delta: float,
+            gap: float,
+            new_heavy_steps: int,
+            new_light_steps: int,
+            action: tuple[int, int, int, int | None],
+        ) -> None:
+            nonlocal best_score, best_action
+            if not (eps < cost_delta < gap - eps):
+                return
+            # never raise lockstep forward count when cost_fn combines steps with sequence length
+            if max(new_heavy_steps, new_light_steps) > max_steps:
+                return
+            score = (min(cost_delta, gap - cost_delta), gap)
+            if score[0] > best_score[0] + eps or (
+                abs(score[0] - best_score[0]) <= eps and score[1] > best_score[1] + eps
+            ):
+                best_score = score
+                best_action = action
+
+        for heavy_rank in heavy_ranks:
+            heavy_cost = rank_costs[heavy_rank]
+            heavy_steps = rank_steps[heavy_rank]
+            heavy_entries = shard_entries[heavy_rank]
+            for light_rank in range(dp_size):
+                gap = heavy_cost - rank_costs[light_rank]
+                if gap <= eps:
+                    continue
+                light_steps = rank_steps[light_rank]
+                light_entries = shard_entries[light_rank]
+                for heavy_idx, heavy_entry in enumerate(heavy_entries):
+                    _consider(
+                        heavy_entry.cost,
+                        gap,
+                        heavy_steps - heavy_entry.steps,
+                        light_steps + heavy_entry.steps,
+                        (heavy_rank, heavy_idx, light_rank, None),
+                    )
+                    for light_idx, light_entry in enumerate(light_entries):
+                        step_delta = heavy_entry.steps - light_entry.steps
+                        _consider(
+                            heavy_entry.cost - light_entry.cost,
+                            gap,
+                            heavy_steps - step_delta,
+                            light_steps + step_delta,
+                            (heavy_rank, heavy_idx, light_rank, light_idx),
+                        )
+
+        if best_action is None:
+            break
+
+        heavy_rank, heavy_idx, light_rank, light_idx = best_action
+        if light_idx is None:
+            moved_entry = shard_entries[heavy_rank].pop(heavy_idx)
+            shard_entries[light_rank].append(moved_entry)
+        else:
+            shard_entries[heavy_rank][heavy_idx], shard_entries[light_rank][light_idx] = (
+                shard_entries[light_rank][light_idx],
+                shard_entries[heavy_rank][heavy_idx],
+            )
+        rank_costs[heavy_rank] = sum(entry.cost for entry in shard_entries[heavy_rank])
+        rank_steps[heavy_rank] = sum(entry.steps for entry in shard_entries[heavy_rank])
+        rank_costs[light_rank] = sum(entry.cost for entry in shard_entries[light_rank])
+        rank_steps[light_rank] = sum(entry.steps for entry in shard_entries[light_rank])
+
+
 def shard_trainer_rollout_tasks(
     tasks: list[TrainerRolloutTask],
     *,
@@ -117,10 +214,11 @@ def shard_trainer_rollout_tasks(
     primary_stream: str,
     cost_fn: Callable[[TrainerRolloutTask], float] | None = None,
 ) -> list[list[TrainerRolloutTask]]:
-    """LPT-assign rollout tasks across ``dp_size`` DP groups to minimize FSDP lockstep idle padding.
+    """Assign rollout tasks across ``dp_size`` DP groups to minimize FSDP lockstep idle padding.
 
-    Tasks are ordered heaviest-first (by ``cost_fn``, defaulting to step count) and placed on the DP
-    group with the lowest accumulated ``(cost, step_count, rank)``.
+    Seeds an LPT assignment heaviest-first (by ``cost_fn``, defaulting to step count), then runs
+    deterministic 1-move and 1-for-1 swap refinement to tighten peak per-rank cost without
+    increasing peak step count.
     """
     if dp_size <= 0:
         raise ValueError(f"dp_size must be positive, got {dp_size}")
@@ -128,21 +226,25 @@ def shard_trainer_rollout_tasks(
         cost_fn = lambda task: float(task_num_denoise_steps(task, primary_stream))  # noqa: E731
 
     indexed_costs = [
-        (float(cost_fn(task)), task_num_denoise_steps(task, primary_stream), pos, task)
+        _ShardedTaskEntry(float(cost_fn(task)), task_num_denoise_steps(task, primary_stream), pos, task)
         for pos, task in enumerate(tasks)
     ]
     # Heaviest first; ties preserve original sample order.
-    indexed_costs.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    indexed_costs.sort(key=lambda entry: (-entry.cost, -entry.steps, entry.pos))
 
-    shards: list[list[TrainerRolloutTask]] = [[] for _ in range(dp_size)]
-    rank_cost = [0.0] * dp_size
+    shard_entries: list[list[_ShardedTaskEntry]] = [[] for _ in range(dp_size)]
+    rank_costs = [0.0] * dp_size
     rank_steps = [0] * dp_size
-    for cost, steps, _pos, task in indexed_costs:
-        target = min(range(dp_size), key=lambda r: (rank_cost[r], rank_steps[r], r))
-        shards[target].append(task)
-        rank_cost[target] += cost
-        rank_steps[target] += steps
-    return shards
+    for entry in indexed_costs:
+        target = min(range(dp_size), key=lambda r: (rank_costs[r], rank_steps[r], r))
+        shard_entries[target].append(entry)
+        rank_costs[target] += entry.cost
+        rank_steps[target] += entry.steps
+
+    _refine_shard_balance(shard_entries, rank_costs, rank_steps)
+    for entries in shard_entries:
+        entries.sort(key=lambda entry: (-entry.cost, -entry.steps, entry.pos))
+    return [[entry.task for entry in entries] for entries in shard_entries]
 
 
 def _stream_step_generators(
@@ -643,6 +745,29 @@ def _all_reduce_max_int(value: int, *, distributed: bool) -> int:
     return int(t.item())
 
 
+def _log_lockstep_forward_stats(useful_forwards: int, dummy_forwards: int, *, distributed: bool) -> None:
+    if not distributed:
+        return
+    gloo_group = get_gloo_group()
+    totals = torch.tensor([useful_forwards, dummy_forwards], dtype=torch.long)
+    dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=gloo_group)
+    if dist.get_rank(group=gloo_group) != 0:
+        return
+    world_size = dist.get_world_size(group=gloo_group)
+    total_useful = int(totals[0].item())
+    total_dummy = int(totals[1].item())
+    total_executed = total_useful + total_dummy
+    if total_executed == 0:
+        return
+    logger.info(
+        "Trainer rollout lockstep forwards: lockstep=%d mean_useful=%.2f mean_dummy=%.2f bubble=%.2f%%",
+        useful_forwards + dummy_forwards,
+        total_useful / world_size,
+        total_dummy / world_size,
+        100.0 * total_dummy / total_executed,
+    )
+
+
 def _build_dummy_batch_for_component(
     component_name: str,
     *,
@@ -722,6 +847,8 @@ def run_trainer_rollout_denoise(
     dummy_cache: dict[str, tuple[PreparedBatch, _GroupDenoiseState]] = {}
     touched_components: set[str] = set()
     component_names = list(models.keys())
+    useful_forwards = 0
+    dummy_forwards = 0
 
     try:
         while True:
@@ -752,6 +879,7 @@ def run_trainer_rollout_denoise(
                     if not state.done and state._initialized_on_gpu:
                         state.offload_to_cpu()
 
+                useful_forwards += ran
                 if ran < max_ready:
                     if dummy_source is None:
                         raise RuntimeError(
@@ -769,8 +897,10 @@ def run_trainer_rollout_denoise(
                             device=device,
                         )
                     dummy_batch, _dummy_state = dummy_cache[comp_name]
-                    for _ in range(max_ready - ran):
+                    pad_forwards = max_ready - ran
+                    for _ in range(pad_forwards):
                         compute_noise_pred_fn(dummy_batch.model, dummy_batch)
+                    dummy_forwards += pad_forwards
     finally:
         for state in group_states:
             state.release_gpu_state()
@@ -779,6 +909,8 @@ def run_trainer_rollout_denoise(
         # A no-grad forward leaves FSDP's root parameters gathered; reshard before decode or sleep.
         for comp_name in touched_components:
             reshard_model(models[comp_name])
+
+    _log_lockstep_forward_stats(useful_forwards, dummy_forwards, distributed=distributed)
 
     # Collect results; optionally return final latents for post-sleep batched VAE decode on the actor.
     results: list[TrainerRolloutResult] = []

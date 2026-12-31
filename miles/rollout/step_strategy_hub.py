@@ -18,6 +18,7 @@ from argparse import Namespace
 import numpy as np
 import torch
 
+from miles.utils.hash_utils import stable_hash
 from miles.utils.types import Sample
 
 
@@ -108,6 +109,29 @@ def stop_at_random_step(
 ) -> tuple[list[int] | None, list[int] | None, int | None]:
     """DMD2 backward simulation: stop at a random step i and ship x_i plus its x0 prediction."""
     stop = int(np.random.default_rng(seed).integers(num_steps))
+    return None, [stop, stop + 1], stop
+
+
+def stop_at_balanced_step(
+    args: Namespace, sample: Sample, num_steps: int, seed: int
+) -> tuple[list[int] | None, list[int] | None, int | None]:
+    """DMD2 backward simulation with cycle-stratified stop steps across prompt groups.
+
+    Every ``num_steps`` consecutive prompt groups cover ``0..num_steps - 1`` once in a per-cycle
+    order shuffled from ``args.rollout_seed``, keeping per-position exposure unbiased across
+    rollouts (zero per-rollout count skew when ``rollout_batch_size`` is a multiple of ``num_steps``
+    without dropped groups, and at most 2 when a rollout straddles two cycle boundaries).
+    """
+    if num_steps <= 0:
+        raise ValueError(f"stop_at_balanced_step requires num_steps > 0, got {num_steps}")
+    if sample.group_index is None or sample.group_index < 0:
+        raise ValueError(
+            f"stop_at_balanced_step requires a non-negative sample.group_index, got {sample.group_index!r}"
+        )
+    cycle, position = divmod(int(sample.group_index), num_steps)
+    # distinct draw tag from shape_strategy_hub's "shape_cycle" to avoid step/shape lockstep
+    order = np.random.default_rng(stable_hash("stop_step_cycle", args.rollout_seed, cycle)).permutation(num_steps)
+    stop = int(order[position])
     return None, [stop, stop + 1], stop
 
 
