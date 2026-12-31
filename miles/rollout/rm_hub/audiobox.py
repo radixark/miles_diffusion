@@ -36,6 +36,8 @@ _SAMPLE_RATE = 16000
 
 # The four aesthetic axes, in the checkpoint's order.
 _AXES = ("CE", "CU", "PC", "PQ")
+# OmniNFT / DiffusionART composite AudioBox scaling: (CE + CU + PQ - PC) / 40.
+_ART_PAPER_STYLE_SCALE = 0.025
 
 # The predictor windows the utterance into 10 s segments and averages them; a short clip is one window.
 _WINDOW_SECONDS = 10.0
@@ -114,8 +116,12 @@ class AudioboxScorer(torch.nn.Module):
         bids = torch.tensor(bids, device=self.device)
 
         preds_all = self.model({"wav": windows, "mask": masks})
-        axis = self.score_type.upper()
-        preds = self.target_transform[axis].inverse(preds_all[axis])
+        if self.score_type == "art-paper-style":
+            restored = {axis: self.target_transform[axis].inverse(preds_all[axis]) for axis in _AXES}
+            preds = (restored["CE"] + restored["CU"] + restored["PQ"] - restored["PC"]) * _ART_PAPER_STYLE_SCALE
+        else:
+            axis = self.score_type.upper()
+            preds = self.target_transform[axis].inverse(preds_all[axis])
         scores = []
         for i in range(len(outputs)):
             weights_ii = weights[bids == i]

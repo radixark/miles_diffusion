@@ -2007,6 +2007,19 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="Optional local HPSv3.safetensors; otherwise download it from MizzenAI/HPSv3.",
             )
             parser.add_argument(
+                "--hpsv3-num-frames",
+                type=int,
+                default=None,
+                help="Evenly spaced frames to score per video (None = every frame).",
+            )
+            parser.add_argument(
+                "--hpsv3-score-type",
+                choices=["mean", "art-paper-style"],
+                default="mean",
+                help="How per-frame HPSv3 scores are aggregated per clip: mean (all scored frames) or "
+                "art-paper-style (clamp at 15.0, then average the top 30%% of frames).",
+            )
+            parser.add_argument(
                 "--geneval-num-workers",
                 type=int,
                 default=1,
@@ -2067,6 +2080,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default="laion/larger_clap_general",
                 help="CLAP checkpoint (transformers ClapModel) for --rm-type clap: a Hugging Face repo or a local path.",
+            )
+            parser.add_argument(
+                "--clap-prompt-metadata-key",
+                type=str,
+                default=None,
+                help="Optional key in each sample's metadata dict holding the audio prompt for CLAP; "
+                "when unset, CLAP scores against sample.prompt.",
             )
             parser.add_argument(
                 "--dover-num-workers",
@@ -2138,9 +2158,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--audiobox-score-type",
-                choices=["pq", "pc", "ce", "cu"],
+                choices=["pq", "pc", "ce", "cu", "art-paper-style"],
                 default="pq",
-                help="AudioBox Aesthetics axis to optimize: production quality / complexity, content enjoyment / usefulness.",
+                help="AudioBox Aesthetics score to optimize: a single axis (pq/pc/ce/cu) or "
+                "art-paper-style ((CE + CU + PQ - PC) / 40).",
             )
             parser.add_argument(
                 "--videoalign-num-workers",
@@ -2183,9 +2204,10 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--videoalign-score-type",
-                choices=["overall", "vq", "mq", "ta"],
+                choices=["overall", "vq", "mq", "ta", "art-paper-style"],
                 default="overall",
-                help="VideoAlign score to optimize: visual quality, motion quality, text alignment, or their sum.",
+                help="VideoAlign score to optimize: visual quality, motion quality, text alignment, their sum "
+                "(overall), or art-paper-style (0.5 * VQ + 0.5 * TA).",
             )
 
             parser.add_argument(
@@ -3617,6 +3639,8 @@ def miles_validate_args(args):
         raise ValueError(f"--hpsv3-batch-size must be positive, got {args.hpsv3_batch_size}")
     if args.hpsv3_num_gpus_per_worker < 0:
         raise ValueError(f"--hpsv3-num-gpus-per-worker must be non-negative, got {args.hpsv3_num_gpus_per_worker}")
+    if args.hpsv3_num_frames is not None and args.hpsv3_num_frames <= 0:
+        raise ValueError(f"--hpsv3-num-frames must be positive, got {args.hpsv3_num_frames}")
     if args.geneval_num_workers <= 0:
         raise ValueError(f"--geneval-num-workers must be positive, got {args.geneval_num_workers}")
     if args.geneval_batch_size <= 0:
@@ -3629,6 +3653,8 @@ def miles_validate_args(args):
         raise ValueError(f"--clap-batch-size must be positive, got {args.clap_batch_size}")
     if args.clap_num_gpus_per_worker < 0:
         raise ValueError(f"--clap-num-gpus-per-worker must be non-negative, got {args.clap_num_gpus_per_worker}")
+    if args.clap_prompt_metadata_key is not None and not args.clap_prompt_metadata_key.strip():
+        raise ValueError("--clap-prompt-metadata-key must be non-empty when set")
     if args.dover_num_workers <= 0:
         raise ValueError(f"--dover-num-workers must be positive, got {args.dover_num_workers}")
     if args.dover_batch_size <= 0:

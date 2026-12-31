@@ -327,6 +327,8 @@ class VideoAlignScorer(torch.nn.Module):
         scores = (raw_scores.float().cpu() - torch.tensor(means)) / torch.tensor(stds)
         if self.score_type == "overall":
             return scores.sum(dim=-1).tolist()
+        if self.score_type == "art-paper-style":
+            return (0.5 * scores[:, _SCORE_TYPES.index("vq")] + 0.5 * scores[:, _SCORE_TYPES.index("ta")]).tolist()
         return scores[:, _SCORE_TYPES.index(self.score_type)].tolist()
 
 
@@ -350,7 +352,7 @@ class VideoAlignRewardActor:
         try:
             return self.scorer(prompts, videos)
         finally:
-            if self.scorer.device.type == "cuda":
+            if isinstance(self.scorer, VideoAlignScorer) and self.scorer.device.type == "cuda":
                 torch.cuda.empty_cache()
 
 

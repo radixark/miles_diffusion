@@ -135,3 +135,7 @@ def test_audiobox_scorer_returns_only_the_selected_axis():
     media = [GeneratedMedia(audio=torch.ones(1, 16000), audio_sample_rate=16000) for _ in range(2)]
 
     assert scorer(media) == [5.0, 6.0]
+
+    scorer.score_type = "art-paper-style"
+    # (CE + CU + PQ - PC) / 40: (1+3+7-5)/40 = 0.15, (2+4+8-6)/40 = 0.20
+    assert scorer(media) == pytest.approx([0.15, 0.20])

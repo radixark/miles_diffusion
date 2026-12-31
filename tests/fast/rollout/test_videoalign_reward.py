@@ -111,6 +111,9 @@ def test_each_head_is_normalized_with_its_own_mean_and_std_and_overall_is_their_
     scorer.score_type = "overall"
     overall = (5.0 - 3.6757) / 2.2476 + (2.0 - 1.1646) / 1.3811 + (4.0 - 2.8105) / 2.5121
     assert scorer(["p"], [[]]) == [pytest.approx(overall)]
+    scorer.score_type = "art-paper-style"
+    art_paper_style = 0.5 * (5.0 - 3.6757) / 2.2476 + 0.5 * (4.0 - 2.8105) / 2.5121
+    assert scorer(["p"], [[]]) == [pytest.approx(art_paper_style)]
 
 
 def test_scorer_runs_through_the_peft_wrapped_reward_model():

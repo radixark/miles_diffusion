@@ -349,6 +349,8 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--hpsv3-reward-colocate` | flag | off | Seats `--hpsv3-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--hpsv3-batch-size` | int | `8` | |
 | `--hpsv3-checkpoint-path` | str | – | Local `HPSv3.safetensors`; unset downloads from `MizzenAI/HPSv3`. |
+| `--hpsv3-num-frames` | int | – | Frames scored per video; unset = all. |
+| `--hpsv3-score-type` | enum | `mean` | `mean` or `art-paper-style` (clamp per-frame score at 15.0, then average top 30% frames). |
 | `--geneval-num-workers` | int | `1` | |
 | `--geneval-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--geneval-reward-colocate` | flag | off | Seats `--geneval-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
@@ -359,6 +361,7 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--clap-reward-colocate` | flag | off | Seats `--clap-num-workers` actors on the rollout GPUs, one per placement-group bundle, sharing them with the train actor and rollout engine. Requires `--colocate`. |
 | `--clap-batch-size` | int | `8` | |
 | `--clap-model-path` | str | `laion/larger_clap_general` | CLAP checkpoint (transformers `ClapModel`) for `--rm-type clap`, which scores the rollout's waveform against its prompt. |
+| `--clap-prompt-metadata-key` | str | – | Optional key in each sample's metadata dict holding the audio prompt for CLAP; unset scores against `sample.prompt`. |
 | `--dover-num-workers` | int | `1` | |
 | `--dover-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--dover-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
@@ -370,14 +373,14 @@ See [Dtype Control](../advanced/dtype-control.md).
 | `--audiobox-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
 | `--audiobox-batch-size` | int | `8` | Samples per actor call; their 10 s windows are stacked into one forward. |
 | `--audiobox-checkpoint-path` | str | – | `facebook/audiobox-aesthetics` repo id or a local dir; unset downloads the HF repo. |
-| `--audiobox-score-type` | enum | `pq` | `pq` / `pc` / `ce` / `cu`: the aesthetic axis GRPO trains on. |
+| `--audiobox-score-type` | enum | `pq` | `pq` / `pc` / `ce` / `cu` / `art-paper-style`: single aesthetic axis or `(CE + CU + PQ - PC) / 40`. |
 | `--videoalign-num-workers` | int | `1` | |
 | `--videoalign-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--videoalign-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
 | `--videoalign-batch-size` | int | `4` | Videos per actor call, embedded in one forward. |
 | `--videoalign-model-path` | str | `Qwen/Qwen2-VL-2B-Instruct` | Base model config and processor for `--rm-type videoalign`. |
 | `--videoalign-checkpoint-path` | str | – | Local VideoReward `model.pth`; unset downloads it from `KwaiVGI/VideoReward`. |
-| `--videoalign-score-type` | enum | `overall` | `overall` / `vq` / `mq` / `ta`: the score GRPO trains on; `overall` is the sum of the normalized heads. |
+| `--videoalign-score-type` | enum | `overall` | `overall` / `vq` / `mq` / `ta` / `art-paper-style`: `overall` sums all three normalized heads; `art-paper-style` computes `0.5 * VQ + 0.5 * TA`. |
 | `--desync-num-workers` | int | `1` | |
 | `--desync-num-gpus-per-worker` | float | `1.0` | Standalone workers only; fractional values allowed. |
 | `--desync-reward-colocate` | flag | off | One worker per rollout GPU. Requires `--colocate`. |
