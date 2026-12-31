@@ -17,7 +17,7 @@ pipeline, or from a native package when a family brings its own modeling. Shippe
   committed E2E standards; SGLang-side monkey patches reduce train/rollout mismatches; and an FSDP2 param-dtype patch
   provides per-parameter fp32 control under the mixed-precision policy. See [Deterministic
   Training](advanced/deterministic.md) and [Dtype Control](advanced/dtype-control.md).
-- **SFT, Flow-GRPO, DiffusionNFT, DiffusionART, and DMD2 distillation under one trainer.** The loss type, training-batch preparation, rollout function,
+- **SFT, Flow-GRPO, DiffusionNFT, DiffusionART, and DMD2 distillation in one framework.** The loss type, training-batch preparation, rollout function,
   and reward function are all **replaceable components**, so integrating a new algorithm — or swapping in your own
   customized component — is easy.
 - **SGLang-diffusion native.** Rollout runs **on the inference engine itself** — the SGLang-diffusion serving stack — with RL
