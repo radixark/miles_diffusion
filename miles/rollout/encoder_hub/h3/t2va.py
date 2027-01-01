@@ -42,6 +42,15 @@ def load_encoder(args: Namespace, device: torch.device) -> dict:
     return common.load_encoders(args, device)
 
 
+sglang_encoder_pools = common.sglang_encoder_pools
+sglang_stage_specs = common.sglang_stage_specs
+
+
+def sglang_encoder_server_args(args: Namespace) -> dict:
+    # every partition ships the same encoders; the engine reads one, and FL2VA is t2va's
+    return {"model_path": args.sft_encoder_checkpoint, "model_variant": "fl2va"}
+
+
 class EncoderOutputs(common.H3TargetOutputs):
     text_hidden_states: torch.Tensor  # [1, text_len, 5120]
 
