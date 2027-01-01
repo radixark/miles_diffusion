@@ -899,10 +899,9 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
                 help=(
-                    "Number of epochs for the training. "
-                    "This is used to calculate the number of rollout steps from the dataset size. "
-                    "If set, we will calculate the number of rollout steps as `num_rollout = num_epoch * dataset_size // rollout_batch_size`."
-                    "If both `--num-epoch` and `--num-rollout` are set, `--num-epoch` will be ignored."
+                    "Number of training epochs. Each epoch counts full prompt batches, so "
+                    "num_rollout = num_epoch * (dataset_size // rollout_batch_size). "
+                    "At least one full batch is required. Ignored when --num-rollout is set."
                 ),
             )
 

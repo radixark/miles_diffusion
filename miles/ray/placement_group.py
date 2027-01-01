@@ -173,8 +173,14 @@ def create_rollout_manager(args, pg):
     if args.num_rollout is None:
         logger.info("Fetching num_rollout_per_epoch from rollout manager...")
         num_rollout_per_epoch = ray.get(rollout_manager.get_num_rollout_per_epoch.remote())
-        args.num_rollout = num_rollout_per_epoch * args.num_epoch
-        assert args.num_rollout > 0
+        num_rollout = num_rollout_per_epoch * args.num_epoch
+        if num_rollout <= 0:
+            raise ValueError(
+                f"--num-epoch {args.num_epoch} gives {num_rollout} rollouts "
+                f"({num_rollout_per_epoch} full batches per epoch at --rollout-batch-size {args.rollout_batch_size}). "
+                "Use a positive epoch count and a batch that fits the dataset. --num-rollout bypasses this calculation."
+            )
+        args.num_rollout = num_rollout
         logger.info("Computed num_rollout=%s (num_rollout_per_epoch=%s)", args.num_rollout, num_rollout_per_epoch)
 
     if args.offload_rollout:
