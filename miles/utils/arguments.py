@@ -2512,6 +2512,21 @@ def rollout_merges_lora(args) -> bool:
     return args.use_lora and not args.train_only and (args.lora_ipc_weight_sync or not args.colocate)
 
 
+def validate_offload_rollout_drop_weights_args(args) -> None:
+    # A --debug-rollout-only run never puts its engines to sleep.
+    if not args.offload_rollout_drop_weights or args.debug_rollout_only:
+        return
+    if not args.offload_rollout:
+        raise ValueError(
+            "--offload-rollout-drop-weights changes how --offload-rollout frees the engines' weights: add it"
+        )
+    if rollout_merges_lora(args):
+        raise ValueError(
+            "--offload-rollout-drop-weights needs a weight sync that rewrites every weight; this one sends the LoRA "
+            "adapters alone: drop --lora-ipc-weight-sync, or the flag"
+        )
+
+
 NATIVE_LORA_INIT_WEIGHTS = ("gaussian", "kaiming-uniform")
 
 
