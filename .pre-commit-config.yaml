@@ -17,6 +17,12 @@ repos:
         args: ['--maxkb=1000']
       - id: requirements-txt-fixer
 
+  # Scan staged content for service credentials before they enter Git history.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.7
     hooks:
