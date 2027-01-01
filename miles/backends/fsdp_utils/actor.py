@@ -42,6 +42,7 @@ from .lr_scheduler import get_lr_scheduler
 from .metrics import new_metric_buffer
 from .mixed_precision import parse_dtype_from_str
 from .model_loader import eval_mode_context, load_fsdp_models
+from .offloaded_adamw import OffloadedAdamW
 from .parallel import create_fsdp_parallel_state
 
 logger = logging.getLogger(__name__)
@@ -185,7 +186,8 @@ class FSDPTrainRayActor(TrainRayActor):
         self.loss_hooks = get_loss_hooks(args, role)
 
         if args.optimizer == "adam":
-            self.optimizer = torch.optim.AdamW(
+            adamw_class = OffloadedAdamW if args.optimizer_offload == "between-steps" else torch.optim.AdamW
+            self.optimizer = adamw_class(
                 (p for p in self.model.parameters() if p.requires_grad),
                 lr=args.lr,
                 betas=(args.adam_beta1, args.adam_beta2),
@@ -273,7 +275,8 @@ class FSDPTrainRayActor(TrainRayActor):
         for model in self.frozen_models_to_sleep:
             wake_up_frozen_model(model, self.frozen_parameter_host_copies_by_model[model])
         if not self.args.fsdp_cpu_offload:
-            move_optimizer(self.optimizer, "cuda")
+            if self.args.optimizer_offload != "between-steps":
+                move_optimizer(self.optimizer, "cuda")
             if self.ema_optimizer is not None:
                 move_optimizer(self.ema_optimizer, "cuda")
         dist.barrier(group=get_gloo_group())
