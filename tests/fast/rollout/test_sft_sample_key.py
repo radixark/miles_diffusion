@@ -5,7 +5,8 @@
 
 What each test pins: keys are deterministic; each encode arg, the prompt and the file revision change the key;
 the seed follows only the sample and --seed; args no encoder reads leave the name and seed alone; keys differ per
-sample and per model family.
+sample and per model family; pairs encoded by the sglang pools are filed apart from the local encoders' but draw
+from the same seed.
 """
 
 from tests.ci.ci_register import register_cpu_ci
@@ -28,6 +29,7 @@ def _args(**overrides):
         diffusion_output_num_frames=81,
         sft_frame_stride=2,
         diffusion_task="t2va",
+        sft_encoder_backend="local",
         seed=1,
     )
     base.update(overrides)
@@ -91,6 +93,16 @@ def test_key_ignores_args_no_encoder_reads(tmp_path):
     video.write_bytes(b"x" * 100)
     sample = _sample(video)
     assert sft_sample_key(_args(sft_offload_encoder=True), sample) == sft_sample_key(_args(), sample)
+
+
+def test_pool_encoded_pairs_are_filed_apart_and_keep_the_samples_seed(tmp_path):
+    video = tmp_path / "a.mp4"
+    video.write_bytes(b"x" * 100)
+    sample = _sample(video)
+    local_name, local_seed = sft_sample_key(_args(), sample)
+    pool_name, pool_seed = sft_sample_key(_args(sft_encoder_backend="sglang"), sample)
+    assert pool_name != local_name
+    assert pool_seed == local_seed
 
 
 def test_key_is_per_sample(tmp_path):
