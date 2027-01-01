@@ -15,7 +15,7 @@ register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 #        │  every url in target / conditions ─► local copy; local paths unchanged
 #        ▼
 #   sft_sample_key(sample): order + every file revision
-#   family encode_sample(sample, target clip)
+#   family compute_encoder_outputs(sample, target clip)
 #     Wan: conditions / target audio rejected
 
 import dataclasses
@@ -115,4 +115,4 @@ def test_sft_cache_key_covers_order_and_file_revisions(tmp_path):
 )
 def test_wan_rejects_conditions_and_target_audio(tmp_path, sample):
     with pytest.raises(ValueError, match="supports neither conditions nor target audio"):
-        wan2_2.encode_sample({}, sample, {}, None, _args(tmp_path))
+        wan2_2.compute_encoder_outputs({}, sample, {}, None, _args(tmp_path))

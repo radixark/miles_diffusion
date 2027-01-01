@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from typing import TypedDict
 
 import torch
 
@@ -17,6 +18,17 @@ H3_TEXT_HIDDEN_DIM = 5120
 H3_QWEN3VL_SELECTED_LM_LAYER = 50  # MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER
 # One 800-sample hop of the audio VAE at 32 kHz, i.e. one 40 Hz audio latent frame.
 AUDIO_DURATION_TOLERANCE_SECONDS = 800 / 32000
+
+
+class H3TargetOutputs(TypedDict):
+    """What the frozen encoders make of the target clip, shared by every H3 task's ``EncoderOutputs``."""
+
+    target_visual_rows: torch.Tensor  # [latent_t * latent_h/2 * latent_w/2, 96]
+    target_latent_t: int
+    target_latent_h: int
+    target_latent_w: int
+    target_audio_rows: torch.Tensor  # [2 * audio_t, 32], zeros for a silent target
+    target_has_soundtrack: bool
 
 
 def validate_frame_grid_and_stride(args: Namespace) -> None:
@@ -193,6 +205,19 @@ def load_encoders(args: Namespace, device: torch.device) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def encode_target(encoder: dict, sample: Sample, media_clip: dict) -> H3TargetOutputs:
+    target_audio_rows = encode_target_audio(encoder, sample, media_clip)
+    target_visual_rows, latent_t, latent_h, latent_w = encode_target_video(encoder, media_clip)
+    return {
+        "target_visual_rows": target_visual_rows,
+        "target_latent_t": latent_t,
+        "target_latent_h": latent_h,
+        "target_latent_w": latent_w,
+        "target_audio_rows": target_audio_rows,
+        "target_has_soundtrack": media_clip["audio_sample_rate"] is not None,
+    }
+
+
 def encode_target_video(encoder: dict, media_clip: dict) -> tuple[torch.Tensor, int, int, int]:
     """The target's x0 rows [rows, 96] and its latent (t, h, w) grid."""
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding import (
@@ -204,7 +229,7 @@ def encode_target_video(encoder: dict, media_clip: dict) -> tuple[torch.Tensor, 
 
 
 def target_duration_seconds(media_clip: dict) -> float:
-    """The target length H3 generates: its frames at 24 fps, the cadence each task's encode_sample requires."""
+    """The target length H3 generates: its frames at 24 fps, the cadence every task's encode requires."""
     return media_clip["video"].shape[1] / H3_FPS
 
 

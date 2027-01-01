@@ -42,13 +42,14 @@ def load_encoder(args: Namespace, device: torch.device) -> dict:
     return common.load_encoders(args, device)
 
 
+class EncoderOutputs(common.H3TargetOutputs):
+    text_hidden_states: torch.Tensor  # [1, text_len, 5120]
+
+
 @torch.no_grad()
-def encode_sample(
+def compute_encoder_outputs(
     encoder: dict, sample: Sample, media_clip: dict, generator: torch.Generator, args: Namespace
-) -> dict:
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
-        minimax_h3_packed_sequence,
-    )
+) -> EncoderOutputs:
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.presentation import (
         minimax_h3_text_only_ids,
     )
@@ -59,8 +60,7 @@ def encode_sample(
     del generator  # the engine encode recipe pins its own VAE sample seed (42)
     device = encoder["device"]
 
-    target_audio_rows = common.encode_target_audio(encoder, sample, media_clip)
-    rows, latent_t, latent_h, latent_w = common.encode_target_video(encoder, media_clip)
+    target_outputs = common.encode_target(encoder, sample, media_clip)
 
     text_ids = minimax_h3_text_only_ids(encoder["tokenizer"], sample.prompt).to(device)
     hidden = encoder["text_encoder"](
@@ -70,20 +70,29 @@ def encode_sample(
     ).last_hidden_state
     if list(hidden.shape) != [1, int(text_ids.shape[0]), H3_TEXT_HIDDEN_DIM]:
         raise ValueError(f"unexpected text hidden shape {list(hidden.shape)}")
+    return {**target_outputs, "text_hidden_states": hidden}
 
+
+def assemble_train_pair(sample: Sample, encoder_outputs: EncoderOutputs) -> dict:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
+        minimax_h3_packed_sequence,
+    )
+
+    text_hidden_states = encoder_outputs["text_hidden_states"]
+    target_audio_rows = encoder_outputs["target_audio_rows"]
     packed = minimax_h3_packed_sequence(
-        text_len=int(text_ids.shape[0]),
-        latent_t=latent_t,
-        latent_h=latent_h,
-        latent_w=latent_w,
+        text_len=text_hidden_states.shape[1],
+        latent_t=encoder_outputs["target_latent_t"],
+        latent_h=encoder_outputs["target_latent_h"],
+        latent_w=encoder_outputs["target_latent_w"],
         audio_t=target_audio_rows.shape[0] // 2,
         include_keyframe_cond=False,
     )
     return common.train_pair(
         sample,
-        {"visual": rows, "audio": target_audio_rows},
-        hidden,
+        {"visual": encoder_outputs["target_visual_rows"], "audio": target_audio_rows},
+        text_hidden_states,
         packed,
         packed["token_tags"],
-        h3_target_has_soundtrack=media_clip["audio_sample_rate"] is not None,
+        h3_target_has_soundtrack=encoder_outputs["target_has_soundtrack"],
     )
